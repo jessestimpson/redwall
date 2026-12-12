@@ -67,11 +67,9 @@
 %% @doc Starts the coordinator, linked to the caller.
 -spec start_link(options()) -> {ok, pid()} | {error, term()}.
 start_link(Options) ->
-    case config(Options) of
-        {ok, Config} ->
-            peace_server:start_link(Config);
-        {error, Reason} ->
-            {error, Reason}
+    maybe
+        {ok, Config} ?= config(Options),
+        peace_server:start_link(Config)
     end.
 
 %% @doc Returns the configuration of the peace server of a coordinator.

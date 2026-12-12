@@ -455,13 +455,11 @@ mapped_row(Key, Row, Read, Compiled) ->
     end.
 
 second_read(Key, Value, Read, Compiled) ->
-    case redwall_mapper:key(Compiled, Key, Value) of
-        {ok, Mapped} ->
-            Mode = redwall_mapper:mode(Compiled),
-            Range = redwall_mapper:range(Mode, Mapped),
-            {ok, {{Key, Value}, Range, rows_of_second_read(Mode, Range, Read)}};
-        {error, Reason} ->
-            {error, Reason}
+    maybe
+        {ok, Mapped} ?= redwall_mapper:key(Compiled, Key, Value),
+        Mode = redwall_mapper:mode(Compiled),
+        Range = redwall_mapper:range(Mode, Mapped),
+        {ok, {{Key, Value}, Range, rows_of_second_read(Mode, Range, Read)}}
     end.
 
 rows_of_second_read(point, {Key, _After}, Read) ->
