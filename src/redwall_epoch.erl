@@ -206,7 +206,8 @@
 -include("redwall_eta.hrl").
 
 -export([start/1, start_link/1, stop/1, recovered/1, recovered/2]).
--export([commit/2, commit/3, commit_with_index/3, read_version/1, read_version/2, info/1, reset_stats/1]).
+-export([commit/2, commit/3, commit_with_index/3, read_version/1, read_version/2]).
+-export([info/1, reset_stats/1]).
 -export([expire/2]).
 -export([init/1, handle_continue/2, handle_call/3, handle_cast/2, handle_info/2]).
 
@@ -277,17 +278,24 @@
 %% has assigned the commit version, so a LogServer and a StorageServer
 %% receive a `set'. FoundationDB has the mutation
 %% `SetVersionstampedValue' for this.
--type mutation() :: {set, term(), term()} | {clear, term()} | {clear_range, term(), term()} | {set_versionstamp, term()}.
+-type mutation() ::
+    {set, term(), term()}
+    | {clear, term()}
+    | {clear_range, term(), term()}
+    | {set_versionstamp, term()}.
 
-%% A batch that the Proxy has closed and has not finished.
 %% The simulation reads these fields of the state for trace validation.
-%% See `dst/redwall_dst_trace.erl'.
+%% See `dst/redwall_dst_trace.erl'. Trace validation also reads the field
+%% `prev' of a `commit' record and the fields `version' and `needed' of a
+%% `read' record by their positions, so the order of the fields of the two
+%% records is fixed.
 -eta_observe({state, [epoch, last, live, kcv, commits, reads, next_read]}).
 
+%% A batch that the Proxy has closed and has not finished.
 -record(commit, {
     %% The clients that the Proxy has not answered, each with the index of
     %% its transaction in the batch.
-    clients :: [{non_neg_integer(), gen_server:from()}],
+    clients :: [{non_neg_integer(), gen_server:from() | internal}],
     prev :: version(),
     %% The entries of the batch, in the order of the batch.
     entries :: [term()],
@@ -324,15 +332,15 @@
     %% The state of the Resolver.
     history :: redwall_resolver:history() | undefined,
     epoch :: redwall_cstate:epoch() | undefined,
-    logs = [] :: [redwall_log:id()],
+    logs = [] :: [{redwall_log:id(), pid()}],
     replication = 1 :: pos_integer(),
     ack = all :: all | replicas,
     report = true :: boolean(),
     confirm = true :: boolean(),
     kcv = 0 :: version(),
     %% The requests without an answer. The label of a request is
-    %% `{resolve, LSN}', `{push, LSN}', `{report, LSN}', `{live, Id}' or
-    %% `{confirm, Id}'. `Id' is the number of a request for a read version.
+    %% `{push, LSN}' or `{confirm, Id}'. `Id' is the number of a request
+    %% for a read version.
     requests :: gen_server:request_id_collection(),
     commits = #{} :: #{version() => #commit{}},
     batch_ms = 1 :: non_neg_integer(),
@@ -368,10 +376,6 @@
 
 -define(TIMEOUT_MS, 5000).
 -define(RECOVERY_TIMEOUT_MS, 10000).
-
-%% ---------------------------------------------------------------------------
-%% Client
-%% ---------------------------------------------------------------------------
 
 %% @doc Starts the process of a new epoch, without a link to the caller.
 %% The function returns before the recovery ends. If the recovery fails,
@@ -414,20 +418,24 @@ commit(Proxy, Transaction) ->
     {ok, version()} | {error, not_committed | transaction_too_old | commit_unknown_result}.
 commit(Proxy, Transaction, Timeout) ->
     case commit_with_index(Proxy, Transaction, Timeout) of
-        {ok, LSN, _Index} -> {ok, LSN};
-        Error -> Error
+        {ok, LSN, _Index} ->
+            {ok, LSN};
+        Error ->
+            Error
     end.
 
 %% @doc Commits as `commit/3' does. The result also has the index of the
 %% transaction in its batch. Of two committed transactions with one LSN,
 %% the transaction with the lower index is the earlier one.
 -spec commit_with_index(gen_server:server_ref(), transaction() | term(), timeout()) ->
-    {ok, version(), non_neg_integer()} | {error, not_committed | transaction_too_old | commit_unknown_result}.
+    {ok, version(), non_neg_integer()}
+    | {error, not_committed | transaction_too_old | commit_unknown_result}.
 commit_with_index(Proxy, Transaction, Timeout) ->
     try
         gen_server:call(Proxy, {commit, Transaction}, Timeout)
     catch
-        exit:_ -> {error, commit_unknown_result}
+        exit:_ ->
+            {error, commit_unknown_result}
     end.
 
 %% @doc Tells the process that the records of idempotency ids with the
@@ -451,7 +459,8 @@ read_version(Proxy, Timeout) ->
     try
         gen_server:call(Proxy, read_version, Timeout)
     catch
-        exit:Reason -> {error, Reason}
+        exit:Reason ->
+            {error, Reason}
     end.
 
 %% @doc Returns the epoch, the KCV, the number of batches in progress, and
@@ -466,7 +475,12 @@ read_version(Proxy, Timeout) ->
 %% time, `stats' also has the longest single time, for example
 %% `resolve_max_us'.
 -spec info(gen_server:server_ref()) ->
-    #{epoch := redwall_cstate:epoch(), kcv := version(), waiting := non_neg_integer(), stats := #{atom() => non_neg_integer()}}.
+    #{
+        epoch := redwall_cstate:epoch(),
+        kcv := version(),
+        waiting := non_neg_integer(),
+        stats := #{atom() => non_neg_integer()}
+    }.
 info(Proxy) ->
     gen_server:call(Proxy, info).
 
@@ -487,10 +501,6 @@ recovered(Proxy) ->
 -spec recovered(gen_server:server_ref(), timeout()) -> {ok, redwall_recovery:result()}.
 recovered(Proxy, Timeout) ->
     gen_server:call(Proxy, recovered, Timeout).
-
-%% ---------------------------------------------------------------------------
-%% Server
-%% ---------------------------------------------------------------------------
 
 %% @private
 init(Options) ->
@@ -514,98 +524,117 @@ init(Options) ->
 handle_continue(recover, State = #state{options = Options}) ->
     maybe
         {ok, Recovered} ?= redwall_recovery:recover(Options),
-        #{
-            epoch := Epoch,
-            recovery_version := RV,
-            previous_epoch_end_version := PEV,
-            log_system := #{logs := Logs, replication := K}
-        } = Recovered,
-        First = redwall_sequencer:first_version(RV, Options),
+        #{recovery_version := RecoveryVersion} = Recovered,
+        First = redwall_sequencer:first_version(RecoveryVersion, Options),
         ok ?= recovery_transaction(Recovered, First),
-        %% The history of the Resolver has no transaction. The recovery
-        %% transaction gives it the first version of the epoch, so a
-        %% transaction with a read version of the previous epoch is too
-        %% old.
-        #{mvcc_window := Window} = redwall_sequencer:defaults(Options),
-        {committed, History} = redwall_resolver:check(
-            #{read_version => 0, reads => [], writes => []}, First, redwall_resolver:new(Window)
-        ),
-        {noreply, State#state{
-            recovered = Recovered#{recovery_transaction_version => First},
-            epoch = Epoch,
-            logs = Logs,
-            replication = K,
-            %% The process starts with the previous epoch's end version as
-            %% its KCV.
-            kcv = PEV,
-            last = First,
-            last_time = now_us(),
-            live = First,
-            history = History
-        }}
+        {noreply, start_epoch(Recovered, First, State)}
     else
         {error, Reason} ->
             {stop, {shutdown, {recovery, Reason}}, State}
     end.
 
-%% Commits the recovery transaction: the record `First' with the previous
-%% LSN `RV'. The KCV of the record is the previous epoch's end version.
+%% Commits the recovery transaction: the record `First' with the Recovery
+%% Version as its previous LSN. The KCV of the record is the previous
+%% epoch's end version.
 recovery_transaction(Recovered, First) ->
-    #{
-        epoch := Epoch,
-        recovery_version := RV,
-        previous_epoch_end_version := PEV,
-        log_system := #{logs := Logs, replication := K}
-    } = Recovered,
-    Replicas = redwall_log:replicas(Logs, K, First),
+    #{log_system := #{logs := Logs, replication := Replication}} = Recovered,
+    Replicas = redwall_log:replicas(Logs, Replication, First),
     try
-        lists:foreach(
-            fun(Log) ->
-                Sent =
-                    case lists:member(Log, Replicas) of
-                        true -> {body, recovery_transaction};
-                        false -> empty
-                    end,
-                Pid = redwall_log:ref(Log),
-                _ = is_pid(Pid) orelse exit(noproc),
-                {ok, _DV} = gen_server:call(Pid, {push, Epoch, RV, First, PEV, Sent}, ?RECOVERY_TIMEOUT_MS)
-            end,
-            Logs
-        )
+        push_recovery_transaction(Logs, Replicas, Recovered, First)
     catch
-        exit:{Reason, {_Module, call, _Arguments}} -> {error, {recovery_transaction, Reason}};
-        Class:Reason when Class =:= exit; Class =:= error -> {error, {recovery_transaction, Reason}}
+        exit:{Reason, {_Module, call, _Arguments}} ->
+            {error, {recovery_transaction, Reason}};
+        exit:Reason ->
+            {error, {recovery_transaction, Reason}};
+        error:Reason ->
+            {error, {recovery_transaction, Reason}}
     end.
 
+push_recovery_transaction([], _Replicas, _Recovered, _First) ->
+    ok;
+push_recovery_transaction([Log | Rest], Replicas, Recovered, First) ->
+    #{
+        epoch := Epoch,
+        recovery_version := RecoveryVersion,
+        previous_epoch_end_version := PEV
+    } = Recovered,
+    Body = body_for_log(recovery_transaction, Log, Replicas),
+    Pid = redwall_log:ref(Log),
+    _ = is_pid(Pid) orelse exit(noproc),
+    Push = {push, Epoch, RecoveryVersion, First, PEV, Body},
+    {ok, _DV} = gen_server:call(Pid, Push, ?RECOVERY_TIMEOUT_MS),
+    push_recovery_transaction(Rest, Replicas, Recovered, First).
+
+%% The history of the Resolver has no transaction. The recovery
+%% transaction gives the history the first version of the epoch, so a
+%% transaction with a read version of the previous epoch is too old.
+%%
+%% The process starts with the previous epoch's end version as its KCV.
+start_epoch(Recovered, First, State = #state{options = Options}) ->
+    #{
+        epoch := Epoch,
+        previous_epoch_end_version := PEV,
+        log_system := #{logs := Logs, replication := Replication}
+    } = Recovered,
+    #{mvcc_window := Window} = redwall_sequencer:defaults(Options),
+    RecoveryTransaction = #{read_version => 0, reads => [], writes => []},
+    {committed, History} =
+        redwall_resolver:check(RecoveryTransaction, First, redwall_resolver:new(Window)),
+    State#state{
+        recovered = Recovered#{recovery_transaction_version => First},
+        epoch = Epoch,
+        logs = Logs,
+        replication = Replication,
+        kcv = PEV,
+        last = First,
+        last_time = now_us(),
+        live = First,
+        history = History
+    }.
+
 %% @private
-handle_call({commit, Transaction}, From, State = #state{batch = Batch, batch_ms = Ms, batch_max = Max}) ->
-    {Resolved, Entry} = split(Transaction),
-    Idempotent = State#state.idempotent orelse (is_map(Transaction) andalso maps:get(idempotent, Transaction, false)),
-    State1 = State#state{batch = [{From, Resolved, Entry} | Batch], idempotent = Idempotent},
-    case length(Batch) + 1 of
-        Max ->
-            close_batch(State1);
-        1 ->
-            case idle(State1) of
-                true -> close_batch(State1#state{batch_opened = now_us()});
-                false -> {noreply, State1#state{batch_opened = now_us(), batch_timer = erlang:send_after(Ms, self(), close_batch)}}
-            end;
-        _ ->
-            {noreply, State1}
-    end;
-handle_call(read_version, From, State = #state{read_round = Round, read_queue = Queue}) when Round =/= undefined ->
-    %% A confirmation is in progress. Its read version can be below a
-    %% commit that was acknowledged before this request, so this request
-    %% waits for the next confirmation.
-    {noreply, State#state{read_queue = [From | Queue]}};
-handle_call(read_version, From, State) ->
+handle_call({commit, Transaction}, From, State = #state{batch = Batch}) ->
+    {ResolverPart, Entry} = split_transaction(Transaction),
+    Idempotent = State#state.idempotent orelse is_idempotent(Transaction),
+    Added = State#state{batch = [{From, ResolverPart, Entry} | Batch], idempotent = Idempotent},
+    close_or_wait(length(Batch) + 1, Added);
+handle_call(read_version, From, State = #state{read_round = undefined}) ->
     confirm([From], State);
+handle_call(read_version, From, State = #state{read_queue = Queue}) ->
+    {noreply, State#state{read_queue = [From | Queue]}};
 handle_call(reset_stats, _From, State) ->
     {reply, ok, State#state{stats = #{}}};
 handle_call(recovered, _From, State = #state{recovered = Recovered}) ->
     {reply, {ok, Recovered}, State};
 handle_call(info, _From, State = #state{epoch = Epoch, kcv = KCV, commits = Commits}) ->
-    {reply, #{epoch => Epoch, kcv => KCV, waiting => map_size(Commits), stats => State#state.stats}, State}.
+    Info = #{
+        epoch => Epoch,
+        kcv => KCV,
+        waiting => map_size(Commits),
+        stats => State#state.stats
+    },
+    {reply, Info, State}.
+
+is_idempotent(Transaction) when is_map(Transaction) ->
+    maps:get(idempotent, Transaction, false);
+is_idempotent(_Entry) ->
+    false.
+
+%% The open batch has `Size' transactions. See "Batch" in the module
+%% documentation.
+close_or_wait(Size, State = #state{batch_max = Max}) when Size =:= Max ->
+    close_batch(State);
+close_or_wait(1, State = #state{batch_ms = BatchMs}) ->
+    Opened = State#state{batch_opened = now_us()},
+    case is_idle(Opened) of
+        true ->
+            close_batch(Opened);
+        false ->
+            Timer = erlang:send_after(BatchMs, self(), close_batch),
+            {noreply, Opened#state{batch_timer = Timer}}
+    end;
+close_or_wait(_Size, State) ->
+    {noreply, State}.
 
 %% @private
 handle_cast({expire, Keys}, State = #state{expired = Expired}) ->
@@ -614,123 +643,77 @@ handle_cast(_Message, State) ->
     {noreply, State}.
 
 %% @private
+%% The timer of a batch can end after the Proxy closed the batch at
+%% `batch_max' transactions. The open batch is then empty.
 handle_info(close_batch, State = #state{batch = []}) ->
-    %% The batch of this timer was closed at `batch_max' transactions.
     {noreply, State};
 handle_info(close_batch, State) ->
     close_batch(State);
 handle_info(Message, State = #state{requests = Requests}) ->
     case gen_server:check_response(Message, Requests, true) of
-        {{reply, Reply}, Label, Requests1} ->
-            answered(Label, Reply, State#state{requests = Requests1});
-        {{error, {Reason, _Process}}, {confirm, Id}, Requests1} ->
-            State1 = State#state{requests = Requests1},
-            case State1#state.reads of
-                #{Id := Read = #read{unreachable = N}} ->
-                    Reads = (State1#state.reads)#{Id := Read#read{unreachable = N + 1}},
-                    read_progress(Id, Reason, State1#state{reads = Reads});
-                _ ->
-                    {noreply, State1}
-            end;
-        {{error, {Reason, _Process}}, {push, LSN}, Requests1} ->
-            fail({shutdown, {log, LSN, Reason}}, State#state{requests = Requests1});
+        {{reply, Reply}, Label, Waiting} ->
+            answered(Label, Reply, State#state{requests = Waiting});
+        {{error, {Reason, _Process}}, Label, Waiting} ->
+            not_answered(Label, Reason, State#state{requests = Waiting});
         _NoRequestOrNoReply ->
             {noreply, State}
     end.
 
+%% The answer to a request. A LogServer answers a confirmation with an
+%% error after a Sequencer of a later epoch has locked the LogServer. The
+%% epoch of the Proxy has then ended.
+answered({confirm, Id}, ok, State = #state{reads = Reads}) ->
+    case Reads of
+        #{Id := Read = #read{needed = Needed}} when Needed > 0 ->
+            Confirmed = Reads#{Id := Read#read{needed = Needed - 1}},
+            read_progress(Id, noproc, State#state{reads = Confirmed});
+        _AnsweredOrEnoughConfirmations ->
+            {noreply, State}
+    end;
+answered({confirm, _Id}, {error, Reason}, State) ->
+    fail({shutdown, {log, read_version, Reason}}, State);
+answered({push, LSN}, {ok, _DV}, State) ->
+    stored(LSN, State);
+answered({push, LSN}, {error, Reason}, State) ->
+    fail({shutdown, {log, LSN, Reason}}, State).
+
+%% A LogServer did not answer a request, for the reason `Reason'.
+not_answered({confirm, Id}, Reason, State = #state{reads = Reads}) ->
+    case Reads of
+        #{Id := Read = #read{unreachable = Unreachable}} ->
+            Counted = Reads#{Id := Read#read{unreachable = Unreachable + 1}},
+            read_progress(Id, Reason, State#state{reads = Counted});
+        _Answered ->
+            {noreply, State}
+    end;
+not_answered({push, LSN}, Reason, State) ->
+    fail({shutdown, {log, LSN, Reason}}, State).
+
 %% Closes the open batch. The process assigns the commit version, as the
 %% Sequencer of the paper does, and checks the transactions for conflicts,
 %% as the Resolver does. It then sends the record to the LogServers.
-close_batch(State00 = #state{options = Options, batch = Batch0, batch_timer = Timer, last = Last, live = Live}) ->
+%%
+%% The Sequencer assigns no version when too many versions are assigned
+%% and not committed. The process then stops.
+close_batch(State = #state{batch = OpenBatch, batch_timer = Timer}) ->
     _ = is_reference(Timer) andalso erlang:cancel_timer(Timer),
-    {Internal, State0} = internal(State00),
-    Batch = lists:reverse(Batch0) ++ Internal,
-    Closed = now_us(),
-    State = add(
-        #{batches => 1, transactions => length(Batch0), wait_us => Closed - State0#state.batch_opened},
-        State0#state{batch = [], batch_timer = undefined}
-    ),
-    Clients = lists:enumerate(0, [From || {From, _Resolved, _Entry} <- Batch]),
-    Entries = [Entry || {_From, _Resolved, Entry} <- Batch],
-    case redwall_sequencer:next_version(Last, State#state.last_time, Closed, Live, Options) of
-        {ok, LSN} ->
-            {Results, History} = redwall_resolver:resolve([Resolved || {_From, Resolved, _Entry} <- Batch], LSN, State#state.history, Options),
-            Resolved = now_us(),
-            %% The process answers the client of each transaction that the
-            %% Resolver did not admit. The entry of that transaction has
-            %% no write.
-            Checked = lists:zipwith3(
-                fun
-                    (Client = {Index, _From}, Entry, committed) ->
-                        {[Client], versionstamps(Entry, LSN, Index)};
-                    ({_Index, From}, _Entry, Rejected) ->
-                        Error =
-                            case Rejected of
-                                conflict -> not_committed;
-                                too_old -> transaction_too_old
-                            end,
-                        ok = reply(From, {error, Error}),
-                        {[], no_transaction}
-                end,
-                Clients,
-                Entries,
-                Results
-            ),
-            {Admitted, Entries1} = lists:unzip(Checked),
-            Commit = #commit{clients = lists:append(Admitted), prev = Last, entries = Entries1, time = Resolved},
-            State1 = add(#{resolve_us => Resolved - Closed}, State#state{
-                last = LSN,
-                last_time = Closed,
-                history = History,
-                commits = (State#state.commits)#{LSN => Commit}
-            }),
-            %% The LSN goes to the LogServers also when no transaction is
-            %% admitted.
-            push(LSN, State1);
-        {error, Reason} ->
-            %% Too many versions are assigned and not committed. No version
-            %% is assigned to this batch.
-            Commit0 = #commit{clients = Clients, prev = 0, entries = Entries},
-            fail({shutdown, {sequencer, Reason}}, State#state{commits = (State#state.commits)#{0 => Commit0}})
-    end.
-
-%% The part of a transaction that the Resolver needs, and the body of the
-%% record.
-split(Transaction) when is_map(Transaction) ->
-    Mutations = [{set, Key, Value} || {Key, Value} <- maps:get(writes, Transaction, [])] ++ maps:get(mutations, Transaction, []),
-    %% A set and a clear of a key are writes of the key for the Resolver. A
-    %% clear of a range is a write range.
-    Resolved = #{
-        read_version => maps:get(read_version, Transaction, 0),
-        reads => maps:get(reads, Transaction, []),
-        read_ranges => maps:get(read_ranges, Transaction, []),
-        writes => lists:append([
-            case Mutation of
-                {set, Key, _Value} -> [Key];
-                {set_versionstamp, Key} -> [Key];
-                {clear, Key} -> [Key];
-                {clear_range, _Begin, _End} -> []
-            end
-         || Mutation <- Mutations
-        ]),
-        write_ranges => [{Begin, End} || {clear_range, Begin, End} <- Mutations]
+    {Internal, Cleaned} = internal_transaction(State),
+    Batch = lists:reverse(OpenBatch) ++ Internal,
+    ClosedAt = now_us(),
+    Sums = #{
+        batches => 1,
+        transactions => length(OpenBatch),
+        wait_us => ClosedAt - Cleaned#state.batch_opened
     },
-    {Resolved, Mutations};
-split(Entry) ->
-    {#{read_version => 0, reads => [], writes => []}, Entry}.
-
-%% Replaces each `{set_versionstamp, Key}' of the entry of a committed
-%% transaction with a `set' of `{CommitVersion, Index}'.
-versionstamps(Entry, LSN, Index) when is_list(Entry) ->
-    [
-        case Mutation of
-            {set_versionstamp, Key} -> {set, Key, {LSN, Index}};
-            _ -> Mutation
-        end
-     || Mutation <- Entry
-    ];
-versionstamps(Entry, _LSN, _Index) ->
-    Entry.
+    Closed = add_stats(Sums, Cleaned#state{batch = [], batch_timer = undefined}),
+    #state{options = Options, last = Last, last_time = LastTime, live = Live} = Closed,
+    case redwall_sequencer:next_version(Last, LastTime, ClosedAt, Live, Options) of
+        {ok, LSN} ->
+            resolve_batch(LSN, Batch, ClosedAt, Closed);
+        {error, Reason} ->
+            Commits = (Closed#state.commits)#{0 => unassigned_commit(Batch)},
+            fail({shutdown, {sequencer, Reason}}, Closed#state{commits = Commits})
+    end.
 
 %% The transaction of the process itself for a batch, as a list with one
 %% element of the batch or without an element. The transaction clears the
@@ -739,218 +722,370 @@ versionstamps(Entry, _LSN, _Index) ->
 %% that are older than `idempotency_min_age_ms'
 %% (`redwall_idempotency:clean/2'). The transaction has no client, no
 %% read and no read version, so the Resolver admits it.
-internal(State = #state{idempotent = false, expired = []}) ->
+internal_transaction(State = #state{idempotent = false, expired = []}) ->
     {[], State};
-internal(State = #state{options = Options, expired = Expired, cleaned = Cleaned}) ->
-    Now = erlang:system_time(millisecond),
-    {Clean, Cleaned1} =
-        case State#state.idempotent andalso Now - Cleaned >= maps:get(idempotency_clean_ms, Options, 10000) of
-            true -> {redwall_idempotency:clean(Now, maps:get(idempotency_min_age_ms, Options, 3600000)), Now};
-            false -> {[], Cleaned}
-        end,
-    case [{clear, Key} || Key <- Expired] ++ Clean of
+internal_transaction(State = #state{expired = Expired}) ->
+    {OldRecords, CleanedAt} = clear_old_idempotency_records(State),
+    case [{clear, Key} || Key <- Expired] ++ OldRecords of
         [] ->
-            {[], State#state{cleaned = Cleaned1}};
+            {[], State#state{cleaned = CleanedAt}};
         Mutations ->
-            {Resolved, Entry} = split(#{mutations => Mutations}),
-            {[{internal, Resolved, Entry}], State#state{expired = [], cleaned = Cleaned1}}
+            {ResolverPart, Entry} = split_transaction(#{mutations => Mutations}),
+            Internal = {internal, ResolverPart, Entry},
+            {[Internal], State#state{expired = [], cleaned = CleanedAt}}
     end.
 
-%% Answers the client of a transaction. The transaction of the process
-%% itself has no client.
-reply(internal, _Reply) ->
-    ok;
-reply(From, Reply) ->
-    gen_server:reply(From, Reply),
-    ok.
+%% Returns the mutations that remove the old records, and the time of the
+%% last removal.
+clear_old_idempotency_records(State) ->
+    #state{options = Options, idempotent = Idempotent, cleaned = Cleaned} = State,
+    Now = erlang:system_time(millisecond),
+    case Idempotent andalso Now - Cleaned >= maps:get(idempotency_clean_ms, Options, 10000) of
+        true ->
+            MinAgeMs = maps:get(idempotency_min_age_ms, Options, 3600000),
+            {redwall_idempotency:clean(Now, MinAgeMs), Now};
+        false ->
+            {[], Cleaned}
+    end.
+
+%% The batch has the commit version `LSN'. The process sends the LSN to
+%% the LogServers also when the Resolver admits no transaction.
+resolve_batch(LSN, Batch, ClosedAt, State = #state{options = Options, last = Last}) ->
+    ResolverParts = [ResolverPart || {_From, ResolverPart, _Entry} <- Batch],
+    {Results, History} =
+        redwall_resolver:resolve(ResolverParts, LSN, State#state.history, Options),
+    ResolvedAt = now_us(),
+    {Clients, Entries} = admit_transactions(Batch, Results, LSN, 0, {[], []}),
+    Commit = #commit{
+        clients = lists:reverse(Clients),
+        prev = Last,
+        entries = lists:reverse(Entries),
+        time = ResolvedAt
+    },
+    Resolved = State#state{
+        last = LSN,
+        last_time = ClosedAt,
+        history = History,
+        commits = (State#state.commits)#{LSN => Commit}
+    },
+    push(LSN, add_stats(#{resolve_us => ResolvedAt - ClosedAt}, Resolved)).
+
+%% Returns the clients and the entries of the batch, each with the last
+%% transaction first. `Index' is the index of the first transaction of the
+%% list in the batch.
+%%
+%% The process answers the client of each transaction that the Resolver
+%% did not admit. The entry of that transaction has no write.
+admit_transactions([], [], _LSN, _Index, Admitted) ->
+    Admitted;
+admit_transactions([Transaction | Batch], [committed | Results], LSN, Index, Admitted) ->
+    {From, _ResolverPart, Entry} = Transaction,
+    {Clients, Entries} = Admitted,
+    Stamped = set_versionstamps(Entry, LSN, Index),
+    WithTransaction = {[{Index, From} | Clients], [Stamped | Entries]},
+    admit_transactions(Batch, Results, LSN, Index + 1, WithTransaction);
+admit_transactions([Transaction | Batch], [Rejected | Results], LSN, Index, Admitted) ->
+    {From, _ResolverPart, _Entry} = Transaction,
+    {Clients, Entries} = Admitted,
+    ok = reply_client(From, {error, rejection_error(Rejected)}),
+    WithoutTransaction = {Clients, [no_transaction | Entries]},
+    admit_transactions(Batch, Results, LSN, Index + 1, WithoutTransaction).
+
+%% Replaces each `{set_versionstamp, Key}' of the entry of a committed
+%% transaction with a `set' of `{CommitVersion, Index}'.
+set_versionstamps(Entry, LSN, Index) when is_list(Entry) ->
+    [set_versionstamp(Mutation, LSN, Index) || Mutation <- Entry];
+set_versionstamps(Entry, _LSN, _Index) ->
+    Entry.
+
+set_versionstamp({set_versionstamp, Key}, LSN, Index) ->
+    {set, Key, {LSN, Index}};
+set_versionstamp(Mutation, _LSN, _Index) ->
+    Mutation.
+
+rejection_error(conflict) ->
+    not_committed;
+rejection_error(too_old) ->
+    transaction_too_old.
+
+%% The batch without a commit version. The process answers its clients
+%% when it stops.
+unassigned_commit(Batch) ->
+    Froms = [From || {From, _ResolverPart, _Entry} <- Batch],
+    Entries = [Entry || {_From, _ResolverPart, Entry} <- Batch],
+    #commit{clients = lists:enumerate(0, Froms), prev = 0, entries = Entries}.
+
+%% Sends the record to every LogServer of the epoch.
+push(LSN, State = #state{logs = Logs, replication = Replication, commits = Commits}) ->
+    #{LSN := Commit} = Commits,
+    Pids = [{Log, redwall_log:ref(Log)} || Log <- Logs],
+    case has_stopped_log(Pids) of
+        true ->
+            fail({shutdown, {log, LSN, noproc}}, State);
+        false ->
+            Replicas = redwall_log:replicas(Logs, Replication, LSN),
+            Requests = send_pushes(Pids, Replicas, LSN, State, State#state.requests),
+            Pushed = Commits#{LSN := Commit#commit{left = acks_needed(State)}},
+            {noreply, State#state{requests = Requests, commits = Pushed}}
+    end.
+
+has_stopped_log([]) ->
+    false;
+has_stopped_log([{_Log, undefined} | _Rest]) ->
+    true;
+has_stopped_log([{_Log, _Pid} | Rest]) ->
+    has_stopped_log(Rest).
+
+send_pushes([], _Replicas, _LSN, _State, Requests) ->
+    Requests;
+send_pushes([{Log, Pid} | Rest], Replicas, LSN, State, Requests) ->
+    #state{epoch = Epoch, kcv = KCV, commits = #{LSN := Commit}} = State,
+    #commit{prev = Prev, entries = Entries} = Commit,
+    Body = body_for_log({batch, Entries}, Log, Replicas),
+    Push = {push, Epoch, Prev, LSN, KCV, Body},
+    Sent = gen_server:send_request(Pid, Push, {push, LSN}, Requests),
+    send_pushes(Rest, Replicas, LSN, State, Sent).
+
+%% The number of answers of LogServers that a commit needs. `ack =>
+%% replicas' is a planted defect.
+acks_needed(#state{ack = all, logs = Logs}) ->
+    length(Logs);
+acks_needed(#state{ack = replicas, replication = Replication}) ->
+    Replication.
+
+%% One LogServer has stored the record `LSN'. When the last one has, the
+%% process raises the read version and then answers the clients. A client
+%% that starts after an answer therefore gets a read version at or above
+%% the LSN.
+%%
+%% The process can receive an answer for a record that it has finished.
+%% This case occurs only with the planted defect `ack => replicas'.
+stored(LSN, State = #state{commits = Commits}) ->
+    case Commits of
+        #{LSN := Commit = #commit{left = 1}} ->
+            committed(LSN, Commit, State);
+        #{LSN := Commit = #commit{left = Left}} when Left > 1 ->
+            {noreply, State#state{commits = Commits#{LSN := Commit#commit{left = Left - 1}}}};
+        _Finished ->
+            {noreply, State}
+    end.
+
+committed(LSN, #commit{clients = Clients, time = Time}, State) ->
+    #state{kcv = KCV, commits = Commits} = State,
+    Live = live_after_commit(LSN, State),
+    ok = reply_committed(LSN, Clients),
+    Committed = State#state{
+        kcv = max(KCV, LSN),
+        live = Live,
+        commits = maps:remove(LSN, Commits)
+    },
+    close_if_idle(add_stats(#{push_us => now_us() - Time}, Committed)).
+
+%% With the planted defect `report => false', the read version does not
+%% follow the commits.
+live_after_commit(LSN, #state{report = true, live = Live}) ->
+    max(Live, LSN);
+live_after_commit(_LSN, #state{report = false, live = Live}) ->
+    Live.
+
+reply_committed(LSN, Clients) ->
+    lists:foreach(fun({Index, From}) -> reply_client(From, {ok, LSN, Index}) end, Clients).
+
+%% Closes the open batch, which has the transactions that arrived while
+%% earlier batches were in progress, if the Proxy is idle now.
+close_if_idle(State = #state{batch = [_ | _]}) ->
+    case is_idle(State) of
+        true ->
+            close_batch(State);
+        false ->
+            {noreply, State}
+    end;
+close_if_idle(State) ->
+    {noreply, State}.
 
 %% Starts a confirmation for the clients `Froms': takes the read version,
 %% and asks the LogServers whether the epoch is live. The read version is
 %% the highest commit version that every LogServer has stored. The process
 %% raises it before it answers the client of a commit, so the read version
 %% is at or above every commit that was acknowledged before this point.
-confirm(Froms, State = #state{epoch = Epoch, logs = Logs, replication = K, live = Live}) ->
-    #state{requests = Requests1, reads = Reads, next_read = Id} = State,
-    %% The process sends to a LogServer only if the LogServer runs.
-    Pids =
-        case State#state.confirm of
-            true -> [redwall_log:ref(Log) || Log <- Logs];
-            false -> []
-        end,
+%%
+%% The process sends to a LogServer only if the LogServer runs.
+confirm(Froms, State = #state{epoch = Epoch, live = Live, reads = Reads, next_read = Id}) ->
+    Pids = confirming_logs(State),
     Running = [Pid || Pid <- Pids, Pid =/= undefined],
-    Requests2 = lists:foldl(
-        fun(Pid, Acc) -> gen_server:send_request(Pid, {confirm, Epoch}, {confirm, Id}, Acc) end,
-        Requests1,
-        Running
-    ),
-    Needed =
-        case State#state.confirm of
-            true -> K;
-            %% The planted defect `confirm => false'.
-            false -> 0
-        end,
-    Read = #read{from = Froms, time = now_us(), version = Live, needed = Needed, unreachable = length(Pids) - length(Running)},
-    Round =
-        case State#state.read_version_share of
-            true -> Id;
-            false -> undefined
-        end,
-    State1 = State#state{requests = Requests2, reads = Reads#{Id => Read}, next_read = Id + 1, read_round = Round},
-    read_progress(Id, noproc, State1).
+    Requests = send_confirms(Running, Epoch, Id, State#state.requests),
+    Read = #read{
+        from = Froms,
+        time = now_us(),
+        version = Live,
+        needed = confirms_needed(State),
+        unreachable = length(Pids) - length(Running)
+    },
+    Confirming = State#state{
+        requests = Requests,
+        reads = Reads#{Id => Read},
+        next_read = Id + 1,
+        read_round = shared_round(Id, State)
+    },
+    read_progress(Id, noproc, Confirming).
+
+%% With the planted defect `confirm => false', the Proxy asks no LogServer
+%% and needs no confirmation.
+confirming_logs(#state{confirm = true, logs = Logs}) ->
+    [redwall_log:ref(Log) || Log <- Logs];
+confirming_logs(#state{confirm = false}) ->
+    [].
+
+send_confirms([], _Epoch, _Id, Requests) ->
+    Requests;
+send_confirms([Pid | Rest], Epoch, Id, Requests) ->
+    Sent = gen_server:send_request(Pid, {confirm, Epoch}, {confirm, Id}, Requests),
+    send_confirms(Rest, Epoch, Id, Sent).
+
+confirms_needed(#state{confirm = true, replication = Replication}) ->
+    Replication;
+confirms_needed(#state{confirm = false}) ->
+    0.
+
+%% The confirmation that later requests for a read version wait for.
+shared_round(Id, #state{read_version_share = true}) ->
+    Id;
+shared_round(_Id, #state{read_version_share = false}) ->
+    undefined.
 
 %% Answers the request for a read version `Id' when the Sequencer and
 %% enough LogServers have answered. Stops the Proxy when more than m - k
 %% LogServers of the epoch do not run: the epoch cannot be confirmed, and
 %% cannot commit. `Reason' is the reason of the last LogServer that the
 %% Proxy did not reach.
-read_progress(Id, Reason, State = #state{logs = Logs, replication = K, reads = Reads}) ->
-    case Reads of
-        #{Id := #read{unreachable = N}} when N > length(Logs) - K ->
+read_progress(Id, Reason, State = #state{logs = Logs, replication = Replication}) ->
+    case State#state.reads of
+        #{Id := #read{unreachable = Unreachable}} when Unreachable > length(Logs) - Replication ->
             fail({shutdown, {log, read_version, Reason}}, State);
-        #{Id := #read{from = Froms, time = Time, version = Version, needed = 0}} when Version =/= undefined ->
-            lists:foreach(fun(From) -> gen_server:reply(From, {ok, Version}) end, Froms),
-            State1 = add(#{read_rounds => 1, read_versions => length(Froms), read_us => now_us() - Time}, State#state{reads = maps:remove(Id, Reads)}),
-            case State1 of
-                #state{read_round = Id, read_queue = []} ->
-                    {noreply, State1#state{read_round = undefined}};
-                #state{read_round = Id, read_queue = Queue} ->
-                    %% The requests that arrived during this confirmation
-                    %% share the next one.
-                    confirm(lists:reverse(Queue), State1#state{read_round = undefined, read_queue = []});
-                _ ->
-                    {noreply, State1}
-            end;
+        #{Id := Read = #read{version = Version, needed = 0}} when Version =/= undefined ->
+            answer_read(Id, Read, State);
         _ ->
             {noreply, State}
     end.
 
-%% The answer to a request.
-answered({confirm, Id}, ok, State = #state{reads = Reads}) ->
-    case Reads of
-        #{Id := Read = #read{needed = N}} when N > 0 ->
-            read_progress(Id, noproc, State#state{reads = Reads#{Id := Read#read{needed = N - 1}}});
-        _ ->
-            %% The Proxy has answered the client, or has enough
-            %% confirmations.
-            {noreply, State}
-    end;
-answered({confirm, _Id}, {error, Reason}, State) ->
-    %% A Sequencer of a later epoch has locked the LogServer. The epoch of
-    %% the Proxy has ended.
-    fail({shutdown, {log, read_version, Reason}}, State);
-answered({push, LSN}, {ok, _DV}, State) ->
-    stored(LSN, State);
-answered({push, LSN}, {error, Reason}, State) ->
-    fail({shutdown, {log, LSN, Reason}}, State).
+answer_read(Id, #read{from = Froms, time = Time, version = Version}, State) ->
+    lists:foreach(fun(From) -> gen_server:reply(From, {ok, Version}) end, Froms),
+    Sums = #{read_rounds => 1, read_versions => length(Froms), read_us => now_us() - Time},
+    Answered = State#state{reads = maps:remove(Id, State#state.reads)},
+    confirm_queue(Id, add_stats(Sums, Answered)).
 
-reply_committed(LSN, Clients) ->
-    lists:foreach(fun({Index, From}) -> reply(From, {ok, LSN, Index}) end, Clients).
+%% The requests that arrived during the confirmation `Id' share the next
+%% confirmation.
+confirm_queue(Id, State = #state{read_round = Round}) when Round =/= Id ->
+    {noreply, State};
+confirm_queue(_Id, State = #state{read_queue = []}) ->
+    {noreply, State#state{read_round = undefined}};
+confirm_queue(_Id, State = #state{read_queue = Queue}) ->
+    confirm(lists:reverse(Queue), State#state{read_round = undefined, read_queue = []}).
 
-%% Sends the record to every LogServer of the epoch.
-push(LSN, State) ->
-    #state{epoch = Epoch, logs = Logs, replication = K, kcv = KCV, requests = Requests, commits = Commits} = State,
-    #{LSN := Commit = #commit{prev = Prev, entries = Entries}} = Commits,
-    Pids = [{Log, redwall_log:ref(Log)} || Log <- Logs],
-    case lists:keymember(undefined, 2, Pids) of
-        true ->
-            fail({shutdown, {log, LSN, noproc}}, State);
-        false ->
-            Replicas = redwall_log:replicas(Logs, K, LSN),
-            Requests1 = lists:foldl(
-                fun({Log, Pid}, Acc) ->
-                    Sent =
-                        case lists:member(Log, Replicas) of
-                            true -> {body, {batch, Entries}};
-                            false -> empty
-                        end,
-                    gen_server:send_request(Pid, {push, Epoch, Prev, LSN, KCV, Sent}, {push, LSN}, Acc)
-                end,
-                Requests,
-                Pids
-            ),
-            Needed =
-                case State#state.ack of
-                    all -> length(Logs);
-                    replicas -> K
-                end,
-            {noreply, State#state{requests = Requests1, commits = Commits#{LSN := Commit#commit{left = Needed}}}}
-    end.
+%% The part of a transaction that the Resolver needs, and the body of the
+%% record. A set and a clear of a key are writes of the key for the
+%% Resolver. A clear of a range is a write range.
+split_transaction(Transaction) when is_map(Transaction) ->
+    Sets = [{set, Key, Value} || {Key, Value} <- maps:get(writes, Transaction, [])],
+    Mutations = Sets ++ maps:get(mutations, Transaction, []),
+    ResolverPart = #{
+        read_version => maps:get(read_version, Transaction, 0),
+        reads => maps:get(reads, Transaction, []),
+        read_ranges => maps:get(read_ranges, Transaction, []),
+        writes => written_keys(Mutations, []),
+        write_ranges => [{Begin, End} || {clear_range, Begin, End} <- Mutations]
+    },
+    {ResolverPart, Mutations};
+split_transaction(Entry) ->
+    {#{read_version => 0, reads => [], writes => []}, Entry}.
 
-%% One LogServer has stored the record `LSN'. When the last one has, the
-%% process raises the read version and then answers the clients. A client
-%% that starts after an answer therefore gets a read version at or above
-%% the LSN.
-stored(LSN, State = #state{kcv = KCV, live = Live, commits = Commits}) ->
-    case Commits of
-        #{LSN := #commit{clients = Clients, left = 1, time = Time}} ->
-            Live1 =
-                case State#state.report of
-                    true -> max(Live, LSN);
-                    %% The planted defect `report => false': the read
-                    %% version does not follow the commits.
-                    false -> Live
-                end,
-            ok = reply_committed(LSN, Clients),
-            State1 = State#state{kcv = max(KCV, LSN), live = Live1, commits = maps:remove(LSN, Commits)},
-            close_if_idle(add(#{push_us => now_us() - Time}, State1));
-        #{LSN := Commit = #commit{left = N}} when N > 1 ->
-            {noreply, State#state{commits = Commits#{LSN := Commit#commit{left = N - 1}}}};
-        _ ->
-            %% The process has counted enough answers. This case occurs
-            %% only with the planted defect `ack => replicas'.
-            {noreply, State}
+written_keys([], Keys) ->
+    lists:reverse(Keys);
+written_keys([Mutation | Rest], Keys) ->
+    case Mutation of
+        {set, Key, _Value} ->
+            written_keys(Rest, [Key | Keys]);
+        {set_versionstamp, Key} ->
+            written_keys(Rest, [Key | Keys]);
+        {clear, Key} ->
+            written_keys(Rest, [Key | Keys]);
+        {clear_range, _Begin, _End} ->
+            written_keys(Rest, Keys)
     end.
 
 %% Whether the Proxy closes the open batch at once: no earlier batch
 %% waits for the Resolver, and fewer than `batch_depth' batches are in
 %% progress.
-idle(#state{batch_idle = Idle, commits = Commits, batch_depth = Depth}) ->
+is_idle(#state{batch_idle = Idle, commits = Commits, batch_depth = Depth}) ->
     Idle andalso map_size(Commits) < Depth.
 
-%% Closes the open batch, which has the transactions that arrived while
-%% earlier batches were in progress, if the Proxy is idle now.
-close_if_idle(State = #state{batch = [_ | _]}) ->
-    case idle(State) of
-        true -> close_batch(State);
-        false -> {noreply, State}
-    end;
-close_if_idle(State) ->
-    {noreply, State}.
+%% The LogServers that replicate a record receive the body. The other
+%% LogServers receive an empty body.
+body_for_log(Body, Log, Replicas) ->
+    case lists:member(Log, Replicas) of
+        true ->
+            {body, Body};
+        false ->
+            empty
+    end.
+
+%% Answers the client of a transaction. The transaction of the process
+%% itself has no client.
+reply_client(internal, _Reply) ->
+    ok;
+reply_client(From, Reply) ->
+    gen_server:reply(From, Reply),
+    ok.
+
+fail(Reason, State) ->
+    {stop, Reason, reply_unknown_result(State)}.
+
+%% Answers every client that waits: the clients of the closed batches and
+%% the clients of the open batch.
+reply_unknown_result(State = #state{commits = Commits, batch = Batch}) ->
+    ok = reply_unknown_result_of_commits(maps:values(Commits)),
+    Froms = [From || {From, _ResolverPart, _Entry} <- Batch],
+    lists:foreach(fun(From) -> reply_client(From, {error, commit_unknown_result}) end, Froms),
+    State#state{commits = #{}, batch = []}.
+
+reply_unknown_result_of_commits([]) ->
+    ok;
+reply_unknown_result_of_commits([#commit{clients = Clients} | Rest]) ->
+    Froms = [From || {_Index, From} <- Clients],
+    lists:foreach(fun(From) -> reply_client(From, {error, commit_unknown_result}) end, Froms),
+    reply_unknown_result_of_commits(Rest).
 
 now_us() ->
     erlang:monotonic_time(microsecond).
 
 %% Adds to the sums of `info/1', and keeps the longest single time.
-add(Sums, State = #state{stats = Stats}) ->
-    Stats1 = maps:merge_with(fun(_Key, A, B) -> A + B end, Stats, Sums),
-    Stats2 = maps:fold(
-        fun(Key, Value, Acc) ->
-            case max_key(Key) of
-                none -> Acc;
-                MaxKey -> Acc#{MaxKey => max(Value, maps:get(MaxKey, Acc, 0))}
-            end
-        end,
-        Stats1,
-        Sums
-    ),
-    State#state{stats = Stats2}.
+add_stats(Sums, State = #state{stats = Stats}) ->
+    Summed = maps:merge_with(fun(_Key, Sum, Added) -> Sum + Added end, Stats, Sums),
+    State#state{stats = keep_longest_times(maps:to_list(Sums), Summed)}.
 
-max_key(wait_us) -> wait_max_us;
-max_key(version_us) -> version_max_us;
-max_key(resolve_us) -> resolve_max_us;
-max_key(push_us) -> push_max_us;
-max_key(report_us) -> report_max_us;
-max_key(read_us) -> read_max_us;
-max_key(_Count) -> none.
+keep_longest_times([], Stats) ->
+    Stats;
+keep_longest_times([{Key, Value} | Rest], Stats) ->
+    case max_key(Key) of
+        none ->
+            keep_longest_times(Rest, Stats);
+        MaxKey ->
+            Longest = max(Value, maps:get(MaxKey, Stats, 0)),
+            keep_longest_times(Rest, Stats#{MaxKey => Longest})
+    end.
 
-fail(Reason, State) ->
-    {stop, Reason, unknown(State)}.
-
-%% Answers every client that waits: the clients of the closed batches and
-%% the clients of the open batch.
-unknown(State = #state{commits = Commits, batch = Batch}) ->
-    Waiting =
-        [From || #commit{clients = Clients} <- maps:values(Commits), {_Index, From} <- Clients] ++
-            [From || {From, _Resolved, _Entry} <- Batch],
-    lists:foreach(fun(From) -> reply(From, {error, commit_unknown_result}) end, Waiting),
-    State#state{commits = #{}, batch = []}.
+max_key(wait_us) ->
+    wait_max_us;
+max_key(version_us) ->
+    version_max_us;
+max_key(resolve_us) ->
+    resolve_max_us;
+max_key(push_us) ->
+    push_max_us;
+max_key(report_us) ->
+    report_max_us;
+max_key(read_us) ->
+    read_max_us;
+max_key(_Count) ->
+    none.

@@ -1,4 +1,6 @@
 %% @private
+%% The application callback module of redwall. The application starts the
+%% supervisor `redwall_sup'.
 -module(redwall_app).
 
 -behaviour(application).

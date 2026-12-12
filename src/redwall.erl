@@ -339,21 +339,22 @@
 -compile({no_auto_import, [get/1]}).
 
 -export([open/0, open/1, profile/1, create_transaction/1, transactional/2, snapshot/1]).
--export([get/2, get_range/3, get_range/4, get_key/2, select/4, select/5, set/3, clear/2, clear_range/3]).
+-export([get/2, get_range/3, get_range/4, get_key/2, select/4, select/5]).
+-export([set/3, clear/2, clear_range/3]).
 -export([get_mapped_range/4, get_mapped_range/5]).
 -export([get_range_startswith/2, clear_range_startswith/2]).
 -export([commit/1, reset/1, cancel/1, cancel/2, on_error/2, wait/1, wait/2, set_option/2]).
 -export([watch/2, watch/3, get_and_watch/2, set_and_watch/3, clear_and_watch/2, has_watches/1]).
--export([is_ready/1, get_error/1, get/1, block_until_ready/1, wait_for_any/1, wait_for_any/2, wait_for_all/1, wait_for_all/2]).
+-export([is_ready/1, get_error/1, get/1, block_until_ready/1]).
+-export([wait_for_any/1, wait_for_any/2, wait_for_all/1, wait_for_all/2]).
 -export([get_read_version/1, set_read_version/2, get_committed_version/1, get_versionstamp/1]).
 -export([add_read_conflict_key/2, add_read_conflict_range/3, is_read_only/1]).
 
--export_type([database/0, transaction/0, snapshot/0, key/0, value/0, profile/0, mapper/0, mapped_kv/0, future/0]).
+-export_type([database/0, transaction/0, snapshot/0, key/0, value/0, profile/0]).
+-export_type([mapper/0, mapped_kv/0, future/0]).
 
-%% The future of a watch. See "Watches" in the module documentation. The
-%% third element has the process of the watch, the state of the future
-%% and the counter of the watches of the database.
--type future() :: {redwall_future, reference(), {pid(), atomics:atomics_ref(), atomics:atomics_ref() | undefined}}.
+%% The future of a watch. See "Watches" in the module documentation.
+-type future() :: redwall_watch:future().
 
 -type key() :: term().
 -type value() :: term().
@@ -406,51 +407,27 @@
 -define(IS_SS, {redwall_snapshot, _}).
 -define(IS_FUTURE, {redwall_future, _, _}).
 
--define(TIMEOUT_MS, 5000).
-%% DEFAULT_BACKOFF, DEFAULT_MAX_BACKOFF and FUTURE_VERSION_RETRY_DELAY of
-%% `fdbclient/ClientKnobs.cpp', in milliseconds.
+%% DEFAULT_BACKOFF and DEFAULT_MAX_BACKOFF of `fdbclient/ClientKnobs.cpp',
+%% in milliseconds.
 -define(BACKOFF_MS, 10).
 -define(MAX_BACKOFF_MS, 1000).
--define(FUTURE_VERSION_RETRY_DELAY_MS, 10).
-%% DEFAULT_MAX_OUTSTANDING_WATCHES, WATCH_POLLING_TIME and
-%% WRONG_SHARD_SERVER_DELAY of `fdbclient/ClientKnobs.cpp', the last two
-%% in milliseconds. The time limit of a request of a watch is above
-%% WATCH_TIMEOUT, the time limit of the StorageServer.
--define(MAX_WATCHES, 10000).
--define(WATCH_POLLING_TIME_MS, 1000).
--define(WRONG_SHARD_SERVER_DELAY_MS, 10).
--define(WATCH_CALL_TIMEOUT_MS, 35000).
 
--define(TRANSACTION_TOO_OLD, 1007).
--define(FUTURE_VERSION, 1009).
--define(NOT_COMMITTED, 1020).
--define(COMMIT_UNKNOWN_RESULT, 1021).
--define(COMMIT_UNKNOWN_RESULT_FATAL, 1022).
--define(TRANSACTION_CANCELLED, 1025).
--define(TOO_MANY_WATCHES, 1032).
--define(OPERATION_CANCELLED, 1101).
--define(PROCESS_BEHIND, 1037).
--define(GET_MAPPED_RANGE_READS_YOUR_WRITES, 2039).
 -define(UNSUPPORTED_OPERATION, 2108).
-
-%% ---------------------------------------------------------------------------
-%% Database and transaction
-%% ---------------------------------------------------------------------------
 
 %% @doc Returns a database. Without the options `proxy' and `storage', the
 %% database uses the worker and the StorageServer that the redwall
-%% application started on this node (see "Start" in `docs/cluster.md'): the Proxy is
-%% the process of the current epoch, and the StorageServers are the
-%% StorageServers of the cluster, from the information of the
+%% application started on this node (see "Start" in `docs/cluster.md'): the
+%% Proxy is the process of the current epoch, and the StorageServers are
+%% the StorageServers of the cluster, from the information of the
 %% ClusterController that the worker of this node has. A node without a
 %% StorageServer reads from the StorageServers of other nodes by message.
 %% The call raises `no_worker' if the node has no worker.
 %%
 %% With the options, the function returns a database for a Proxy and for
-%% one StorageServer or several. The Proxy is a process, or a function that returns the process
-%% that runs now. `storage' is a process, a list of processes, or a
-%% function that returns one of the two. With `direct => false', no read
-%% uses the ETS table of a StorageServer.
+%% one StorageServer or several. The Proxy is a process, or a function that
+%% returns the process that runs now. `storage' is a process, a list of
+%% processes, or a function that returns one of the two. With
+%% `direct => false', no read uses the ETS table of a StorageServer.
 %%
 %% `retry_delay_ms' is the first backoff of `on_error/2' after a conflict,
 %% in milliseconds. The default is 10, which is `DEFAULT_BACKOFF' of
@@ -467,17 +444,28 @@
 %% is the time limit of one request of a watch to a StorageServer. The
 %% default is 35,000. See "Watches" in the module documentation.
 -spec open(servers()) -> database().
-open(Servers) when not is_map_key(proxy, Servers); not is_map_key(storage, Servers) ->
-    open(maps:merge(local(), Servers));
 open(Servers = #{proxy := _, storage := _}) ->
     Options = maps:with(
-        [proxy, storage, direct, retry_delay_ms, max_retry_delay_ms, automatic_idempotency, keys, max_watches, watch_call_timeout_ms, watch_verify],
+        [
+            proxy,
+            storage,
+            direct,
+            retry_delay_ms,
+            max_retry_delay_ms,
+            automatic_idempotency,
+            keys,
+            max_watches,
+            watch_call_timeout_ms,
+            watch_verify
+        ],
         Servers
     ),
     _ = lists:member(maps:get(keys, Options, any), [any, list, binary]) orelse error(badarg),
-    %% The counter of the watches of this database.
-    Count = atomics:new(1, [{signed, true}]),
-    {redwall_database, maps:merge(profile(maps:get(profile, Servers, default)), Options#{watch_count => Count})}.
+    WatchCount = atomics:new(1, [{signed, true}]),
+    Profile = profile(maps:get(profile, Servers, default)),
+    {redwall_database, maps:merge(Profile, Options#{watch_count => WatchCount})};
+open(Servers) when is_map(Servers) ->
+    open(maps:merge(local(), Servers)).
 
 %% @equiv open(#{})
 -spec open() -> database().
@@ -487,64 +475,62 @@ open() ->
 %% The Proxy and the StorageServers for a node that runs the redwall
 %% application with a worker. The worker of this node has the information
 %% of the ClusterController about the database: the process of the
-%% current epoch, and the StorageServers of the cluster. The
-%% StorageServers of this node are the first ones, so a read uses the ETS
-%% tables of this node if the node has a StorageServer.
+%% current epoch, and the StorageServers of the cluster.
 local() ->
     _ = whereis(redwall_worker) =:= undefined andalso error(no_worker),
-    Proxy = fun() ->
-        case redwall_worker:db_info() of
-            #{proxies := [Process | _]} -> Process;
-            _ -> undefined
-        end
-    end,
-    Storage = fun() ->
-        case redwall_worker:storages(redwall_worker) of
-            undefined ->
-                undefined;
-            Storages ->
-                {Here, Others} = lists:partition(fun(Pid) -> node(Pid) =:= node() end, Storages),
-                Here ++ Others
-        end
-    end,
-    #{proxy => Proxy, storage => Storage}.
+    #{proxy => fun local_proxy/0, storage => fun local_storages/0}.
+
+local_proxy() ->
+    case redwall_worker:db_info() of
+        #{proxies := [Process | _]} ->
+            Process;
+        _ ->
+            undefined
+    end.
+
+%% The StorageServers of this node are the first ones, so a read uses the
+%% ETS tables of this node if the node has a StorageServer.
+local_storages() ->
+    case redwall_worker:storages(redwall_worker) of
+        undefined ->
+            undefined;
+        Storages ->
+            {Here, Others} = lists:partition(fun(Pid) -> node(Pid) =:= node() end, Storages),
+            Here ++ Others
+    end.
 
 %% @doc Returns the client options of a profile.
--spec profile(profile()) -> #{direct := boolean(), retry_delay_ms := number(), max_retry_delay_ms := number()}.
+-spec profile(profile()) ->
+    #{direct := boolean(), retry_delay_ms := number(), max_retry_delay_ms := number()}.
 profile(default) ->
     #{direct => true, retry_delay_ms => ?BACKOFF_MS, max_retry_delay_ms => ?MAX_BACKOFF_MS};
 profile(ets) ->
     #{direct => true, retry_delay_ms => 1, max_retry_delay_ms => 100}.
 
 -spec create_transaction(database()) -> transaction().
-create_transaction({redwall_database, Servers}) ->
-    Table = ets:new(redwall_transaction, [ordered_set, public]),
-    true = ets:insert(Table, [{db, Servers}, {state, open}, {seq, 0}, {backoff, maps:get(retry_delay_ms, Servers, ?BACKOFF_MS)}]),
-    _ = maps:get(automatic_idempotency, Servers, false) andalso ets:insert(Table, {idempotency, auto}),
-    {redwall_transaction, Table}.
+create_transaction(?IS_DB = Db) ->
+    redwall_tx:create(Db).
 
 %% @doc Sets an option of the transaction. The only option is
 %% `automatic_idempotency'. See "Idempotency" in the module
 %% documentation. The transaction keeps the option over `reset/1'.
 -spec set_option(transaction(), automatic_idempotency) -> ok.
 set_option(?IS_TX = Tx, automatic_idempotency) ->
-    {Table, _} = table(Tx),
-    true = ets:insert(Table, {idempotency, auto}),
-    ok.
+    redwall_tx:set_option(Tx, automatic_idempotency).
 
 %% @doc Runs `Fun' in a transaction, and commits the transaction. After an
 %% error that `on_error/2' accepts, `transactional/2' runs `Fun' again. With
 %% a transaction or a snapshot as the first argument, the function runs
 %% `Fun' and does not commit.
--spec transactional(database() | transaction() | snapshot(), fun((transaction() | snapshot()) -> Result)) -> Result.
+-spec transactional(
+    database() | transaction() | snapshot(), fun((transaction() | snapshot()) -> Result)
+) -> Result.
 transactional(?IS_DB = Db, Fun) when is_function(Fun, 1) ->
-    Tx = {redwall_transaction, Table} = create_transaction(Db),
+    Tx = create_transaction(Db),
     try
         attempt(Tx, Fun)
     after
-        %% A watch of a transaction that did not commit.
-        ok = fail_watches(Table, ?TRANSACTION_CANCELLED),
-        ets:delete(Table)
+        redwall_tx:delete(Tx)
     end;
 transactional(?IS_TX = Tx, Fun) when is_function(Fun, 1) ->
     Fun(Tx);
@@ -554,27 +540,35 @@ transactional(?IS_SS = Snapshot, Fun) when is_function(Fun, 1) ->
 attempt(Tx, Fun) ->
     try
         Result = Fun(Tx),
-        case is_read_only(Tx) andalso not has_watches(Tx) of
-            true -> ok;
-            false -> ok = wait(commit(Tx))
-        end,
-        {ok, Result}
-    of
-        {ok, Value} -> Value
+        ok = commit_if_needed(Tx),
+        Result
     catch
         error:{erlfdb_error, Code} ->
             ok = wait(on_error(Tx, Code)),
             attempt(Tx, Fun)
     end.
 
+%% A transaction with a watch commits also without a mutation, because the
+%% watch starts at the commit.
+commit_if_needed(Tx) ->
+    case is_read_only(Tx) andalso not has_watches(Tx) of
+        true ->
+            ok;
+        false ->
+            ok = wait(commit(Tx))
+    end.
+
 %% @doc Returns an object for reads without read conflict keys.
 -spec snapshot(transaction() | snapshot()) -> snapshot().
-snapshot(?IS_TX = Tx) -> {redwall_snapshot, Tx};
-snapshot(?IS_SS = Snapshot) -> Snapshot.
+snapshot(?IS_TX = Tx) ->
+    {redwall_snapshot, Tx};
+snapshot(?IS_SS = Snapshot) ->
+    Snapshot.
 
 %% @equiv wait(Future, [])
 -spec wait(future() | Result) -> ok | Result.
-wait(Future) -> wait(Future, []).
+wait(Future) ->
+    wait(Future, []).
 
 %% @doc Returns the result of a future. The future of a watch gives `ok'
 %% when it is ready, and raises its error. Another future of redwall is
@@ -594,7 +588,8 @@ wait(?IS_FUTURE = Future, Options) ->
             get(Future);
         false ->
             receive
-                {MsgRef, ready} -> get(Future)
+                {MsgRef, ready} ->
+                    get(Future)
             after proplists:get_value(timeout, Options, infinity) ->
                 error({timeout, Future})
             end
@@ -605,27 +600,26 @@ wait(Result, _Options) ->
 %% Removes the message of a future from the mailbox of the caller.
 flush(MsgRef) ->
     receive
-        {MsgRef, ready} -> ok
-    after 0 -> ok
+        {MsgRef, ready} ->
+            ok
+    after 0 ->
+        ok
     end.
 
 %% @doc Whether the future is ready: it has a result or an error, or it
 %% is cancelled.
 -spec is_ready(future() | term()) -> boolean().
-is_ready({redwall_future, _MsgRef, {_Pid, Status, _Count}}) -> atomics:get(Status, 1) =/= 0;
-is_ready(_Result) -> true.
+is_ready({redwall_future, _MsgRef, {_Pid, _Status, _Count}} = Future) ->
+    redwall_watch:is_ready(Future);
+is_ready(_Result) ->
+    true.
 
 %% @doc Returns `ok' for a future that is ready without an error, and
 %% `{erlfdb_error, Code}' for a future with an error. A future that is not
 %% ready gives `{erlfdb_error, 2015}', `future_not_set'.
 -spec get_error(future() | term()) -> ok | {erlfdb_error, integer()}.
-get_error({redwall_future, _MsgRef, {_Pid, Status, _Count}}) ->
-    case atomics:get(Status, 1) of
-        0 -> {erlfdb_error, 2015};
-        1 -> ok;
-        -1 -> {erlfdb_error, ?OPERATION_CANCELLED};
-        Code -> {erlfdb_error, Code}
-    end;
+get_error({redwall_future, _MsgRef, {_Pid, _Status, _Count}} = Future) ->
+    redwall_watch:get_error(Future);
 get_error(_Result) ->
     ok.
 
@@ -634,8 +628,10 @@ get_error(_Result) ->
 -spec get(future() | Result) -> ok | Result.
 get(?IS_FUTURE = Future) ->
     case get_error(Future) of
-        ok -> ok;
-        Error -> error(Error)
+        ok ->
+            ok;
+        Error ->
+            error(Error)
     end;
 get(Result) ->
     Result.
@@ -650,7 +646,8 @@ block_until_ready(?IS_FUTURE = Future) ->
             flush(MsgRef);
         false ->
             receive
-                {MsgRef, ready} -> ok
+                {MsgRef, ready} ->
+                    ok
             end
     end;
 block_until_ready(_Result) ->
@@ -669,22 +666,27 @@ wait_for_any(Futures, Options) ->
         [Ready | _] ->
             Ready;
         [] ->
-            %% A selective receive for the references of the futures.
-            Refs = [MsgRef || {redwall_future, MsgRef, _Watch} <- Futures],
-            receive
-                {MsgRef, ready} when is_reference(MsgRef), Refs =/= [] ->
-                    case lists:keyfind(MsgRef, 2, Futures) of
-                        false ->
-                            %% The message of another future. It goes to
-                            %% the end of the mailbox.
-                            self() ! {MsgRef, ready},
-                            wait_for_any(Futures, Options);
-                        Future ->
-                            Future
-                    end
-            after proplists:get_value(timeout, Options, infinity) ->
-                error({timeout, Futures})
-            end
+            wait_for_any_message(Futures, Options)
+    end.
+
+%% A selective receive for the references of the futures.
+wait_for_any_message(Futures, Options) ->
+    Refs = [MsgRef || {redwall_future, MsgRef, _Watch} <- Futures],
+    receive
+        {MsgRef, ready} when is_reference(MsgRef), Refs =/= [] ->
+            future_of_message(MsgRef, Futures, Options)
+    after proplists:get_value(timeout, Options, infinity) ->
+        error({timeout, Futures})
+    end.
+
+%% The message of another future goes to the end of the mailbox.
+future_of_message(MsgRef, Futures, Options) ->
+    case lists:keyfind(MsgRef, 2, Futures) of
+        false ->
+            self() ! {MsgRef, ready},
+            wait_for_any(Futures, Options);
+        Future ->
+            Future
     end.
 
 %% @equiv wait_for_all(Futures, [])
@@ -696,10 +698,6 @@ wait_for_all(Futures) ->
 -spec wait_for_all([future() | term()], [{timeout, timeout()} | term()]) -> [term()].
 wait_for_all(Futures, Options) ->
     [wait(Future, Options) || Future <- Futures].
-
-%% ---------------------------------------------------------------------------
-%% Watches
-%% ---------------------------------------------------------------------------
 
 %% @equiv watch(DbOrTx, Key, [])
 -spec watch(database() | transaction() | snapshot(), key()) -> future().
@@ -726,28 +724,7 @@ watch(?IS_DB = Db, Key, Options) ->
 watch({redwall_snapshot, Tx}, Key, Options) ->
     watch(Tx, Key, Options);
 watch(?IS_TX = Tx, Key, Options) when is_list(Options) ->
-    {Table, _} = table(Tx),
-    To = proplists:get_value(to, Options, self()),
-    true = is_pid(To) orelse error(badarg),
-    Value = read_own(Table, Key, true),
-    [{db, Servers}] = ets:lookup(Table, db),
-    Count = maps:get(watch_count, Servers, undefined),
-    ok = count_watch(Count, maps:get(max_watches, Servers, ?MAX_WATCHES)),
-    MsgRef = make_ref(),
-    Status = atomics:new(1, [{signed, true}]),
-    Watch = #{
-        ref => MsgRef,
-        to => To,
-        owner => ets:info(Table, owner),
-        status => Status,
-        count => Count,
-        servers => Servers,
-        key => Key,
-        value => Value
-    },
-    Pid = spawn(fun() -> watcher(Watch) end),
-    true = ets:insert(Table, [{{watch, MsgRef}, Key, Value, Pid}, {has_watches, true}]),
-    {redwall_future, MsgRef, {Pid, Status, Count}}.
+    redwall_tx:watch(Tx, Key, Options).
 
 %% @doc Reads `Key' and creates a watch on it, in one transaction. The
 %% function is `erlfdb:get_and_watch/2'.
@@ -779,275 +756,27 @@ clear_and_watch(?IS_DB = Db, Key) ->
 %% @doc Whether the transaction has created a watch since its start or
 %% its last reset.
 -spec has_watches(transaction() | snapshot()) -> boolean().
-has_watches({redwall_snapshot, Tx}) -> has_watches(Tx);
-has_watches({redwall_transaction, Table}) -> ets:member(Table, has_watches).
+has_watches(TxOrSnapshot) ->
+    redwall_tx:has_watches(TxOrSnapshot).
 
 %% @doc Cancels the future of a watch. The watch ends, and `wait/1' of the
 %% future raises 1101, `operation_cancelled'. With `{flush, true}', the
 %% function removes the message of the future from the mailbox of the
 %% caller.
 -spec cancel(future(), [{flush, boolean()}]) -> ok.
-cancel({redwall_future, MsgRef, {Pid, Status, Count}}, Options) ->
-    case atomics:compare_exchange(Status, 1, 0, -1) of
-        ok -> uncount_watch(Count);
-        _Ready -> ok
-    end,
-    true = exit(Pid, shutdown),
+cancel({redwall_future, MsgRef, {_Pid, _Status, _Count}} = Future, Options) ->
+    ok = redwall_watch:cancel(Future),
     case proplists:get_value(flush, Options, false) of
-        true -> flush(MsgRef);
-        false -> ok
-    end.
-
-%% Adds 1 to the number of watches of the database, or raises 1032.
-count_watch(undefined, _Max) ->
-    ok;
-count_watch(Count, Max) ->
-    case atomics:add_get(Count, 1, 1) > Max of
         true ->
-            ok = atomics:sub(Count, 1, 1),
-            error({erlfdb_error, ?TOO_MANY_WATCHES});
+            flush(MsgRef);
         false ->
             ok
     end.
 
-uncount_watch(undefined) -> ok;
-uncount_watch(Count) -> atomics:sub(Count, 1, 1).
-
-%% Sends the message to the process of each watch of the transaction that
-%% waits for the commit, and removes the watches from the transaction.
-tell_watches(Table, Message) ->
-    lists:foreach(
-        fun({{watch, MsgRef}, _Key, _Value, Pid}) ->
-            Pid ! {redwall_watch, MsgRef, Message},
-            true = ets:delete(Table, {watch, MsgRef})
-        end,
-        ets:match_object(Table, {{watch, '_'}, '_', '_', '_'})
-    ).
-
-%% The futures of the watches of the transaction get the error `Code'.
-fail_watches(Table, Code) ->
-    tell_watches(Table, {error, Code}).
-
-%% The transaction sets or clears `Key'. `New' is the new value. A watch
-%% of the transaction on the key with another value is ready.
-own_change(Table, Key, New) ->
-    Guards = [{'==', '$2', {const, Key}}, {'=/=', '$3', {const, New}}],
-    fire_own(Table, ets:select(Table, [{{{watch, '$1'}, '$2', '$3', '$4'}, Guards, [{{'$1', '$4'}}]}])).
-
-%% The transaction clears the keys of a range.
-own_clear_range(Table, Begin, End) ->
-    Guards = [{'>=', '$2', {const, Begin}}, {'<', '$2', {const, End}}, {'=/=', '$3', not_found}],
-    fire_own(Table, ets:select(Table, [{{{watch, '$1'}, '$2', '$3', '$4'}, Guards, [{{'$1', '$4'}}]}])).
-
-fire_own(Table, Watches) ->
-    lists:foreach(
-        fun({MsgRef, Pid}) ->
-            Pid ! {redwall_watch, MsgRef, fire},
-            true = ets:delete(Table, {watch, MsgRef})
-        end,
-        Watches
-    ).
-
-%% The process of one watch. It waits for the commit of the transaction,
-%% and then follows the watch at the StorageServers. See "Watches" in the
-%% module documentation.
-watcher(Watch0 = #{ref := MsgRef, to := To, owner := Owner}) ->
-    ToMonitor = monitor(process, To),
-    OwnerMonitor = monitor(process, Owner),
-    Watch = Watch0#{to_monitor => ToMonitor},
-    receive
-        {redwall_watch, MsgRef, fire} ->
-            watch_done(Watch, 1);
-        {redwall_watch, MsgRef, {error, Code}} ->
-            watch_done(Watch, Code);
-        {redwall_watch, MsgRef, {start, Version}} ->
-            true = demonitor(OwnerMonitor, [flush]),
-            watch_send(Watch, Version, erlang:phash2(Version));
-        {'DOWN', ToMonitor, process, _Pid, _Reason} ->
-            watch_done(Watch, -1);
-        {'DOWN', OwnerMonitor, process, _Pid, _Reason} ->
-            %% The table of the transaction does not exist.
-            watch_done(Watch, ?TRANSACTION_CANCELLED)
-    end.
-
-%% Ends the watch. `Result' is 1 for a ready future, -1 for a cancelled
-%% one, or an error code. The process `To' receives the message of the
-%% future, unless the future is cancelled.
-watch_done(#{ref := MsgRef, to := To, status := Status, count := Count}, Result) ->
-    case atomics:compare_exchange(Status, 1, 0, Result) of
-        ok ->
-            ok = uncount_watch(Count),
-            _ = Result =/= -1 andalso (To ! {MsgRef, ready}),
-            ok;
-        _Cancelled ->
-            ok
-    end.
-
-%% Sends the watch with the version `Version' to a StorageServer. `Turn'
-%% selects the StorageServer.
-watch_send(Watch = #{servers := Servers, key := Key, value := Value}, Version, Turn) ->
-    ok = watch_flush(),
-    case watch_storage(Servers, Turn) of
-        none ->
-            watch_again(Watch, Version, Turn + 1, ?WRONG_SHARD_SERVER_DELAY_MS);
-        Storage ->
-            Timeout = maps:get(watch_call_timeout_ms, Servers, ?WATCH_CALL_TIMEOUT_MS),
-            Tag = redwall_storage:watch_request(Storage, Key, Value, Version),
-            case watch_answer(Watch, Tag, Timeout) of
-                stop ->
-                    ok;
-                {ok, Changed} ->
-                    case maps:get(watch_verify, Servers, true) of
-                        true -> watch_verify(Watch, Version, Turn, Changed);
-                        %% The planted defect `watch_verify => false'.
-                        false -> watch_done(Watch, 1)
-                    end;
-                {error, timed_out} ->
-                    watch_again(Watch, Version, Turn, ?FUTURE_VERSION_RETRY_DELAY_MS);
-                {error, watch_cancelled} ->
-                    watch_again(Watch, Version, Turn, ?WATCH_POLLING_TIME_MS);
-                {error, _Reason} ->
-                    watch_again(Watch, Version, Turn + 1, ?WRONG_SHARD_SERVER_DELAY_MS)
-            end
-    end.
-
-%% Waits for the answer of a StorageServer to a watch. The result is
-%% `stop' if the process `To' has ended in that time.
-watch_answer(Watch = #{to_monitor := ToMonitor}, Tag, Timeout) ->
-    receive
-        {'DOWN', ToMonitor, process, _Pid, _Reason} ->
-            ok = watch_done(Watch, -1),
-            stop;
-        {redwall_watch_answer, Tag, Answer} ->
-            true = demonitor(Tag, [flush]),
-            Answer;
-        {'DOWN', Tag, process, _Storage, Reason} ->
-            {error, Reason}
-    after Timeout ->
-        true = demonitor(Tag, [flush]),
-        {error, timeout}
-    end.
-
-%% Removes the answers to the requests that had no answer in their time
-%% limit.
-watch_flush() ->
-    receive
-        {redwall_watch_answer, _Tag, _Answer} -> watch_flush()
-    after 0 -> ok
-    end.
-
-%% Waits, and then reads the key before the next request.
-watch_again(Watch, Version, Turn, Ms) ->
-    case watch_pause(Watch, Ms) of
-        ok -> watch_verify(Watch, Version, Turn, 0);
-        stop -> ok
-    end.
-
-%% Reads the key at a read version at or above `Changed'. The future is
-%% ready if the value differs from the value of the watch. Otherwise the
-%% process sends the watch again with the read version.
-watch_verify(Watch = #{servers := Servers, key := Key, value := Value}, Version, Turn, Changed) ->
-    case watch_read(Servers, Key) of
-        {ok, ReadVersion, _Now} when ReadVersion < Version ->
-            %% The versions start again after a reset of the database.
-            watch_done(Watch, 1);
-        {ok, ReadVersion, _Now} when ReadVersion < Changed ->
-            %% The record `Changed' is not committed, or a recovery will
-            %% discard it.
-            case watch_pause(Watch, ?FUTURE_VERSION_RETRY_DELAY_MS) of
-                ok -> watch_verify(Watch, Version, Turn, Changed);
-                stop -> ok
-            end;
-        {ok, _ReadVersion, Now} when Now =/= Value ->
-            watch_done(Watch, 1);
-        {ok, ReadVersion, _Same} ->
-            watch_send(Watch, ReadVersion, Turn);
-        error ->
-            case watch_pause(Watch, ?FUTURE_VERSION_RETRY_DELAY_MS) of
-                ok when Changed =:= 0 -> watch_send(Watch, Version, Turn + 1);
-                ok -> watch_verify(Watch, Version, Turn, Changed);
-                stop -> ok
-            end
-    end.
-
-%% Waits for `Ms'. The result is `stop' if the process `To' has ended.
-watch_pause(Watch = #{to_monitor := ToMonitor}, Ms) ->
-    receive
-        {'DOWN', ToMonitor, process, _Pid, _Reason} ->
-            ok = watch_done(Watch, -1),
-            stop
-    after Ms -> ok
-    end.
-
-%% A read version, and the value of the key at that read version, in a
-%% transaction of its own.
-watch_read(Servers, Key) ->
-    Table = ets:new(redwall_transaction, [ordered_set, public]),
-    true = ets:insert(Table, [{db, Servers}, {state, open}, {seq, 0}]),
-    try
-        Version = read_version(Table),
-        case read(Table, {key, Key}) of
-            {ok, Value, _Written} -> {ok, Version, {ok, Value}};
-            not_found -> {ok, Version, not_found}
-        end
-    catch
-        error:{erlfdb_error, _Code} -> error
-    after
-        ets:delete(Table)
-    end.
-
-%% The StorageServer of the turn `Turn', or `none'.
-watch_storage(#{storage := Storage}, Turn) ->
-    Named =
-        case is_function(Storage, 0) of
-            true -> Storage();
-            false -> Storage
-        end,
-    case Named of
-        undefined -> none;
-        [] -> none;
-        [_ | _] -> lists:nth(Turn rem length(Named) + 1, Named);
-        One -> One
-    end.
-
-%% ---------------------------------------------------------------------------
-%% Reads
-%% ---------------------------------------------------------------------------
-
 %% @doc Reads the value of `Key'. The result is the value or `not_found'.
 -spec get(transaction() | snapshot(), key()) -> value() | not_found.
 get(TxOrSnapshot, Key) ->
-    {Table, Conflict} = table(TxOrSnapshot),
-    case read_own(Table, Key, Conflict) of
-        {ok, Value} -> Value;
-        not_found -> not_found
-    end.
-
-%% The value of the key as the transaction reads it: `{ok, Value}' or
-%% `not_found'. The value is the write of this transaction, or the value
-%% at the read version. With `Conflict', a read from a StorageServer adds
-%% a read conflict key.
-read_own(Table, Key, Conflict) ->
-    ok = check_key(Table, Key),
-    case ets:lookup(Table, {w, Key}) of
-        [{_, {set, Value}}] ->
-            {ok, Value};
-        [{_, clear}] ->
-            not_found;
-        [] ->
-            case cleared(Table, Key) of
-                true ->
-                    not_found;
-                false ->
-                    Result =
-                        case read(Table, {key, Key}) of
-                            {ok, Value, _Written} -> {ok, Value};
-                            not_found -> not_found
-                        end,
-                    _ = Conflict andalso ets:insert(Table, {{r, Key}}),
-                    Result
-            end
-    end.
+    redwall_tx:get(TxOrSnapshot, Key).
 
 %% @equiv get_range(TxOrSnapshot, Begin, End, [])
 -spec get_range(transaction() | snapshot(), key(), key()) -> [{key(), value()}].
@@ -1090,43 +819,14 @@ get_range(TxOrSnapshot, Begin, End) ->
 %% Differences from erlfdb: the first argument is a transaction or a
 %% snapshot, and not a database. The result is the list. erlfdb can return
 %% a future with the option `wait'.
--spec get_range(transaction() | snapshot(), key() | redwall_key:selector(), key() | redwall_key:selector(), [{atom(), term()}]) ->
-    [{key(), value()}].
-get_range(TxOrSnapshot, Begin0, End0, Options) when is_list(Options) ->
-    {Table, Conflict0} = table(TxOrSnapshot),
-    Conflict = Conflict0 andalso proplists:get_value(snapshot, Options, false) =/= true,
-    Begin = bound(Table, Begin0, Conflict),
-    End = bound(Table, End0, Conflict),
-    ok = check_bounds(Table, Begin, End),
-    Limit =
-        case proplists:get_value(limit, Options, 0) of
-            0 -> infinity;
-            N when is_integer(N), N > 0 -> N;
-            _ -> error(badarg)
-        end,
-    Reverse = not lists:member(proplists:get_value(reverse, Options, false), [false, 0]),
-    Rows = merged(Table, {incl, Begin}, {excl, End}, Reverse, Limit),
-    _ =
-        Conflict andalso
-            case length(Rows) =:= Limit andalso {Reverse, lists:last(Rows)} of
-                {false, {Last, _Value}} ->
-                    %% The keys from `Begin' up to the last key of the
-                    %% result, with that key.
-                    true = ets:insert(Table, [{{rr, next(Table)}, Begin, Last}, {{r, Last}}]);
-                {true, {Last, _Value}} ->
-                    true = ets:insert(Table, {{rr, next(Table)}, Last, End});
-                false ->
-                    true = ets:insert(Table, {{rr, next(Table)}, Begin, End})
-            end,
-    Rows.
-
-%% A bound of `get_range/4': a key, or the key of a key selector in a
-%% database with the kind `list' or `binary'.
-bound(Table, Bound, Conflict) ->
-    case kind(Table) =/= any andalso redwall_key:is_selector(Bound) of
-        true -> resolve(Table, Bound, Conflict);
-        false -> Bound
-    end.
+-spec get_range(
+    transaction() | snapshot(),
+    key() | redwall_key:selector(),
+    key() | redwall_key:selector(),
+    [{atom(), term()}]
+) -> [{key(), value()}].
+get_range(TxOrSnapshot, Begin, End, Options) when is_list(Options) ->
+    redwall_tx:get_range(TxOrSnapshot, Begin, End, Options).
 
 %% @doc Returns the key of a key selector. The function is
 %% `erlfdb:get_key/2'. See "Key selectors" in {@link redwall_key} for the
@@ -1160,128 +860,7 @@ bound(Table, Bound, Conflict) ->
 %% future.
 -spec get_key(transaction() | snapshot(), redwall_key:selector()) -> key().
 get_key(TxOrSnapshot, Selector) ->
-    {Table, Conflict} = table(TxOrSnapshot),
-    resolve(Table, Selector, Conflict).
-
-resolve(Table, Selector, Conflict) ->
-    {Lowest, Highest} = redwall_key:space(kind(Table)),
-    {Key, OrEqual, Offset} = redwall_key:selector(Selector),
-    ok = check_bounds(Table, Key, Key),
-    case Offset >= 1 of
-        true ->
-            %% The key number `Offset' above `Key', or at or above `Key'
-            %% without `OrEqual'.
-            From =
-                case OrEqual of
-                    true -> {excl, Key};
-                    false -> {incl, Key}
-                end,
-            Rows = merged(Table, From, {excl, Highest}, false, Offset),
-            case length(Rows) of
-                Offset ->
-                    {Found, _Value} = lists:last(Rows),
-                    _ = Conflict andalso ets:insert(Table, [{{rr, next(Table)}, Key, Found}, {{r, Found}}]),
-                    Found;
-                _Fewer ->
-                    _ = Conflict andalso ets:insert(Table, {{rr, next(Table)}, Key, Highest}),
-                    Highest
-            end;
-        false ->
-            %% The key number `1 - Offset' below `Key', or at or below
-            %% `Key' with `OrEqual', counted from `Key' down.
-            To =
-                case OrEqual of
-                    true -> {incl, Key};
-                    false -> {excl, Key}
-                end,
-            Count = 1 - Offset,
-            Rows = merged(Table, {incl, Lowest}, To, true, Count),
-            Low =
-                case length(Rows) of
-                    Count -> element(1, lists:last(Rows));
-                    _Fewer -> Lowest
-                end,
-            _ = Conflict andalso ets:insert(Table, [{{rr, next(Table)}, Low, Key} | [{{r, Key}} || OrEqual]]),
-            Low
-    end.
-
-%% The keys between the bounds `From' and `To' with their values, as this
-%% transaction reads them: the stored keys at the read version that the
-%% transaction has not written and not cleared, and the keys that the
-%% transaction has set. The result is in the order of the keys, or in the
-%% reverse order with `Reverse', and has at most `Limit' keys.
-merged(_Table, {_, Low}, {_, High}, _Reverse, _Limit) when Low > High ->
-    [];
-merged(Table, From, To, Reverse, infinity) ->
-    {ok, Rows} = read(Table, {scan, From, To, #{}}),
-    Merged = lists:ukeymerge(1, own(Table, From, To), unchanged(Table, Rows)),
-    case Reverse of
-        true -> lists:reverse(Merged);
-        false -> Merged
-    end;
-merged(Table, From, To, Reverse, Limit) ->
-    case touched(Table, From, To) of
-        false ->
-            %% The StorageServer applies the limit and the order.
-            {ok, Rows} = read(Table, {scan, From, To, #{limit => Limit, reverse => Reverse}}),
-            [{Key, Value} || {Key, Value, _Written} <- Rows];
-        true ->
-            parts(Table, From, To, Reverse, Limit, [])
-    end.
-
-%% Reads the stored keys in parts, in the order of the read, and merges
-%% each part with the sets of the transaction between the bounds of the
-%% part, until the result has `Left' keys or the range has no more stored
-%% key. A stored key can be a key that the transaction cleared, so a part
-%% can give fewer keys than the part has.
-parts(Table, From, To, Reverse, Left, Acc) ->
-    Size = max(2 * Left, 16),
-    {ok, Rows} = read(Table, {scan, From, To, #{limit => Size, reverse => Reverse}}),
-    Whole = length(Rows) < Size,
-    %% The bounds that this part covers, and the bounds of the rest.
-    {PartFrom, PartTo, Rest} =
-        case {Whole, Reverse} of
-            {true, _} ->
-                {From, To, none};
-            {false, false} ->
-                {Last, _, _} = lists:last(Rows),
-                {From, {incl, Last}, {{excl, Last}, To}};
-            {false, true} ->
-                {Last, _, _} = lists:last(Rows),
-                {{incl, Last}, To, {From, {excl, Last}}}
-        end,
-    Merged = lists:ukeymerge(1, own(Table, PartFrom, PartTo), unchanged(Table, lists:keysort(1, Rows))),
-    Ordered =
-        case Reverse of
-            true -> lists:reverse(Merged);
-            false -> Merged
-        end,
-    case {length(Ordered) >= Left, Rest} of
-        {true, _} -> Acc ++ lists:sublist(Ordered, Left);
-        {false, none} -> Acc ++ Ordered;
-        {false, {From1, To1}} -> parts(Table, From1, To1, Reverse, Left - length(Ordered), Acc ++ Ordered)
-    end.
-
-%% The stored rows that the transaction has not written and not cleared.
-unchanged(Table, Rows) ->
-    [{Key, Value} || {Key, Value, _Written} <- Rows, not ets:member(Table, {w, Key}), not cleared(Table, Key)].
-
-%% The keys that the transaction has set between the bounds, in the order
-%% of the keys.
-own(Table, From, To) ->
-    Guards = [guard(lower, From), guard(upper, To)],
-    ets:select(Table, [{{{w, '$1'}, {set, '$2'}}, Guards, [{{'$1', '$2'}}]}]).
-
-guard(lower, {incl, Key}) -> {'>=', '$1', {const, Key}};
-guard(lower, {excl, Key}) -> {'>', '$1', {const, Key}};
-guard(upper, {incl, Key}) -> {'=<', '$1', {const, Key}};
-guard(upper, {excl, Key}) -> {'<', '$1', {const, Key}}.
-
-%% The transaction has written or cleared a key between the keys of the
-%% bounds, or one of the two keys.
-touched(Table, {_, Low}, {_, High}) ->
-    ets:select_count(Table, [{{{w, '$1'}, '_'}, [{'>=', '$1', {const, Low}}, {'=<', '$1', {const, High}}], [true]}]) > 0 orelse
-        ets:select_count(Table, [{{{cr, '_'}, '$1', '$2'}, [{'=<', '$1', {const, High}}, {'<', {const, Low}, '$2'}], [true]}]) > 0.
+    redwall_tx:get_key(TxOrSnapshot, Selector).
 
 %% @doc Reads the keys with the prefix `Prefix', which is a list or a
 %% binary. The result is the list of `{Key, Value}' in the order of the
@@ -1329,33 +908,11 @@ select(TxOrSnapshot, Begin, End, MatchSpec) ->
 %% FoundationDB and erlfdb have no such function. Only a StorageServer
 %% whose handle has the feature `select' supports it. This part is not in
 %% the paper.
--spec select(transaction() | snapshot(), key(), key(), ets:match_spec(), [{limit, pos_integer()}]) -> [term()].
+-spec select(
+    transaction() | snapshot(), key(), key(), ets:match_spec(), [{limit, pos_integer()}]
+) -> [term()].
 select(TxOrSnapshot, Begin, End, MatchSpec, Options) when is_list(Options) ->
-    {Table, Conflict} = table(TxOrSnapshot),
-    ok = check_bounds(Table, Begin, End),
-    Limit = proplists:get_value(limit, Options, infinity),
-    %% The writes of this transaction in the range.
-    Guards = [{'>=', '$1', {const, Begin}}, {'<', '$1', {const, End}}],
-    Written = ets:select(Table, [{{{w, '$1'}, {set, '$2'}}, Guards, [{{'$1', '$2'}}]}]),
-    Mine = redwall_storage:select_rows(Written, MatchSpec),
-    Own = changed(Table, Begin, End),
-    %% The StorageServer applies the limit only if the transaction has
-    %% changed no key of the range. Otherwise a stored result can be a key
-    %% that the transaction cleared, and the limit is applied after the
-    %% merge.
-    Pushed =
-        case Own of
-            true -> infinity;
-            false -> Limit
-        end,
-    {ok, Rows} = read(Table, {select, Begin, End, MatchSpec, Pushed}),
-    Stored = [Row || Row = {Key, _Result} <- Rows, not ets:member(Table, {w, Key}), not cleared(Table, Key)],
-    _ = Conflict andalso ets:insert(Table, {{rr, next(Table)}, Begin, End}),
-    Results = [Result || {_Key, Result} <- lists:ukeymerge(1, Mine, Stored)],
-    case Limit of
-        infinity -> Results;
-        _ -> lists:sublist(Results, Limit)
-    end.
+    redwall_tx:select(TxOrSnapshot, Begin, End, MatchSpec, Options).
 
 %% @equiv get_mapped_range(Tx, Begin, End, Mapper, [])
 -spec get_mapped_range(transaction(), key(), key(), mapper()) -> [mapped_kv()].
@@ -1432,213 +989,26 @@ get_mapped_range(Tx, Begin, End, Mapper) ->
 %% <li>The result is the list. erlfdb can return a future or an iterator
 %%   with the option `wait'.</li>
 %% </ul>
--spec get_mapped_range(transaction(), key(), key(), mapper(), [{limit, non_neg_integer()} | {atom(), term()}]) -> [mapped_kv()].
+-spec get_mapped_range(transaction(), key(), key(), mapper(), [
+    {limit, non_neg_integer()} | {atom(), term()}
+]) -> [mapped_kv()].
 get_mapped_range(?IS_SS, _Begin, _End, _Mapper, _Options) ->
     error({erlfdb_error, ?UNSUPPORTED_OPERATION});
 get_mapped_range(?IS_TX = Tx, Begin, End, Mapper, Options) when is_list(Options) ->
-    {Table, _Conflict} = table(Tx),
-    ok = check_bounds(Table, Begin, End),
-    Limit =
-        case proplists:get_value(limit, Options, 0) of
-            0 -> infinity;
-            N when is_integer(N), N > 0 -> N;
-            _ -> error(badarg)
-        end,
-    _ = proplists:get_value(snapshot, Options, false) =:= true andalso error({erlfdb_error, ?UNSUPPORTED_OPERATION}),
-    _ = lists:member(proplists:get_value(reverse, Options, false), [false, 0]) orelse error({unsupported, reverse}),
-    Packed =
-        case Mapper of
-            {term, _Term} -> error({unsupported, term_mapper});
-            _ when is_tuple(Mapper) -> redwall_tuple:pack(Mapper);
-            _ when is_binary(Mapper) -> Mapper;
-            _ -> error(badarg)
-        end,
-    case read(Table, {mapped, Begin, End, {tuple, Packed}, Limit}) of
-        {ok, Rows} ->
-            %% The range that the result covers.
-            Primary =
-                case Rows =/= [] andalso lists:last(Rows) of
-                    {{Last, _Value}, _Range, _Found} when length(Rows) =:= Limit, is_binary(Last) -> {Begin, <<Last/binary, 0>>};
-                    _ -> {Begin, End}
-                end,
-            Ranges = [Primary | [Range || {_Row, Range, _Found} <- Rows]],
-            _ = [error({erlfdb_error, ?GET_MAPPED_RANGE_READS_YOUR_WRITES}) || {From, To} <- Ranges, changed(Table, From, To)],
-            true = ets:insert(Table, [conflict(Table, Range) || Range <- Ranges]),
-            Rows;
-        {error, {mapper, Reason}} ->
-            error({erlfdb_error, redwall_mapper:code(Reason)})
-    end.
-
-%% The row of the transaction for a read conflict: a key for a range of
-%% one key, and a range otherwise.
-conflict(_Table, {Key, <<After/binary>>}) when is_binary(Key), After =:= <<Key/binary, 0>> -> {{r, Key}};
-conflict(Table, {Begin, End}) -> {{rr, next(Table)}, Begin, End}.
-
-%% The transaction has written or cleared a key of the range.
-changed(Table, Begin, End) ->
-    Guards = [{'>=', '$1', {const, Begin}}, {'<', '$1', {const, End}}],
-    ets:select_count(Table, [{{{w, '$1'}, '_'}, Guards, [true]}]) > 0 orelse
-        ets:select_count(Table, [{{{cr, '_'}, '$1', '$2'}, [{'<', '$1', {const, End}}, {'<', {const, Begin}, '$2'}], [true]}]) > 0.
-
-%% The key is in a key range that the transaction cleared, and the
-%% transaction has not written the key after that.
-cleared(Table, Key) ->
-    Guards = [{'=<', '$1', {const, Key}}, {'<', {const, Key}, '$2'}],
-    ets:select_count(Table, [{{{cr, '_'}, '$1', '$2'}, Guards, [true]}]) > 0.
-
-%% Reads from a StorageServer at the read version of the transaction. See
-%% "StorageServers" in the module documentation.
-read(Table, Query) ->
-    Version = read_version(Table),
-    Storages = storages(Table, Version),
-    case read_direct(Table, Storages, Query, Version) of
-        {ok, Result} -> Result;
-        too_old -> error({erlfdb_error, ?TRANSACTION_TOO_OLD});
-        none ->
-            %% The StorageServers of this node come first. Such a
-            %% StorageServer is behind the read version by the time of
-            %% one record in most cases, and a wait for it is shorter
-            %% than a message to another node.
-            {Here, Others} = lists:partition(fun local/1, Storages),
-            read_by_message(Here ++ Others, Query, Version, ?TIMEOUT_MS div length(Storages), ?PROCESS_BEHIND)
-    end.
-
-%% The StorageServers of the database, in the order of this read version.
-storages(Table, Version) ->
-    [{db, #{storage := Storage}}] = ets:lookup(Table, db),
-    Named =
-        case is_function(Storage, 0) of
-            true -> Storage();
-            false -> Storage
-        end,
-    case Named of
-        undefined ->
-            error({erlfdb_error, ?PROCESS_BEHIND});
-        [] ->
-            error({erlfdb_error, ?PROCESS_BEHIND});
-        [_ | _] ->
-            {Before, From} = lists:split(erlang:phash2(Version, length(Named)), Named),
-            From ++ Before;
-        One ->
-            [One]
-    end.
-
-%% Reads the table of each StorageServer on this node in this process,
-%% until one of them has applied the read version. The transaction keeps
-%% the handle of a StorageServer from the first read on.
-read_direct(Table, Storages, Query, Version) ->
-    [{db, Servers}] = ets:lookup(Table, db),
-    case maps:get(direct, Servers, true) of
-        true -> read_direct_each(Table, [Storage || Storage <- Storages, local(Storage)], Query, Version);
-        false -> none
-    end.
-
-read_direct_each(_Table, [], _Query, _Version) ->
-    none;
-read_direct_each(Table, [Storage | Storages], Query, Version) ->
-    Answer =
-        case handle(Table, Storage) of
-            none -> gone;
-            Handle -> read_handle(Handle, Query, Version)
-        end,
-    case Answer of
-        {ok, Result} -> {ok, Result};
-        too_old -> too_old;
-        _BehindOrGone -> read_direct_each(Table, Storages, Query, Version)
-    end.
-
-%% A direct read. A select needs a StorageServer with the feature
-%% `select', and a mapped range read needs one with the feature
-%% `mapped_range'.
-read_handle(Handle, Query, Version) ->
-    Feature =
-        case element(1, Query) of
-            select -> select;
-            mapped -> mapped_range;
-            scan -> scan;
-            _KeyOrRange -> none
-        end,
-    case Feature =:= none orelse lists:member(Feature, maps:get(features, Handle, [])) of
-        true -> redwall_storage:read_direct(Handle, Query, Version);
-        false -> error({unsupported, Feature})
-    end.
-
-handle(Table, Storage) ->
-    case ets:lookup(Table, {storage_handle, Storage}) of
-        [{_, Kept}] ->
-            Kept;
-        [] ->
-            case redwall_storage:handle(Storage) of
-                {ok, New} ->
-                    true = ets:insert(Table, {{storage_handle, Storage}, New}),
-                    New;
-                {error, _Reason} ->
-                    none
-            end
-    end.
-
-%% The StorageServer runs on the node of the caller.
-local(Storage) when is_pid(Storage) -> node(Storage) =:= node();
-local(Storage) when is_atom(Storage) -> true;
-local({Name, Node}) when is_atom(Name), is_atom(Node) -> Node =:= node();
-local(_Other) -> false.
-
-%% Sends the read to each StorageServer in the order, until one of them
-%% answers. `Code' is the error for the case that none answers.
-read_by_message([], _Query, _Version, _Timeout, Code) ->
-    error({erlfdb_error, Code});
-read_by_message([Storage | Storages], Query, Version, Timeout, Code) ->
-    Answer =
-        case Query of
-            {key, Key} -> redwall_storage:read_with_version(Storage, Key, Version, Timeout);
-            {range, Begin, End} -> redwall_storage:read_range_with_version(Storage, Begin, End, Version, Timeout);
-            {scan, From, To, Options} -> redwall_storage:scan(Storage, From, To, Options, Version, Timeout);
-            {select, Begin, End, MatchSpec, Limit} -> redwall_storage:select(Storage, Begin, End, MatchSpec, Limit, Version, Timeout);
-            {mapped, Begin, End, Mapper, Limit} -> redwall_storage:mapped_range(Storage, Begin, End, Mapper, Limit, Version, Timeout)
-        end,
-    case Answer of
-        {error, transaction_too_old} -> error({erlfdb_error, ?TRANSACTION_TOO_OLD});
-        {error, badarg} -> error(badarg);
-        {error, {mapper, _Reason}} -> Answer;
-        {error, {timeout, _}} -> read_by_message(Storages, Query, Version, Timeout, ?FUTURE_VERSION);
-        {error, _Reason} -> read_by_message(Storages, Query, Version, Timeout, Code);
-        Result -> Result
-    end.
-
-%% ---------------------------------------------------------------------------
-%% Writes
-%% ---------------------------------------------------------------------------
+    redwall_tx:get_mapped_range(Tx, Begin, End, Mapper, Options).
 
 -spec set(transaction(), key(), value()) -> ok.
 set(?IS_TX = Tx, Key, Value) ->
-    {Table, _} = table(Tx),
-    ok = check_key(Table, Key),
-    true = ets:insert(Table, [{{w, Key}, {set, Value}}, {{m, next(Table)}, {set, Key, Value}}]),
-    own_change(Table, Key, {ok, Value}).
+    redwall_tx:set(Tx, Key, Value).
 
 -spec clear(transaction(), key()) -> ok.
 clear(?IS_TX = Tx, Key) ->
-    {Table, _} = table(Tx),
-    ok = check_key(Table, Key),
-    true = ets:insert(Table, [{{w, Key}, clear}, {{m, next(Table)}, {clear, Key}}]),
-    own_change(Table, Key, not_found).
+    redwall_tx:clear(Tx, Key).
 
 %% @doc Clears the keys `K' with `Begin =< K' and `K < End'.
 -spec clear_range(transaction(), key(), key()) -> ok.
 clear_range(?IS_TX = Tx, Begin, End) ->
-    {Table, _} = table(Tx),
-    ok = check_bounds(Table, Begin, End),
-    %% The earlier writes of the keys of the range are replaced by the
-    %% cleared range.
-    Guards = [{'>=', '$1', {const, Begin}}, {'<', '$1', {const, End}}],
-    _ = ets:select_delete(Table, [{{{w, '$1'}, '_'}, Guards, [true]}]),
-    N = next(Table),
-    true = ets:insert(Table, [{{cr, N}, Begin, End}, {{m, N}, {clear_range, Begin, End}}]),
-    own_clear_range(Table, Begin, End).
-
-%% ---------------------------------------------------------------------------
-%% Commit
-%% ---------------------------------------------------------------------------
+    redwall_tx:clear_range(Tx, Begin, End).
 
 %% @doc Commits the transaction. A transaction without a mutation sends no
 %% message, and its committed version is -1, as in FoundationDB.
@@ -1649,160 +1019,12 @@ clear_range(?IS_TX = Tx, Begin, End) ->
 %% of the commit.
 -spec commit(transaction()) -> ok.
 commit(?IS_TX = Tx) ->
-    {Table, _} = table(Tx),
-    try commit_mutations(Table) of
-        ok ->
-            case ets:member(Table, has_watches) of
-                true ->
-                    Version =
-                        case ets:lookup(Table, committed) of
-                            [{committed, -1, _}] -> read_version(Table);
-                            [{committed, LSN, _}] -> LSN
-                        end,
-                    tell_watches(Table, {start, Version});
-                false ->
-                    ok
-            end
-    catch
-        error:{erlfdb_error, Code} ->
-            ok = fail_watches(Table, Code),
-            error({erlfdb_error, Code})
-    end.
-
-commit_mutations(Table) ->
-    case ets:select(Table, [{{{m, '_'}, '$1'}, [], ['$1']}]) of
-        [] ->
-            true = ets:insert(Table, [{state, committed}, {committed, -1, 0}]),
-            ok;
-        Mutations0 ->
-            %% A transaction with an idempotency id writes the record of
-            %% the id, and has the lock key of the id as a read conflict
-            %% key.
-            Id = idempotency_id(Table),
-            {Mutations, Locks} =
-                case Id of
-                    none -> {Mutations0, []};
-                    _ -> {Mutations0 ++ [{set_versionstamp, redwall_idempotency:key(Id)}], [redwall_idempotency:lock_key(Id)]}
-                end,
-            Transaction = #{
-                read_version =>
-                    case ets:lookup(Table, read_version) of
-                        [{_, Version}] -> Version;
-                        %% A transaction without a read has no read
-                        %% version. With an idempotency id it has a read
-                        %% conflict key, so it needs one.
-                        [] when Id =/= none -> read_version(Table);
-                        [] -> 0
-                    end,
-                reads => ets:select(Table, [{{{r, '$1'}}, [], ['$1']}]) ++ Locks,
-                read_ranges => ets:select(Table, [{{{rr, '_'}, '$1', '$2'}, [], [{{'$1', '$2'}}]}]),
-                mutations => Mutations,
-                %% The Proxy removes old records of idempotency ids only
-                %% in an epoch with such a transaction.
-                idempotent => Id =/= none
-            },
-            case redwall_epoch:commit_with_index(server(Table, proxy), Transaction, ?TIMEOUT_MS) of
-                {ok, LSN, Index} ->
-                    committed(Table, Id, LSN, Index);
-                {error, not_committed} ->
-                    error({erlfdb_error, ?NOT_COMMITTED});
-                {error, transaction_too_old} ->
-                    error({erlfdb_error, ?TRANSACTION_TOO_OLD});
-                {error, commit_unknown_result} when Id =:= none ->
-                    error({erlfdb_error, ?COMMIT_UNKNOWN_RESULT});
-                {error, commit_unknown_result} ->
-                    [{db, Servers}] = ets:lookup(Table, db),
-                    case determine(Servers, Id, maps:get(retry_delay_ms, Servers, ?BACKOFF_MS)) of
-                        {committed, LSN, Index} -> committed(Table, Id, LSN, Index);
-                        %% The transaction is not committed and cannot
-                        %% commit. FoundationDB raises the same error.
-                        not_committed -> error({erlfdb_error, ?TRANSACTION_TOO_OLD})
-                    end
-            end
-    end.
-
-committed(Table, Id, LSN, Index) ->
-    true = ets:insert(Table, [{state, committed}, {committed, LSN, Index}]),
-    %% The record of the id is not needed. The message can be lost. The
-    %% Proxy then removes the record by its age.
-    _ =
-        Id =/= none andalso
-            try
-                redwall_epoch:expire(server(Table, proxy), [redwall_idempotency:key(Id)])
-            catch
-                error:_ -> ok
-            end,
-    ok.
-
-%% The idempotency id of the transaction, or `none'. A transaction with
-%% the option gets its id at the first commit.
-idempotency_id(Table) ->
-    case {ets:lookup(Table, idempotency), ets:lookup(Table, idempotency_id)} of
-        {[], _} ->
-            none;
-        {[{idempotency, auto}], [{idempotency_id, Id}]} ->
-            Id;
-        {[{idempotency, auto}], []} ->
-            Id = redwall_idempotency:new(),
-            true = ets:insert(Table, {idempotency_id, Id}),
-            Id
-    end.
-
-%% Determines the result of a commit without an answer. See
-%% "Idempotency" in the module documentation. The function tries again
-%% after an error, with the backoff of the database, until it has an
-%% answer.
-determine(Servers, Id, Backoff) ->
-    %% The keys of an idempotency id are keys of redwall itself, which
-    %% are tuples.
-    Db = {redwall_database, Servers#{automatic_idempotency => false, keys => any}},
-    Lock = {redwall_transaction, LockTable} = create_transaction(Db),
-    Read = {redwall_transaction, ReadTable} = create_transaction(Db),
-    try
-        %% After this commit, the transaction with the id cannot commit.
-        ok = clear(Lock, redwall_idempotency:lock_key(Id)),
-        ok = commit(Lock),
-        %% The read version of this read is at or above that commit.
-        Snapshot = snapshot(Read),
-        {get(Snapshot, redwall_idempotency:expired_key()), get(Snapshot, redwall_idempotency:key(Id))}
-    of
-        {_Expired, {LSN, Index}} ->
-            {committed, LSN, Index};
-        {Expired, not_found} when is_integer(Expired) ->
-            case redwall_idempotency:time(Id) < Expired of
-                true -> error({erlfdb_error, ?COMMIT_UNKNOWN_RESULT_FATAL});
-                false -> not_committed
-            end;
-        {not_found, not_found} ->
-            not_committed
-    catch
-        error:{erlfdb_error, _Code} ->
-            timer:sleep(round(Backoff)),
-            determine(Servers, Id, min(maps:get(max_retry_delay_ms, Servers, ?MAX_BACKOFF_MS), Backoff * 2))
-    after
-        ets:delete(LockTable),
-        ets:delete(ReadTable)
-    end.
+    redwall_tx:commit(Tx).
 
 %% @doc Removes the reads and the writes of the transaction.
 -spec reset(transaction()) -> ok.
-reset({redwall_transaction, Table}) ->
-    %% A watch of a transaction that did not commit.
-    ok = fail_watches(Table, ?TRANSACTION_CANCELLED),
-    [{db, Servers}] = ets:lookup(Table, db),
-    [{backoff, Backoff}] = ets:lookup(Table, backoff),
-    %% The transaction keeps the option for an idempotency id. It keeps
-    %% the id unless it is committed: the next commit is then the commit
-    %% of another transaction.
-    Kept =
-        ets:lookup(Table, idempotency) ++
-            case ets:lookup(Table, state) of
-                [{state, committed}] -> [];
-                _ -> ets:lookup(Table, idempotency_id)
-            end,
-    true = ets:delete_all_objects(Table),
-    true = ets:insert(Table, [{db, Servers}, {state, open}, {seq, 0}, {backoff, Backoff} | Kept]),
-    ok.
+reset(?IS_TX = Tx) ->
+    redwall_tx:reset(Tx).
 
 %% @doc Cancels the transaction. A later operation of the transaction
 %% raises the error 1025. The future of each watch of the transaction that
@@ -1811,139 +1033,45 @@ reset({redwall_transaction, Table}) ->
 -spec cancel(transaction() | future()) -> ok.
 cancel(?IS_FUTURE = Future) ->
     cancel(Future, []);
-cancel({redwall_transaction, Table}) ->
-    true = ets:insert(Table, {state, cancelled}),
-    fail_watches(Table, ?TRANSACTION_CANCELLED).
+cancel(?IS_TX = Tx) ->
+    redwall_tx:cancel(Tx).
 
 %% @doc Handles the error of an operation of the transaction. See "Errors"
 %% in the module documentation.
 -spec on_error(transaction(), integer() | {erlfdb_error, integer()}) -> ok.
-on_error(Tx, {erlfdb_error, Code}) ->
-    on_error(Tx, Code);
-on_error({redwall_transaction, Table} = Tx, Code) when
-    Code =:= ?NOT_COMMITTED; Code =:= ?COMMIT_UNKNOWN_RESULT; Code =:= ?PROCESS_BEHIND
-->
-    [{backoff, Backoff}] = ets:lookup(Table, backoff),
-    [{db, Servers}] = ets:lookup(Table, db),
-    true = ets:insert(Table, {backoff, min(maps:get(max_retry_delay_ms, Servers, ?MAX_BACKOFF_MS), Backoff * 2)}),
-    ok = reset(Tx),
-    timer:sleep(round(Backoff * rand:uniform()));
-on_error(Tx, Code) when Code =:= ?TRANSACTION_TOO_OLD; Code =:= ?FUTURE_VERSION ->
-    ok = reset(Tx),
-    timer:sleep(?FUTURE_VERSION_RETRY_DELAY_MS);
-on_error(_Tx, Code) ->
-    error({erlfdb_error, Code}).
-
-%% ---------------------------------------------------------------------------
-%% Versions and conflict ranges
-%% ---------------------------------------------------------------------------
+on_error(Tx, Error) ->
+    redwall_tx:on_error(Tx, Error).
 
 -spec get_read_version(transaction() | snapshot()) -> version().
 get_read_version(TxOrSnapshot) ->
-    {Table, _} = table(TxOrSnapshot),
-    read_version(Table).
+    redwall_tx:get_read_version(TxOrSnapshot).
 
 -spec set_read_version(transaction(), version()) -> ok.
 set_read_version(?IS_TX = Tx, Version) when is_integer(Version) ->
-    {Table, _} = table(Tx),
-    true = ets:insert(Table, {read_version, Version}),
-    ok.
+    redwall_tx:set_read_version(Tx, Version).
 
 %% @doc Returns the commit version of a committed transaction, or -1 for a
 %% transaction without a mutation.
 -spec get_committed_version(transaction()) -> version() | -1.
-get_committed_version({redwall_transaction, Table}) ->
-    [{committed, LSN, _Index}] = ets:lookup(Table, committed),
-    LSN.
+get_committed_version(?IS_TX = Tx) ->
+    redwall_tx:get_committed_version(Tx).
 
 %% @doc Returns the versionstamp of a committed transaction with a
 %% mutation: the commit version in 8 bytes and the index of the
 %% transaction in its batch in 2 bytes.
 -spec get_versionstamp(transaction()) -> binary().
-get_versionstamp({redwall_transaction, Table}) ->
-    [{committed, LSN, Index}] = ets:lookup(Table, committed),
-    true = LSN >= 0,
-    <<LSN:64, Index:16>>.
+get_versionstamp(?IS_TX = Tx) ->
+    redwall_tx:get_versionstamp(Tx).
 
 -spec add_read_conflict_key(transaction(), key()) -> ok.
 add_read_conflict_key(?IS_TX = Tx, Key) ->
-    {Table, _} = table(Tx),
-    ok = check_key(Table, Key),
-    true = ets:insert(Table, {{r, Key}}),
-    ok.
+    redwall_tx:add_read_conflict_key(Tx, Key).
 
 -spec add_read_conflict_range(transaction(), key(), key()) -> ok.
 add_read_conflict_range(?IS_TX = Tx, Begin, End) ->
-    {Table, _} = table(Tx),
-    ok = check_bounds(Table, Begin, End),
-    true = ets:insert(Table, {{rr, next(Table)}, Begin, End}),
-    ok.
+    redwall_tx:add_read_conflict_range(Tx, Begin, End).
 
 %% @doc The transaction has no mutation.
 -spec is_read_only(transaction()) -> boolean().
-is_read_only({redwall_transaction, Table}) ->
-    ets:select_count(Table, [{{{m, '_'}, '_'}, [], [true]}]) =:= 0.
-
-%% ---------------------------------------------------------------------------
-%% Internal
-%% ---------------------------------------------------------------------------
-
-%% Raises `badarg' if the key is not a key of the kind of the database.
-%% See `redwall_key'.
-check_key(Table, Key) ->
-    redwall_key:check(kind(Table), Key).
-
-check_bounds(Table, Begin, End) ->
-    Kind = kind(Table),
-    ok = redwall_key:check_bound(Kind, Begin),
-    redwall_key:check_bound(Kind, End).
-
-kind(Table) ->
-    [{db, Servers}] = ets:lookup(Table, db),
-    maps:get(keys, Servers, any).
-
-%% The table of the transaction, and whether a read adds a conflict key.
-table({redwall_transaction, Table}) ->
-    ok = check_open(Table),
-    {Table, true};
-table({redwall_snapshot, {redwall_transaction, Table}}) ->
-    ok = check_open(Table),
-    {Table, false}.
-
-check_open(Table) ->
-    case ets:lookup(Table, state) of
-        [{state, cancelled}] -> error({erlfdb_error, ?TRANSACTION_CANCELLED});
-        [{state, _OpenOrCommitted}] -> ok
-    end.
-
-%% The next number for the order of the mutations and of the ranges.
-next(Table) ->
-    ets:update_counter(Table, seq, 1).
-
-%% The read version of the transaction. The first call asks the Proxy.
-read_version(Table) ->
-    case ets:lookup(Table, read_version) of
-        [{_, Version}] ->
-            Version;
-        [] ->
-            case redwall_epoch:read_version(server(Table, proxy), ?TIMEOUT_MS) of
-                {ok, Version} ->
-                    true = ets:insert(Table, {read_version, Version}),
-                    Version;
-                {error, _Reason} ->
-                    error({erlfdb_error, ?PROCESS_BEHIND})
-            end
-    end.
-
-%% The Proxy of the database of the transaction.
-server(Table, proxy) ->
-    [{db, #{proxy := Server}}] = ets:lookup(Table, db),
-    case is_function(Server, 0) of
-        true ->
-            case Server() of
-                undefined -> error({erlfdb_error, ?PROCESS_BEHIND});
-                Process -> Process
-            end;
-        false ->
-            Server
-    end.
+is_read_only(?IS_TX = Tx) ->
+    redwall_tx:is_read_only(Tx).

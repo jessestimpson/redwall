@@ -299,12 +299,15 @@ calls of the StorageServer.
   while a StorageServer waits at a preemption point
   (`eta_sched:preempted/1`), and performs them at a later check.
 
-Results of 2026-11-27, with `preempt => 0.3`:
+Results of 2026-12-12, with `preempt => 0.3`. From this date, eta makes a
+call with a variable in the place of the function a preemption point, so
+the step of a scan in `redwall_storage_ets`, `ets:Step`, is a preemption
+point:
 
 | Runs | Seeds | Preemption points | Yields | Transactions with direct reads | Checks of the tables: performed and skipped |
 |---|---|---|---|---|---|
-| ClusterControllers and faults | 80 | 140,039 | 41,884 | 705 | 3,389 and 16,973 |
-| The pop and kills of StorageServers | 80 | 372,321 | 111,846 | 1,657 | 4,574 and 56,332 |
+| ClusterControllers and faults | 80 | 147,674 | 44,116 | 686 | 3,447 and 17,919 |
+| The pop and kills of StorageServers | 80 | 396,986 | 119,248 | 1,640 | 4,494 and 72,454 |
 
 A third test runs 3 seeds 3 times each and replays the trace of each.
 
@@ -315,13 +318,14 @@ writes does not find the older version.
 
 | Runs with the planted defect | Result |
 |---|---|
-| The pop and kills of StorageServers, with `preempt => 0.3` | Found at seed 8, by `own_writes` |
+| The pop and kills of StorageServers, with `preempt => 0.3` | Found at seed 25, by `mapped_range_agrees` |
 | The same seed without the option | No violation |
 | Seeds 1 to 60 without the option | No violation |
-| ClusterControllers and faults, with `preempt => 0.3`, seeds 1 to 300 | No violation |
+| ClusterControllers and faults, with `preempt => 0.3`, seeds 1 to 300 (run on 2026-11-27, before the step of a scan was a preemption point) | No violation |
 
 Two further defects were planted in the source and are not in the
-repository. No invariant failed:
+repository. No invariant failed. The runs are of 2026-11-27, before the
+step of a scan was a preemption point:
 
 | Planted defect | Runs with `preempt` | Probable reason |
 |---|---|---|

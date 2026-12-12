@@ -143,7 +143,7 @@ end).
 | `{Key, Selector, Offset}` | The key `Offset` keys after the key of `{Key, Selector}` |
 
 - The StorageServer applies the limit and the order
-  (`redwall_storage:scan/6`). It reads the keys of the result and the
+  (`redwall_storage:scan/4`). It reads the keys of the result and the
   key after them, in the order of the keys or in the reverse order.
 - A read with a limit returns the sets and the clears of the
   transaction. If the transaction has changed a key of the range, the

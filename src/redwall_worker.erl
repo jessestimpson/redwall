@@ -45,9 +45,9 @@
 %% == Roles ==
 %%
 %% `start_role/3' starts a LogServer or the process of an epoch
-%% ({@link redwall_epoch}) on the node of the worker. The worker does not link to the role and
-%% does not monitor it. The ClusterController monitors the roles of an
-%% epoch.
+%% ({@link redwall_epoch}) on the node of the worker. The worker does not
+%% link to the role and does not monitor it. The ClusterController monitors
+%% the roles of an epoch.
 %%
 %% == Information about the database ==
 %%
@@ -129,6 +129,15 @@
     storages := [pid()]
 }.
 
+%% The term and the process of a ClusterController.
+-type controller() :: {non_neg_integer(), pid() | undefined}.
+
+-type info() :: #{
+    controller := controller(),
+    registered := boolean(),
+    candidate := pid() | undefined
+}.
+
 -define(ROLE_TIMEOUT_MS, 5000).
 %% The first time between two polls while no ClusterController has
 %% answered. The time doubles with each poll, up to `poll_ms'.
@@ -138,20 +147,20 @@
     options :: options(),
     %% The candidate for the ClusterController that the worker started.
     candidate :: pid() | undefined,
-    %% The term and the process of the ClusterController that the worker
-    %% read last.
-    controller = {0, undefined} :: {non_neg_integer(), pid() | undefined},
-    monitor :: reference() | undefined,
+    %% The ClusterController that the worker read last, and the monitor of
+    %% its process.
+    controller = {0, undefined} :: controller(),
+    controller_monitor :: reference() | undefined,
     %% Whether the ClusterController of the term has answered.
     registered = false :: boolean(),
     %% The monitor of the process that reads the coordinated state, and
     %% whether the worker sends a registration after the read also to the
     %% ClusterController that it knows.
-    reader :: reference() | undefined,
-    again = false :: boolean(),
+    cstate_reader :: reference() | undefined,
+    register_again = false :: boolean(),
     %% The timer of the next poll, and the time until the next poll while
     %% no ClusterController has answered.
-    timer :: reference() | undefined,
+    poll_timer :: reference() | undefined,
     fast_ms = ?FAST_MS :: pos_integer(),
     %% A copy of the information in the ETS table.
     db_info :: db_info() | undefined,
@@ -186,8 +195,10 @@ start_role(Worker, Role, Options) ->
     try
         gen_server:call(Worker, {start_role, Role, Options}, ?ROLE_TIMEOUT_MS)
     catch
-        exit:{Reason, {gen_server, call, _}} -> {error, {worker, Reason}};
-        exit:Reason -> {error, {worker, Reason}}
+        exit:{Reason, {gen_server, call, _}} ->
+            {error, {worker, Reason}};
+        exit:Reason ->
+            {error, {worker, Reason}}
     end.
 
 %% @doc Returns the information about the database that the worker of this
@@ -201,10 +212,13 @@ db_info() ->
 -spec db_info(atom()) -> db_info() | undefined.
 db_info(Name) ->
     try ets:lookup(Name, db_info) of
-        [{db_info, Info}] -> Info;
-        [] -> undefined
+        [{db_info, Info}] ->
+            Info;
+        [] ->
+            undefined
     catch
-        error:badarg -> undefined
+        error:badarg ->
+            undefined
     end.
 
 %% @doc Tells the worker with the name `Name' of this node that `Storage'
@@ -224,43 +238,42 @@ register_storage(Name, Storage) when is_atom(Name), is_pid(Storage) ->
 -spec storages(atom()) -> [pid()] | undefined.
 storages(Name) ->
     case db_info(Name) of
-        #{storages := Storages} -> Storages;
-        _ -> undefined
+        #{storages := Storages} ->
+            Storages;
+        _NoStorages ->
+            undefined
     end.
 
 %% @doc Returns the term and the process of the ClusterController that the
 %% worker of this node knows, whether that ClusterController has answered
 %% the registration, and the candidate that the worker started.
--spec info() -> #{controller := {non_neg_integer(), pid() | undefined}, registered := boolean(), candidate := pid() | undefined}.
+-spec info() -> info().
 info() ->
     info(?MODULE).
 
 %% @doc `info/0' for the worker with the name `Name' of this node.
--spec info(atom()) -> #{controller := {non_neg_integer(), pid() | undefined}, registered := boolean(), candidate := pid() | undefined}.
+-spec info(atom()) -> info().
 info(Name) ->
     gen_server:call(Name, info).
 
-%% ---------------------------------------------------------------------------
-%% Server
-%% ---------------------------------------------------------------------------
-
 %% @private
-init(Options = #{coordinators := Coordinators}) ->
+%% The worker traps exits. The worker handles the stop of the candidate,
+%% and stops the candidate in `terminate/2'.
+init(Options = #{coordinators := _Coordinators}) ->
     Name = maps:get(name, Options, ?MODULE),
     Name = ets:new(Name, [named_table, protected, {read_concurrency, true}]),
-    %% The worker handles the stop of the candidate, and stops the
-    %% candidate in `terminate/2'.
     process_flag(trap_exit, true),
-    Candidate =
-        case Options of
-            #{candidate := CandidateOptions} ->
-                {ok, Pid} = redwall_cluster_controller:start_link(CandidateOptions#{coordinators => Coordinators}),
-                Pid;
-            _ ->
-                undefined
-        end,
+    Candidate = start_candidate(Options),
     self() ! poll,
     {ok, #state{options = Options, candidate = Candidate}}.
+
+start_candidate(#{candidate := CandidateOptions, coordinators := Coordinators}) ->
+    {ok, Candidate} = redwall_cluster_controller:start_link(
+        CandidateOptions#{coordinators => Coordinators}
+    ),
+    Candidate;
+start_candidate(_NoCandidate) ->
+    undefined.
 
 %% @private
 terminate(_Reason, #state{candidate = Candidate}) ->
@@ -268,28 +281,42 @@ terminate(_Reason, #state{candidate = Candidate}) ->
     ok.
 
 %% @private
-handle_call({start_role, Role, RoleOptions}, _From, State = #state{options = Options}) ->
-    Start = maps:get(roles, Options, fun start_default/2),
+handle_call({start_role, Role, RoleOptions}, _From, State) ->
     Reply =
         try
-            Start(Role, RoleOptions)
+            start_role_on_this_node(Role, RoleOptions, State#state.options)
         catch
-            Class:Reason -> {error, {Class, Reason}}
+            Class:Reason ->
+                {error, {Class, Reason}}
         end,
     {reply, Reply, State};
-handle_call(info, _From, State = #state{controller = Controller, registered = Registered, candidate = Candidate}) ->
-    {reply, #{controller => Controller, registered => Registered, candidate => Candidate}, State}.
+handle_call(info, _From, State) ->
+    Info = #{
+        controller => State#state.controller,
+        registered => State#state.registered,
+        candidate => State#state.candidate
+    },
+    {reply, Info, State}.
+
+start_role_on_this_node(Role, RoleOptions, #{roles := StartRole}) ->
+    StartRole(Role, RoleOptions);
+start_role_on_this_node(log, RoleOptions, _Options) ->
+    redwall_log:start(RoleOptions);
+start_role_on_this_node(proxy, RoleOptions, _Options) ->
+    redwall_epoch:start(RoleOptions).
 
 %% @private
-%% The information about the database, from the ClusterController of
-%% `Term'. It is also the answer to a registration.
+%% The worker reports a new StorageServer to the ClusterController at once.
+%%
+%% A message `db_info' has the information about the database, from the
+%% ClusterController of `Term'. The message is also the answer to a
+%% registration.
 handle_cast({storage, Storage}, State = #state{storage = Storage}) ->
     {noreply, State};
 handle_cast({storage, Storage}, State = #state{storage_monitor = Old}) ->
     _ = is_reference(Old) andalso erlang:demonitor(Old, [flush]),
-    %% The worker reports the StorageServer to the ClusterController at
-    %% once.
-    {noreply, register(State#state{storage = Storage, storage_monitor = erlang:monitor(process, Storage)})};
+    Monitor = erlang:monitor(process, Storage),
+    {noreply, send_registration(State#state{storage = Storage, storage_monitor = Monitor})};
 handle_cast({db_info, Info = #{term := Term}}, State = #state{controller = {Term, _Pid}}) ->
     true = ets:insert(maps:get(name, State#state.options, ?MODULE), {db_info, Info}),
     {noreply, State#state{registered = true, db_info = Info}};
@@ -297,28 +324,37 @@ handle_cast(_Message, State) ->
     {noreply, State}.
 
 %% @private
+%% When the candidate stops, the worker stops too, so that a supervisor
+%% starts both again.
+%%
+%% When the ClusterController stops, or the connection to its node ends,
+%% the worker registers again when the coordinated state has another term,
+%% or at the next poll with the same ClusterController. The next poll is
+%% soon, so that the worker registers with a new ClusterController shortly
+%% after its election.
 handle_info({'EXIT', Candidate, Reason}, State = #state{candidate = Candidate}) ->
-    %% The candidate stopped. The worker stops too, so that a supervisor
-    %% starts both again.
     {stop, {candidate, Reason}, State#state{candidate = undefined}};
 handle_info(poll, State) ->
-    {noreply, find(schedule(State#state{again = true}))};
-handle_info({'DOWN', Reader, process, _Pid, Reason}, State = #state{reader = Reader, again = Again}) ->
-    State1 = State#state{reader = undefined, again = false},
+    {noreply, read_cstate(schedule_poll(State#state{register_again = true}))};
+handle_info({'DOWN', Reader, process, _Pid, Reason}, State = #state{cstate_reader = Reader}) ->
+    RegisterAgain = State#state.register_again,
+    Idle = State#state{cstate_reader = undefined, register_again = false},
     case Reason of
-        {cstate, Result} -> {noreply, found(Result, Again, State1)};
-        _ -> {noreply, State1}
+        {cstate, Result} ->
+            {noreply, register_after_read(Result, RegisterAgain, Idle)};
+        _ReaderFailed ->
+            {noreply, Idle}
     end;
 handle_info({'DOWN', Monitor, process, _Pid, _Reason}, State = #state{storage_monitor = Monitor}) ->
-    %% The StorageServer of this node stopped.
-    {noreply, register(State#state{storage = undefined, storage_monitor = undefined})};
-handle_info({'DOWN', Monitor, process, _Pid, _Reason}, State = #state{monitor = Monitor}) ->
-    %% The ClusterController stopped, or the connection to its node ended.
-    %% The worker registers again when the coordinated state has another
-    %% term, or at the next poll with the same ClusterController.
-    %% The next poll is soon, so that the worker registers with a new
-    %% ClusterController shortly after its election.
-    {noreply, find(schedule(State#state{monitor = undefined, registered = false, fast_ms = ?FAST_MS}))};
+    NoStorage = State#state{storage = undefined, storage_monitor = undefined},
+    {noreply, send_registration(NoStorage)};
+handle_info(
+    {'DOWN', Monitor, process, _Pid, _Reason}, State = #state{controller_monitor = Monitor}
+) ->
+    NoController = State#state{
+        controller_monitor = undefined, registered = false, fast_ms = ?FAST_MS
+    },
+    {noreply, read_cstate(schedule_poll(NoController))};
 handle_info(_Message, State) ->
     {noreply, State}.
 
@@ -327,64 +363,71 @@ handle_info(_Message, State) ->
 %% polls after 10 ms, and doubles the time with each poll up to `poll_ms',
 %% so that it registers shortly after the election of a
 %% ClusterController.
-schedule(State = #state{options = Options, timer = Timer, registered = Registered, fast_ms = Fast}) ->
+schedule_poll(State = #state{options = Options, poll_timer = Timer}) ->
     _ = is_reference(Timer) andalso erlang:cancel_timer(Timer),
-    PollMs = maps:get(poll_ms, Options, 1000),
-    case Registered of
-        true ->
-            State#state{timer = erlang:send_after(PollMs, self(), poll), fast_ms = ?FAST_MS};
-        false ->
-            State#state{timer = erlang:send_after(min(Fast, PollMs), self(), poll), fast_ms = min(PollMs, Fast * 2)}
-    end.
+    start_poll_timer(maps:get(poll_ms, Options, 1000), State).
+
+start_poll_timer(PollMs, State = #state{registered = true}) ->
+    State#state{poll_timer = erlang:send_after(PollMs, self(), poll), fast_ms = ?FAST_MS};
+start_poll_timer(PollMs, State = #state{registered = false, fast_ms = FastMs}) ->
+    State#state{
+        poll_timer = erlang:send_after(min(FastMs, PollMs), self(), poll),
+        fast_ms = min(PollMs, FastMs * 2)
+    }.
 
 %% Starts a process that reads the coordinated state, if no read is in
 %% progress.
-find(State = #state{reader = undefined, options = Options = #{coordinators := Coordinators}}) ->
-    Timeout = maps:get(cstate_timeout_ms, Options, 1000),
-    {_Pid, Reader} = spawn_monitor(fun() -> exit({cstate, redwall_cstate:read(Coordinators, Timeout)}) end),
-    State#state{reader = Reader};
-find(State) ->
+read_cstate(State = #state{cstate_reader = undefined, options = #{coordinators := Coordinators}}) ->
+    Timeout = maps:get(cstate_timeout_ms, State#state.options, 1000),
+    {_Pid, Reader} = spawn_monitor(
+        fun() -> exit({cstate, redwall_cstate:read(Coordinators, Timeout)}) end
+    ),
+    State#state{cstate_reader = Reader};
+read_cstate(State) ->
     State.
 
 %% Handles the coordinated state that a read returned, and registers if
-%% the ClusterController has not answered. With `Again' false, the worker
-%% does not send a second registration to the ClusterController that it
-%% knows. A monitor of a process that has stopped ends at once, so the
-%% worker waits for the next poll.
-found(Result, Again, State = #state{controller = Known}) ->
-    case Result of
-        {ok, #{controller := Known}} when Again ->
-            register(State);
-        {ok, #{controller := Known}} ->
-            State;
-        {ok, #{controller := Controller}} ->
-            register(watch(Controller, State));
-        _ ->
-            State
-    end.
+%% the ClusterController has not answered. With `RegisterAgain' false, the
+%% worker does not send a second registration to the ClusterController
+%% that it knows. A monitor of a process that has stopped ends at once, so
+%% the worker waits for the next poll.
+register_after_read({ok, #{controller := Controller}}, _RegisterAgain, State) when
+    Controller =/= State#state.controller
+->
+    send_registration(monitor_controller(Controller, State));
+register_after_read({ok, #{controller := _Known}}, true, State) ->
+    send_registration(State);
+register_after_read(_KnownOrNoResult, _RegisterAgain, State) ->
+    State.
 
-watch(Controller = {_Term, Pid}, State = #state{monitor = Old}) ->
+monitor_controller(Controller = {_Term, Pid}, State = #state{controller_monitor = Old}) ->
     _ = is_reference(Old) andalso erlang:demonitor(Old, [flush]),
-    Monitor =
-        case is_pid(Pid) of
-            true -> erlang:monitor(process, Pid);
-            false -> undefined
-        end,
-    State#state{controller = Controller, monitor = Monitor, registered = false}.
+    State#state{
+        controller = Controller,
+        controller_monitor = monitor_if_process(Pid),
+        registered = false
+    }.
 
-register(State = #state{controller = {_Term, undefined}}) ->
+monitor_if_process(Pid) when is_pid(Pid) ->
+    erlang:monitor(process, Pid);
+monitor_if_process(_NoProcess) ->
+    undefined.
+
+%% After the end of a monitor, a new monitor and the registration connect
+%% the nodes again.
+send_registration(State = #state{controller = {_Term, undefined}}) ->
     State;
-register(State = #state{controller = {Term, Pid}, monitor = Monitor0, options = Options}) ->
-    %% After the end of a monitor, a new monitor and the registration
-    %% connect the nodes again.
-    Monitor =
-        case Monitor0 of
-            undefined -> erlang:monitor(process, Pid);
-            _ -> Monitor0
-        end,
-    Registration = #{node => node(), class => maps:get(class, Options, unset), storage => State#state.storage},
+send_registration(State = #state{controller = {Term, Pid}, options = Options}) ->
+    Monitor = controller_monitor(State#state.controller_monitor, Pid),
+    Registration = #{
+        node => node(),
+        class => maps:get(class, Options, unset),
+        storage => State#state.storage
+    },
     ok = gen_server:cast(Pid, {register, self(), Registration, Term}),
-    State#state{monitor = Monitor}.
+    State#state{controller_monitor = Monitor}.
 
-start_default(log, Options) -> redwall_log:start(Options);
-start_default(proxy, Options) -> redwall_epoch:start(Options).
+controller_monitor(undefined, Pid) ->
+    erlang:monitor(process, Pid);
+controller_monitor(Monitor, _Pid) ->
+    Monitor.

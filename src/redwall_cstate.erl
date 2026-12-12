@@ -130,10 +130,6 @@
 
 -define(TIMEOUT_MS, 5000).
 
-%% ---------------------------------------------------------------------------
-%% Client
-%% ---------------------------------------------------------------------------
-
 %% @doc The machine argument for `peace:start_cluster/3'.
 -spec machine() -> peace_machine:machine().
 machine() ->
@@ -150,9 +146,12 @@ read({local, Server}, Timeout) ->
     redwall_cstate_local:read(Server, Timeout);
 read(Servers, Timeout) ->
     case peace:consistent_query(Servers, fun(State) -> State end, Timeout) of
-        {ok, State, _Leader} -> {ok, State};
-        {timeout, Server} -> {error, {timeout, Server}};
-        {error, Reason} -> {error, Reason}
+        {ok, State, _Leader} ->
+            {ok, State};
+        {timeout, Server} ->
+            {error, {timeout, Server}};
+        {error, Reason} ->
+            {error, Reason}
     end.
 
 %% @equiv lock(Servers, Count, Owner, 5000)
@@ -185,7 +184,9 @@ write(Servers, Epoch, Owner, LogSystem, EndVersion, Timeout) ->
 
 %% @equiv elect(Servers, Term, Pid, 5000)
 -spec elect(servers(), non_neg_integer(), pid()) ->
-    {ok, pos_integer()} | {error, {term, non_neg_integer(), pid() | undefined}} | {error, term()}.
+    {ok, pos_integer()}
+    | {error, {term, non_neg_integer(), pid() | undefined}}
+    | {error, term()}.
 elect(Servers, Term, Pid) ->
     elect(Servers, Term, Pid, ?TIMEOUT_MS).
 
@@ -194,7 +195,9 @@ elect(Servers, Term, Pid) ->
 %% new ClusterController. The result `{error, {term, Actual, Current}}'
 %% means that another election has changed the term.
 -spec elect(servers(), non_neg_integer(), pid(), timeout()) ->
-    {ok, pos_integer()} | {error, {term, non_neg_integer(), pid() | undefined}} | {error, term()}.
+    {ok, pos_integer()}
+    | {error, {term, non_neg_integer(), pid() | undefined}}
+    | {error, term()}.
 elect(Servers, Term, Pid, Timeout) ->
     propose(Servers, {elect, Term, Pid}, Timeout).
 
@@ -221,63 +224,93 @@ propose({local, Server}, Value, Timeout) ->
     redwall_cstate_local:propose(Server, Value, Timeout);
 propose(Servers, Value, Timeout) ->
     case peace:propose(Servers, Value, Timeout) of
-        {ok, Reply, _Leader} -> Reply;
-        {timeout, Server} -> {error, {timeout, Server}};
-        {error, Reason} -> {error, Reason}
+        {ok, Reply, _Leader} ->
+            Reply;
+        {timeout, Server} ->
+            {error, {timeout, Server}};
+        {error, Reason} ->
+            {error, Reason}
     end.
-
-%% ---------------------------------------------------------------------------
-%% Machine
-%% ---------------------------------------------------------------------------
 
 %% @private
 -spec init(term()) -> state().
 init(_Args) ->
-    #{count => 0, owner => undefined, current => undefined, old => [], controller => {0, undefined}, storages => #{}, generation => 0}.
+    #{
+        count => 0,
+        owner => undefined,
+        current => undefined,
+        old => [],
+        controller => {0, undefined},
+        storages => #{},
+        generation => 0
+    }.
 
 %% @private
+%% A client proposes a value again after a timeout, so peace can apply a
+%% value twice. For `lock' and `elect', the second clause of the value
+%% answers the second application.
 -spec apply(peace_machine:meta(), term(), state()) -> {state(), term()}.
-apply(_Meta, {lock, Count, Owner}, State = #{count := Count}) ->
-    State1 = State#{count := Count + 1, owner := Owner},
-    {State1, {ok, Count + 1, State1}};
-apply(_Meta, {lock, Count, Owner}, State = #{count := Actual, owner := Owner}) when Actual =:= Count + 1 ->
-    %% The same value, applied a second time.
+apply(_Meta, {lock, Count, Owner}, State = #{count := Actual}) when Actual =:= Count ->
+    Locked = State#{count := Count + 1, owner := Owner},
+    {Locked, {ok, Count + 1, Locked}};
+apply(_Meta, {lock, Count, Owner}, State = #{count := Actual, owner := Current})
+        when Actual =:= Count + 1, Current =:= Owner ->
     {State, {ok, Actual, State}};
 apply(_Meta, {lock, _Count, _Owner}, State = #{count := Actual}) ->
     {State, {error, {count, Actual}}};
-apply(_Meta, {write, Epoch, Owner, LogSystem = #{epoch := Epoch}, EndVersion}, State = #{count := Epoch, owner := Owner}) ->
-    case State of
-        #{current := LogSystem} ->
-            %% The same value, applied a second time.
-            {State, ok};
-        #{current := undefined} when EndVersion =:= undefined ->
-            {State#{current := LogSystem}, ok};
-        #{current := Previous = #{epoch := E}, old := Old} when E < Epoch, is_integer(EndVersion), EndVersion >= 0 ->
-            {State#{current := LogSystem, old := [Previous#{end_version => EndVersion} | Old]}, ok};
-        _ ->
-            {State, {error, badarg}}
-    end;
-apply(_Meta, {write, Epoch, Owner, _LogSystem, _EndVersion}, State = #{count := Epoch, owner := Owner}) ->
-    %% The log system is not a log system of this epoch.
-    {State, {error, badarg}};
+apply(
+    _Meta,
+    {write, Epoch, Owner, LogSystem, EndVersion},
+    State = #{count := Actual, owner := Current}
+) when Actual =:= Epoch, Current =:= Owner ->
+    write_log_system(Epoch, LogSystem, EndVersion, State);
 apply(_Meta, {write, _Epoch, _Owner, _LogSystem, _EndVersion}, State = #{count := Actual}) ->
     {State, {error, {count, Actual}}};
-apply(_Meta, {elect, Term, Pid}, State = #{controller := {Term, _Previous}}) when is_pid(Pid) ->
+apply(_Meta, {elect, Term, Pid}, State = #{controller := {Actual, _Previous}})
+        when Actual =:= Term, is_pid(Pid) ->
     {State#{controller := {Term + 1, Pid}}, {ok, Term + 1}};
-apply(_Meta, {elect, Term, Pid}, State = #{controller := {Actual, Pid}}) when Actual =:= Term + 1 ->
-    %% The same value, applied a second time.
+apply(_Meta, {elect, Term, Pid}, State = #{controller := {Actual, Current}})
+        when Actual =:= Term + 1, Current =:= Pid ->
     {State, {ok, Actual}};
 apply(_Meta, {elect, _Term, _Pid}, State = #{controller := {Actual, Current}}) ->
     {State, {error, {term, Actual, Current}}};
-apply(_Meta, {reset, Epoch, Owner}, State = #{count := Epoch, owner := Owner, generation := Generation}) ->
-    %% The Sequencer of the epoch `Epoch' has the lock. The database
-    %% starts again without a log system and without data.
+apply(
+    _Meta,
+    {reset, Epoch, Owner},
+    State = #{count := Actual, owner := Current, generation := Generation}
+) when Actual =:= Epoch, Current =:= Owner ->
     {State#{current := undefined, old := [], generation := Generation + 1}, ok};
 apply(_Meta, {reset, _Epoch, _Owner}, State = #{count := Actual}) ->
     {State, {error, {count, Actual}}};
-apply(_Meta, {storage, Node, Pid}, State = #{storages := Storages}) when is_atom(Node), is_pid(Pid) ->
+apply(_Meta, {storage, Node, Pid}, State = #{storages := Storages})
+        when is_atom(Node), is_pid(Pid) ->
     {State#{storages := Storages#{Node => Pid}}, ok};
 apply(_Meta, {forget_storage, Node}, State = #{storages := Storages}) ->
     {State#{storages := maps:remove(Node, Storages)}, ok};
 apply(_Meta, _Other, State) ->
+    {State, {error, badarg}}.
+
+%% Makes `LogSystem' the current log system. The Sequencer of the epoch
+%% `Epoch' has the lock. The reply is `{error, badarg}' if `LogSystem' is
+%% not a log system of `Epoch', or `EndVersion' does not fit the previous
+%% log system.
+write_log_system(Epoch, LogSystem = #{epoch := LogEpoch}, EndVersion, State)
+        when LogEpoch =:= Epoch ->
+    replace_current(LogSystem, EndVersion, State);
+write_log_system(_Epoch, _LogSystem, _EndVersion, State) ->
+    {State, {error, badarg}}.
+
+%% The first clause answers the second application of a write.
+replace_current(LogSystem, _EndVersion, State = #{current := Current})
+        when Current =:= LogSystem ->
+    {State, ok};
+replace_current(LogSystem, undefined, State = #{current := undefined}) ->
+    {State#{current := LogSystem}, ok};
+replace_current(
+    LogSystem = #{epoch := Epoch},
+    EndVersion,
+    State = #{current := Previous = #{epoch := Ended}, old := Old}
+) when Ended < Epoch, is_integer(EndVersion), EndVersion >= 0 ->
+    {State#{current := LogSystem, old := [Previous#{end_version => EndVersion} | Old]}, ok};
+replace_current(_LogSystem, _EndVersion, State) ->
     {State, {error, badarg}}.

@@ -136,7 +136,7 @@ design.
 | Proxy | Gives read versions and commits transactions | [redwall_epoch](src/redwall_epoch.erl) |
 | Resolver | Checks a transaction for conflicts | [redwall_epoch](src/redwall_epoch.erl), [redwall_resolver](src/redwall_resolver.erl) |
 | LogServer | Stores the log records of an epoch | [redwall_log](src/redwall_log.erl) |
-| StorageServer | Stores data and answers reads at a version | [redwall_storage](src/redwall_storage.erl), with a storage engine: [redwall_storage_engine](src/redwall_storage_engine.erl), [redwall_storage_ets](src/redwall_storage_ets.erl) |
+| StorageServer | Stores data and answers reads at a version | [redwall_storage](src/redwall_storage.erl), [redwall_storage_watches](src/redwall_storage_watches.erl), with a storage engine: [redwall_storage_engine](src/redwall_storage_engine.erl), [redwall_storage_ets](src/redwall_storage_ets.erl) |
 
 The largest departure from the paper: the Sequencer, the Proxy and the
 Resolver of an epoch are one Erlang process. A commit then has one round

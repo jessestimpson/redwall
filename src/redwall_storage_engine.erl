@@ -99,21 +99,28 @@
 -callback rollback(store(), End :: non_neg_integer()) -> ok.
 -callback advance(store(), Oldest :: non_neg_integer()) -> ok.
 -callback read(store(), redwall_storage:query(), Version :: non_neg_integer()) -> term().
--callback page(store(), first | {after_key, term()}, Limit :: pos_integer(), Version :: non_neg_integer()) ->
-    {ok, [row()], done | {next, term()}} | {error, gone}.
+-callback page(store(), first | {after_key, term()}, Limit, Version) ->
+    {ok, [row()], done | {next, term()}} | {error, gone}
+when
+    Limit :: pos_integer(),
+    Version :: non_neg_integer().
 -callback load(store(), [row()]) -> ok.
 %% Every version of every key, for tests and for the simulation.
 -callback versions(store()) -> #{term() => [{non_neg_integer(), {set, term()} | clear}]}.
 
 %% @doc The module of an engine.
 -spec module(engine()) -> module().
-module(ets) -> redwall_storage_ets;
-module(Module) when is_atom(Module) -> Module.
+module(ets) ->
+    redwall_storage_ets;
+module(Module) when is_atom(Module) ->
+    Module.
 
 %% @doc The name of the engine with the module `Module'.
 -spec name(module()) -> engine().
-name(redwall_storage_ets) -> ets;
-name(Module) -> Module.
+name(redwall_storage_ets) ->
+    ets;
+name(Module) ->
+    Module.
 
 %% @doc Runs the match spec on the rows `{Key, Value}', and returns
 %% `{Key, Result}' for each row that matches.
@@ -121,15 +128,17 @@ name(Module) -> Module.
 select_rows(Rows, MatchSpec) ->
     ets:match_spec_run(Rows, ets:match_spec_compile(with_key(MatchSpec))).
 
-%% The match spec with the key of the row in each result: the result of a
-%% clause is `{Key, Result}', where `Result' is the result of the body of
-%% the caller. The row of the match spec is `{Key, Value}', so the key is
-%% the first element of `$_'.
+%% @doc The match spec with the key of the row in each result: the result
+%% of a clause is `{Key, Result}', where `Result' is the result of the body
+%% of the caller. The row of the match spec is `{Key, Value}', so the key
+%% is the first element of `$_'.
 -spec with_key(ets:match_spec()) -> ets:match_spec().
 with_key(MatchSpec) when is_list(MatchSpec) ->
-    [
-        {Head, Guards, lists:droplast(Body) ++ [{{{element, 1, '$_'}, lists:last(Body)}}]}
-     || {Head, Guards, Body = [_ | _]} <- MatchSpec
-    ];
+    [{Head, Guards, with_key_in_result(Body)} || {Head, Guards, Body = [_ | _]} <- MatchSpec];
 with_key(_NoList) ->
     error(badarg).
+
+%% The result of a clause of a match spec is the result of the last
+%% expression of the body.
+with_key_in_result(Body) ->
+    lists:droplast(Body) ++ [{{{element, 1, '$_'}, lists:last(Body)}}].

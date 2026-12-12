@@ -81,6 +81,8 @@
 -export([elements/1]).
 -export_type([mapper/0, compiled/0, reason/0]).
 
+-include("redwall_tuple.hrl").
+
 -type mapper() :: {tuple, binary()} | {term, term()}.
 
 %% `point': the second read is a read of the mapped key. `range': the
@@ -100,151 +102,210 @@
     | value_not_tuple
     | unsupported_mapper.
 
--define(NULL, 16#00).
--define(BYTES, 16#01).
--define(STRING, 16#02).
--define(NESTED, 16#05).
--define(ESCAPE, 16#FF).
+%% The key or the value of a row. `key/3' splits a packed tuple into its
+%% elements at the first part of the mapper that uses the tuple.
+-type row_term() :: {not_split, term()} | {elements, [binary()]}.
+
+%% The largest `int' of `std::stoi'.
+-define(LARGEST_INDEX, 16#7FFFFFFF).
 
 %% @doc Examines the mapper once for a read.
 -spec compile(mapper() | term()) -> {ok, compiled()} | {error, reason()}.
 compile({tuple, Mapper}) when is_binary(Mapper) ->
     case elements(Mapper) of
-        {ok, Elements} -> parts(Elements, []);
-        error -> {error, mapper_not_tuple}
+        {ok, Elements} ->
+            compile_elements(Elements, []);
+        error ->
+            {error, mapper_not_tuple}
     end;
 compile({term, _Term}) ->
     {error, unsupported_mapper};
 compile(_Other) ->
     {error, mapper_not_tuple}.
 
+-spec compile_elements([binary()], [part()]) -> {ok, compiled()} | {error, reason()}.
+compile_elements([], Parts) ->
+    {ok, {point, lists:reverse(Parts)}};
+compile_elements([<<?BYTES, _/binary>> = Raw | Elements], Parts) ->
+    compile_string(Raw, Elements, Parts);
+compile_elements([<<?STRING, _/binary>> = Raw | Elements], Parts) ->
+    compile_string(Raw, Elements, Parts);
+compile_elements([Raw | Elements], Parts) ->
+    compile_elements(Elements, [{literal, Raw} | Parts]).
+
+%% A string with `{{' or `}}' is a literal, also when the string without
+%% them has the form of a placeholder.
+compile_string(Raw, Elements, Parts) ->
+    String = string_content(Raw),
+    case has_escaped_brace(String) of
+        true ->
+            Literal = {literal, packed_bytes(unescape_braces(String))},
+            compile_elements(Elements, [Literal | Parts]);
+        false ->
+            compile_placeholder(placeholder(String), Raw, Elements, Parts)
+    end.
+
+%% The content of a packed byte string or Unicode string.
+string_content(<<_Code, Rest/binary>>) ->
+    Escaped = binary:part(Rest, 0, byte_size(Rest) - 1),
+    binary:replace(Escaped, <<?NULL, ?ESCAPE>>, <<?NULL>>, [global]).
+
+has_escaped_brace(String) ->
+    binary:match(String, [<<"{{">>, <<"}}">>]) =/= nomatch.
+
+unescape_braces(String) ->
+    OpenUnescaped = binary:replace(String, <<"{{">>, <<"{">>, [global]),
+    binary:replace(OpenUnescaped, <<"}}">>, <<"}">>, [global]).
+
+packed_bytes(String) ->
+    Escaped = binary:replace(String, <<?NULL>>, <<?NULL, ?ESCAPE>>, [global]),
+    <<?BYTES, Escaped/binary, ?NULL>>.
+
+%% `singleKeyOrValue' and `rangeQuery' of FoundationDB.
+placeholder(<<"{...}">>) ->
+    range;
+placeholder(<<"{K[", IndexAndEnd/binary>>) ->
+    indexed_placeholder(key, IndexAndEnd);
+placeholder(<<"{V[", IndexAndEnd/binary>>) ->
+    indexed_placeholder(value, IndexAndEnd);
+placeholder(_String) ->
+    literal.
+
+indexed_placeholder(Source, IndexAndEnd) when byte_size(IndexAndEnd) > 2 ->
+    IndexSize = byte_size(IndexAndEnd) - 2,
+    case IndexAndEnd of
+        <<Index:IndexSize/binary, "]}">> ->
+            {Source, parse_index(Index)};
+        _ ->
+            literal
+    end;
+indexed_placeholder(_Source, _TooShort) ->
+    literal.
+
+%% The index as `std::stoi' reads it. An index below 0 is `bad'.
+parse_index(<<" ", Rest/binary>>) ->
+    parse_index(Rest);
+parse_index(<<Space, Rest/binary>>) when Space >= $\t, Space =< $\r ->
+    parse_index(Rest);
+parse_index(<<"+", Rest/binary>>) ->
+    parse_digits(Rest);
+parse_index(<<"-", Rest/binary>>) ->
+    case parse_digits(Rest) of
+        0 ->
+            0;
+        _NegativeOrBad ->
+            bad
+    end;
+parse_index(Rest) ->
+    parse_digits(Rest).
+
+parse_digits(<<Digit, Rest/binary>>) when Digit >= $0, Digit =< $9 ->
+    parse_more_digits(Rest, Digit - $0);
+parse_digits(_NoDigit) ->
+    bad.
+
+%% `std::stoi' fails for a number above the largest `int'.
+parse_more_digits(<<Digit, Rest/binary>>, Number) when
+    Digit >= $0, Digit =< $9, Number * 10 + Digit - $0 =< ?LARGEST_INDEX
+->
+    parse_more_digits(Rest, Number * 10 + Digit - $0);
+parse_more_digits(<<Digit, _Rest/binary>>, _Number) when Digit >= $0, Digit =< $9 ->
+    bad;
+parse_more_digits(_NoDigit, Number) ->
+    Number.
+
+%% The range descriptor `{...}' is allowed only as the last element, and
+%% not as the only element.
+compile_placeholder(range, _Raw, [], [_ | _] = Parts) ->
+    {ok, {range, lists:reverse(Parts)}};
+compile_placeholder(range, _Raw, _Elements, _Parts) ->
+    {error, mapper_bad_range_descriptor};
+compile_placeholder(literal, Raw, Elements, Parts) ->
+    compile_elements(Elements, [{literal, Raw} | Parts]);
+compile_placeholder(Part, _Raw, Elements, Parts) ->
+    compile_elements(Elements, [Part | Parts]).
+
 -spec mode(compiled()) -> mode().
-mode({Mode, _Parts}) -> Mode.
+mode({Mode, _Parts}) ->
+    Mode.
 
 %% @doc Returns the mapped key of a row.
 -spec key(compiled(), Key :: term(), Value :: term()) -> {ok, binary()} | {error, reason()}.
 key({_Mode, Parts}, Key, Value) ->
-    build(Parts, {key_not_tuple, Key}, {value_not_tuple, Value}, []).
+    mapped_key(Parts, {not_split, Key}, {not_split, Value}, []).
+
+-spec mapped_key([part()], row_term(), row_term(), [binary()]) ->
+    {ok, binary()} | {error, reason()}.
+mapped_key([], _Key, _Value, Encoded) ->
+    {ok, iolist_to_binary(lists:reverse(Encoded))};
+mapped_key([{literal, Raw} | Parts], Key, Value, Encoded) ->
+    mapped_key(Parts, Key, Value, [Raw | Encoded]);
+mapped_key([{_Source, bad} | _Parts], _Key, _Value, _Encoded) ->
+    {error, mapper_bad_index};
+mapped_key([{key, Index} | Parts], Key, Value, Encoded) ->
+    case element_of_row_term(Index, Key) of
+        {ok, Raw, Elements} ->
+            mapped_key(Parts, {elements, Elements}, Value, [Raw | Encoded]);
+        not_tuple ->
+            {error, key_not_tuple};
+        bad_index ->
+            {error, mapper_bad_index}
+    end;
+mapped_key([{value, Index} | Parts], Key, Value, Encoded) ->
+    case element_of_row_term(Index, Value) of
+        {ok, Raw, Elements} ->
+            mapped_key(Parts, Key, {elements, Elements}, [Raw | Encoded]);
+        not_tuple ->
+            {error, value_not_tuple};
+        bad_index ->
+            {error, mapper_bad_index}
+    end.
+
+-spec element_of_row_term(non_neg_integer(), row_term()) ->
+    {ok, binary(), [binary()]} | not_tuple | bad_index.
+element_of_row_term(Index, {elements, Elements}) ->
+    element_at_index(Index, Elements);
+element_of_row_term(Index, {not_split, Packed}) when is_binary(Packed) ->
+    case elements(Packed) of
+        {ok, Elements} ->
+            element_at_index(Index, Elements);
+        error ->
+            not_tuple
+    end;
+element_of_row_term(_Index, {not_split, _NoBinary}) ->
+    not_tuple.
+
+element_at_index(Index, Elements) when Index < length(Elements) ->
+    {ok, lists:nth(Index + 1, Elements), Elements};
+element_at_index(_Index, _Elements) ->
+    bad_index.
 
 %% @doc Returns the key range `{Begin, End}' of the second read: the keys
 %% `K' with `Begin =< K' and `K < End'. For `point' the range has the
 %% mapped key only. For `range' the range has every key that starts with
 %% the mapped key (`prefixRange' of FoundationDB).
 -spec range(mode(), binary()) -> {binary(), binary()}.
-range(point, Mapped) -> {Mapped, <<Mapped/binary, 0>>};
-range(range, Mapped) -> redwall_key:range(Mapped).
+range(point, Mapped) ->
+    {Mapped, <<Mapped/binary, 0>>};
+range(range, Mapped) ->
+    redwall_key:range(Mapped).
 
 %% @doc Returns the error code of FoundationDB for a reason
-%% (`flow/include/flow/error_definitions.h').
--spec code(reason()) -> pos_integer().
-code(mapper_bad_index) -> 2030;
-code(mapper_bad_range_descriptor) -> 2032;
-code(key_not_tuple) -> 2041;
-code(value_not_tuple) -> 2042;
-code(mapper_not_tuple) -> 2043;
+%% (`flow/include/flow/error_definitions.h'). The code 2108 is
 %% `unsupported_operation'.
-code(unsupported_mapper) -> 2108.
-
-%% ---------------------------------------------------------------------------
-%% The elements of the mapper
-%% ---------------------------------------------------------------------------
-
-parts([], Acc) ->
-    {ok, {point, lists:reverse(Acc)}};
-parts([Raw = <<Code, _/binary>> | Elements], Acc) when Code =:= ?BYTES; Code =:= ?STRING ->
-    String = string(Raw),
-    case unescape(String) of
-        String ->
-            case placeholder(String) of
-                range when Elements =:= [], Acc =/= [] -> {ok, {range, lists:reverse(Acc)}};
-                range -> {error, mapper_bad_range_descriptor};
-                literal -> parts(Elements, [{literal, Raw} | Acc]);
-                Part -> parts(Elements, [Part | Acc])
-            end;
-        Unescaped ->
-            parts(Elements, [{literal, bytes(Unescaped)} | Acc])
-    end;
-parts([Raw | Elements], Acc) ->
-    parts(Elements, [{literal, Raw} | Acc]).
-
-unescape(String) ->
-    binary:replace(binary:replace(String, <<"{{">>, <<"{">>, [global]), <<"}}">>, <<"}">>, [global]).
-
-%% `singleKeyOrValue' and `rangeQuery' of FoundationDB.
-placeholder(<<"{...}">>) ->
-    range;
-placeholder(<<"{", Source, "[", Rest/binary>>) when (Source =:= $K orelse Source =:= $V), byte_size(Rest) > 2 ->
-    Size = byte_size(Rest) - 2,
-    case Rest of
-        <<Index:Size/binary, "]}">> when Source =:= $K -> {key, index(Index)};
-        <<Index:Size/binary, "]}">> -> {value, index(Index)};
-        _ -> literal
-    end;
-placeholder(_String) ->
-    literal.
-
-%% The index as `std::stoi' reads it.
-index(<<Space, Rest/binary>>) when Space =:= $\s; Space >= $\t, Space =< $\r -> index(Rest);
-index(<<"+", Rest/binary>>) -> digits(Rest, none);
-index(<<"-", Rest/binary>>) ->
-    case digits(Rest, none) of
-        0 -> 0;
-        _NegativeOrBad -> bad
-    end;
-index(Rest) -> digits(Rest, none).
-
-digits(<<Digit, Rest/binary>>, Acc) when Digit >= $0, Digit =< $9 ->
-    Sum =
-        case Acc of
-            none -> Digit - $0;
-            _ -> Acc * 10 + Digit - $0
-        end,
-    %% `std::stoi' fails for a number above the largest `int'.
-    case Sum > 16#7FFFFFFF of
-        true -> bad;
-        false -> digits(Rest, Sum)
-    end;
-digits(_NoDigit, none) -> bad;
-digits(_NoDigit, Acc) -> Acc.
-
-%% ---------------------------------------------------------------------------
-%% The mapped key
-%% ---------------------------------------------------------------------------
-
-%% `Key' and `Value' are `{Reason, Term}' until the first use, and the
-%% list of the elements after it.
-build([], _Key, _Value, Acc) ->
-    {ok, iolist_to_binary(lists:reverse(Acc))};
-build([{literal, Raw} | Parts], Key, Value, Acc) ->
-    build(Parts, Key, Value, [Raw | Acc]);
-build([{_Source, bad} | _Parts], _Key, _Value, _Acc) ->
-    {error, mapper_bad_index};
-build([{key, Index} | Parts], Key, Value, Acc) ->
-    case unpacked(Key) of
-        {error, Reason} -> {error, Reason};
-        Elements when Index < length(Elements) -> build(Parts, Elements, Value, [lists:nth(Index + 1, Elements) | Acc]);
-        _Elements -> {error, mapper_bad_index}
-    end;
-build([{value, Index} | Parts], Key, Value, Acc) ->
-    case unpacked(Value) of
-        {error, Reason} -> {error, Reason};
-        Elements when Index < length(Elements) -> build(Parts, Key, Elements, [lists:nth(Index + 1, Elements) | Acc]);
-        _Elements -> {error, mapper_bad_index}
-    end.
-
-unpacked(Elements) when is_list(Elements) ->
-    Elements;
-unpacked({Reason, Packed}) when is_binary(Packed) ->
-    case elements(Packed) of
-        {ok, Elements} -> Elements;
-        error -> {error, Reason}
-    end;
-unpacked({Reason, _NoBinary}) ->
-    {error, Reason}.
-
-%% ---------------------------------------------------------------------------
-%% The tuple layer
-%% ---------------------------------------------------------------------------
+-spec code(reason()) -> pos_integer().
+code(mapper_bad_index) ->
+    2030;
+code(mapper_bad_range_descriptor) ->
+    2032;
+code(key_not_tuple) ->
+    2041;
+code(value_not_tuple) ->
+    2042;
+code(mapper_not_tuple) ->
+    2043;
+code(unsupported_mapper) ->
+    2108.
 
 %% @doc Splits a packed tuple into its elements. Each element keeps its
 %% encoding (`Tuple::subTupleRawString' of FoundationDB). The result is
@@ -253,66 +314,77 @@ unpacked({Reason, _NoBinary}) ->
 elements(Packed) ->
     elements(Packed, []).
 
-elements(<<>>, Acc) ->
-    {ok, lists:reverse(Acc)};
-elements(Packed, Acc) ->
-    case size_of(Packed) of
+elements(<<>>, Elements) ->
+    {ok, lists:reverse(Elements)};
+elements(Packed, Elements) ->
+    case element_size(Packed) of
         Size when is_integer(Size), Size =< byte_size(Packed) ->
             <<Raw:Size/binary, Rest/binary>> = Packed,
-            elements(Rest, [Raw | Acc]);
+            elements(Rest, [Raw | Elements]);
         _ErrorOrTooShort ->
             error
     end.
 
-%% The number of bytes of the first element. The type codes are from
+%% The number of bytes of the first element. The sizes are from
 %% `design/tuple.md' of FoundationDB.
-size_of(<<?NULL, _/binary>>) -> 1;
-size_of(<<Code, Rest/binary>>) when Code =:= ?BYTES; Code =:= ?STRING -> string_end(Rest, 1);
-size_of(<<?NESTED, Rest/binary>>) -> nested_end(Rest, 1);
-%% An integer of more than 8 bytes has its length in the second byte.
-size_of(<<16#0B, Length, _/binary>>) -> 2 + (Length bxor 16#FF);
-size_of(<<16#1D, Length, _/binary>>) -> 2 + Length;
-size_of(<<Code, _/binary>>) when Code >= 16#0C, Code =< 16#1C -> 1 + abs(Code - 16#14);
-%% A float and a double.
-size_of(<<16#20, _/binary>>) -> 5;
-size_of(<<16#21, _/binary>>) -> 9;
-%% False and true.
-size_of(<<Code, _/binary>>) when Code =:= 16#26; Code =:= 16#27 -> 1;
-%% A UUID and a 64 bit identifier.
-size_of(<<16#30, _/binary>>) -> 17;
-size_of(<<16#31, _/binary>>) -> 9;
-%% A versionstamp of 80 bits and of 96 bits.
-size_of(<<16#32, _/binary>>) -> 11;
-size_of(<<16#33, _/binary>>) -> 13;
-size_of(_Other) -> error.
+-spec element_size(binary()) -> pos_integer() | error.
+element_size(<<?NULL, _/binary>>) ->
+    1;
+element_size(<<?BYTES, Rest/binary>>) ->
+    string_size(Rest, 1);
+element_size(<<?STRING, Rest/binary>>) ->
+    string_size(Rest, 1);
+element_size(<<?NESTED, Rest/binary>>) ->
+    nested_size(Rest, 1);
+element_size(<<?NEGATIVE_INT_LONG, InvertedLength, _/binary>>) ->
+    2 + (InvertedLength bxor 16#FF);
+element_size(<<?POSITIVE_INT_LONG, Length, _/binary>>) ->
+    2 + Length;
+element_size(<<Code, _/binary>>) when Code > ?NEGATIVE_INT_LONG, Code < ?POSITIVE_INT_LONG ->
+    1 + abs(Code - ?INT_ZERO);
+element_size(<<?FLOAT, _/binary>>) ->
+    5;
+element_size(<<?DOUBLE, _/binary>>) ->
+    9;
+element_size(<<?FALSE, _/binary>>) ->
+    1;
+element_size(<<?TRUE, _/binary>>) ->
+    1;
+element_size(<<?UUID, _/binary>>) ->
+    17;
+element_size(<<?IDENTIFIER, _/binary>>) ->
+    9;
+element_size(<<?VERSIONSTAMP, _/binary>>) ->
+    11;
+element_size(<<?VERSIONSTAMP_TX_ORDER, _/binary>>) ->
+    13;
+element_size(_Other) ->
+    error.
 
-%% A string ends at a 0 byte that is not followed by 0xFF.
-string_end(<<0, ?ESCAPE, Rest/binary>>, Size) -> string_end(Rest, Size + 2);
-string_end(<<0, _/binary>>, Size) -> Size + 1;
-string_end(<<_, Rest/binary>>, Size) -> string_end(Rest, Size + 1);
-string_end(<<>>, _Size) -> error.
+%% A string ends at a 0 byte that is not followed by 0xFF. `Size' is the
+%% number of bytes of the element before `Packed'.
+string_size(<<?NULL, ?ESCAPE, Rest/binary>>, Size) ->
+    string_size(Rest, Size + 2);
+string_size(<<?NULL, _/binary>>, Size) ->
+    Size + 1;
+string_size(<<_, Rest/binary>>, Size) ->
+    string_size(Rest, Size + 1);
+string_size(<<>>, _Size) ->
+    error.
 
 %% A nested tuple ends at a 0 byte that is not followed by 0xFF. A null
 %% in a nested tuple is the two bytes 0 and 0xFF.
-nested_end(<<?NULL, ?ESCAPE, Rest/binary>>, Size) ->
-    nested_end(Rest, Size + 2);
-nested_end(<<?NULL, _/binary>>, Size) ->
+nested_size(<<?NULL, ?ESCAPE, Rest/binary>>, Size) ->
+    nested_size(Rest, Size + 2);
+nested_size(<<?NULL, _/binary>>, Size) ->
     Size + 1;
-nested_end(<<>>, _Size) ->
+nested_size(<<>>, _Size) ->
     error;
-nested_end(Packed, Size) ->
-    case size_of(Packed) of
-        Element when is_integer(Element), Element =< byte_size(Packed) ->
-            <<_:Element/binary, Rest/binary>> = Packed,
-            nested_end(Rest, Size + Element);
+nested_size(Packed, Size) ->
+    case element_size(Packed) of
+        ElementSize when is_integer(ElementSize), ElementSize =< byte_size(Packed) ->
+            <<_:ElementSize/binary, Rest/binary>> = Packed,
+            nested_size(Rest, Size + ElementSize);
         _ErrorOrTooShort ->
             error
     end.
-
-%% The content of a packed byte string or Unicode string.
-string(<<_Code, Rest/binary>>) ->
-    binary:replace(binary:part(Rest, 0, byte_size(Rest) - 1), <<0, ?ESCAPE>>, <<0>>, [global]).
-
-%% A packed byte string.
-bytes(String) ->
-    <<?BYTES, (binary:replace(String, <<0>>, <<0, ?ESCAPE>>, [global]))/binary, 0>>.

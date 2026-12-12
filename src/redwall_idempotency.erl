@@ -61,16 +61,20 @@ new() ->
     {erlang:system_time(millisecond), rand:uniform(1 bsl 64)}.
 
 -spec time(id()) -> non_neg_integer().
-time({Milliseconds, _Random}) -> Milliseconds.
+time({Milliseconds, _Random}) ->
+    Milliseconds.
 
 -spec key(id()) -> term().
-key(Id) -> {'$redwall', idmp, Id}.
+key(Id) ->
+    {'$redwall', idmp, Id}.
 
 -spec lock_key(id()) -> term().
-lock_key(Id) -> {'$redwall', idmp_lock, Id}.
+lock_key(Id) ->
+    {'$redwall', idmp_lock, Id}.
 
 -spec expired_key() -> term().
-expired_key() -> {'$redwall', idmp_expired, 0}.
+expired_key() ->
+    {'$redwall', idmp_expired, 0}.
 
 %% @doc Returns the mutations that remove the records of the ids below the
 %% time `Now - MinAge', and record that time. The result is empty if the
