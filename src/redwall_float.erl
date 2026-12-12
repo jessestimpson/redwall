@@ -1,8 +1,13 @@
-%% This module is a copy of `erlfdb_float.erl' of erlfdb 1.2.3
-%% (https://github.com/foundationdb-beam/erlfdb), with the module names
-%% changed from `erlfdb_' to `redwall_'. The licence of the source follows.
-%% The error terms keep the names of erlfdb, so that redwall can replace
-%% erlfdb in an application.
+%% The encoding of the floating point numbers of the tuple layer as IEEE
+%% 754 binaries. A float of 32 bits, and a number that Erlang has no float
+%% for, has a tagged tuple.
+%%
+%% This module is derived from `erlfdb_float.erl' of erlfdb 1.2.3
+%% (https://github.com/foundationdb-beam/erlfdb). The module names are
+%% changed from `erlfdb_' to `redwall_', and the functions are rewritten in
+%% the style of redwall. The exported functions and the error terms are the
+%% ones of erlfdb, so that redwall can replace erlfdb in an application.
+%% The licence of the source follows.
 
 % Licensed under the Apache License, Version 2.0 (the "License"); you may not
 % use this file except in compliance with the License. You may obtain a copy of
@@ -31,24 +36,28 @@ Advanced floating point number encoding for `m:redwall_tuple`.
     encode/1
 ]).
 
-decode(<<_Sign:1, 0:8, _Fraction:23>> = F) ->
-    {float, denormalized, F};
-decode(<<_Sign:1, 255:8, 0:23>> = F) ->
-    {float, infinite, F};
-decode(<<_Sign:1, 255:8, _Fraction:23>> = F) ->
-    {float, nan, F};
-decode(<<F:32/float>>) ->
-    {float, F};
-decode(<<_Sign:1, 0:11, _Fraction:52>> = D) ->
-    {double, denormalized, D};
-decode(<<_Sign:1, 2047:11, 0:52>> = D) ->
-    {double, infinite, D};
-decode(<<_Sign:1, 2047:11, _Fraction:52>> = D) ->
-    {double, nan, D};
-decode(<<D:64/float>>) ->
-    D.
+decode(<<_Sign:1, 0:8, _Fraction:23>> = Bits) ->
+    {float, denormalized, Bits};
+decode(<<_Sign:1, 255:8, 0:23>> = Bits) ->
+    {float, infinite, Bits};
+decode(<<_Sign:1, 255:8, _Fraction:23>> = Bits) ->
+    {float, nan, Bits};
+decode(<<Float:32/float>>) ->
+    {float, Float};
+decode(<<_Sign:1, 0:11, _Fraction:52>> = Bits) ->
+    {double, denormalized, Bits};
+decode(<<_Sign:1, 2047:11, 0:52>> = Bits) ->
+    {double, infinite, Bits};
+decode(<<_Sign:1, 2047:11, _Fraction:52>> = Bits) ->
+    {double, nan, Bits};
+decode(<<Double:64/float>>) ->
+    Double.
 
-encode({float, F}) -> <<F:32/float>>;
-encode({float, _Type, F}) -> F;
-encode(F) when is_float(F) -> <<F:64/float>>;
-encode({double, _Type, D}) -> D.
+encode({float, Float}) ->
+    <<Float:32/float>>;
+encode({float, _Tag, Bits}) ->
+    Bits;
+encode(Double) when is_float(Double) ->
+    <<Double:64/float>>;
+encode({double, _Tag, Bits}) ->
+    Bits.

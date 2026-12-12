@@ -31,6 +31,10 @@
 
 -type options() :: #{cas => boolean(), elect_cas => boolean()}.
 
+%% The coordinated state, and the values of the options `cas' and
+%% `elect_cas'. The simulation reads this state.
+-type state() :: {redwall_cstate:state(), {Cas :: boolean(), ElectCas :: boolean()}}.
+
 -spec start(options()) -> {ok, pid()} | {error, term()}.
 start(Options) ->
     gen_server:start(?MODULE, Options, []).
@@ -44,7 +48,8 @@ stop(Server) ->
     gen_server:stop(Server).
 
 %% @private
--spec read(gen_server:server_ref(), timeout()) -> {ok, redwall_cstate:state()} | {error, term()}.
+-spec read(gen_server:server_ref(), timeout()) ->
+    {ok, redwall_cstate:state()} | {error, term()}.
 read(Server, Timeout) ->
     call(Server, read, Timeout).
 
@@ -57,30 +62,35 @@ call(Server, Request, Timeout) ->
     try
         gen_server:call(Server, Request, Timeout)
     catch
-        exit:{timeout, _} -> {error, {timeout, Server}};
-        exit:Reason -> {error, Reason}
+        exit:{timeout, _Call} ->
+            {error, {timeout, Server}};
+        exit:Reason ->
+            {error, Reason}
     end.
 
 %% @private
-%% The state is `{CoordinatedState, Cas}'. `Cas' has the two options.
+-spec init(options()) -> {ok, state()}.
 init(Options) ->
-    {ok, {redwall_cstate:init([]), {maps:get(cas, Options, true), maps:get(elect_cas, Options, true)}}}.
+    Cas = {maps:get(cas, Options, true), maps:get(elect_cas, Options, true)},
+    {ok, {redwall_cstate:init([]), Cas}}.
 
 %% @private
 handle_call(read, _From, State = {CState, _Cas}) ->
     {reply, {ok, CState}, State};
 handle_call({propose, Value}, _From, {CState, Cas}) ->
-    {CState1, Reply} = redwall_cstate:apply(#{}, Value, without_cas(Value, CState, Cas)),
-    {reply, Reply, {CState1, Cas}}.
+    {Applied, Reply} = redwall_cstate:apply(#{}, Value, without_cas(Value, CState, Cas)),
+    {reply, Reply, {Applied, Cas}}.
 
 %% @private
 handle_cast(_Message, State) ->
     {noreply, State}.
 
-%% The planted defect: the write of any Sequencer is accepted.
+%% The planted defects. With `cas => false', the coordinated state has the
+%% count and the owner of any write, so the write of any Sequencer is
+%% accepted. With `elect_cas => false', the coordinated state has the term
+%% of any proposal, so the proposal of any candidate is accepted.
 without_cas({write, Epoch, Owner, _LogSystem, _EndVersion}, CState, {false, _ElectCas}) ->
     CState#{count := Epoch, owner := Owner};
-%% The second planted defect: the proposal of any candidate is accepted.
 without_cas({elect, Term, _Pid}, CState, {_Cas, false}) ->
     CState#{controller := {Term, undefined}};
 without_cas(_Value, CState, _Cas) ->

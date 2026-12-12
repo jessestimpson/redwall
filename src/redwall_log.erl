@@ -138,7 +138,8 @@
 -export([start/1, start_link/1, stop/1, ref/1]).
 -export([lost/2, alive/1, durability/0]).
 -export([replicas/3]).
--export([push/6, push/7, send_push/6, lock/2, lock/3, confirm/2, peek/3, peek/4, tail/2, tail/3, info/1]).
+-export([push/6, push/7, send_push/6, lock/2, lock/3, confirm/2]).
+-export([peek/3, peek/4, tail/2, tail/3, info/1]).
 -export([pop/2, pop/3]).
 -export([init/1, handle_call/3, handle_cast/2]).
 
@@ -191,6 +192,15 @@
     records := non_neg_integer()
 }.
 
+%% `{push, Epoch, PreviousLSN, LSN, KCV, Body}'.
+-type push() :: {push, epoch(), version(), version(), version(), body()}.
+
+%% `{LSN, KCV, Body, Callers}': a record that waits for the record with
+%% its previous LSN, and the callers that pushed the record.
+-type waiting_push() :: {version(), version(), body(), [gen_server:from()]}.
+
+-type tail_answer() :: {ok, [record()], boolean(), version()} | {popped, version()}.
+
 -record(state, {
     epoch :: epoch(),
     dv :: version(),
@@ -203,7 +213,7 @@
     records :: ets:table(),
     %% PreviousLSN -> {LSN, KCV, Body, Callers}: the pushes that wait for
     %% the record with the previous LSN.
-    waiting = #{} :: #{version() => {version(), version(), body(), [gen_server:from()]}},
+    waiting = #{} :: #{version() => waiting_push()},
     %% The option `order'.
     order = true :: boolean(),
     %% Caller -> {From, After}: the tail requests that wait for a record.
@@ -219,16 +229,22 @@
 
 -define(TIMEOUT_MS, 5000).
 
-%% ---------------------------------------------------------------------------
-%% Client
-%% ---------------------------------------------------------------------------
-
 %% @doc Starts a LogServer without a link to the caller. A recovery uses
 %% this function: the LogServers of an epoch outlive the process that
 %% recruits them.
 -spec start(options()) -> {ok, pid()} | {error, term()}.
 start(Options) ->
     gen_server:start(?MODULE, Options, []).
+
+-spec start_link(options()) -> {ok, pid()} | {error, term()}.
+start_link(Options) ->
+    gen_server:start_link(?MODULE, Options, []).
+
+%% A call, and not `gen_server:stop/1'. `gen_server:stop/1' starts a
+%% process inside OTP, which the scheduler of eta does not own.
+-spec stop(gen_server:server_ref()) -> ok.
+stop(Log) ->
+    gen_server:call(Log, stop).
 
 %% @doc The process of a LogServer of a log system, for the functions of
 %% this module. The entry of a LogServer in a log system is
@@ -241,6 +257,22 @@ start(Options) ->
 %% as a call to a process that has stopped. For a process on another
 %% node the result is the process, and a call to a process that has
 %% stopped fails.
+%%
+%% `is_process_alive/1' raises an error for a process of another node.
+-spec ref({id(), pid()}) -> pid() | undefined.
+ref({_Id, Pid}) when is_pid(Pid) ->
+    try is_process_alive(Pid) of
+        true ->
+            Pid;
+        false ->
+            undefined
+    catch
+        error:badarg ->
+            Pid
+    end;
+ref(_NoProcess) ->
+    undefined.
+
 %% @doc Returns where a LogServer of this module keeps its records:
 %% `memory'. The records of a LogServer are lost when its process stops.
 %% The recovery records the value in the log system of the coordinated
@@ -260,18 +292,20 @@ durability() ->
 %% run on a node that is cut off.
 -spec lost({id(), pid()}, timeout()) -> boolean().
 lost({_Id, Pid}, Timeout) when is_pid(Pid) ->
-    case node(Pid) =:= node() of
-        true ->
-            not alive(Pid);
-        false ->
-            try erpc:call(node(Pid), ?MODULE, alive, [Pid], Timeout) of
-                Alive -> Alive =:= false
-            catch
-                _:_ -> false
-            end
-    end;
+    lost_on(node(Pid), Pid, Timeout);
 lost(_NoProcess, _Timeout) ->
     false.
+
+lost_on(Node, Pid, _Timeout) when Node =:= node() ->
+    not alive(Pid);
+lost_on(Node, Pid, Timeout) ->
+    try erpc:call(Node, ?MODULE, alive, [Pid], Timeout) of
+        Alive ->
+            Alive =:= false
+    catch
+        _:_ ->
+            false
+    end.
 
 %% @private
 %% The process runs on this node. A pid of an earlier start of this node
@@ -281,41 +315,23 @@ alive(Pid) ->
     try
         is_process_alive(Pid)
     catch
-        error:badarg -> false
+        error:badarg ->
+            false
     end.
 
--spec ref({id(), pid()}) -> pid() | undefined.
-ref({_Id, Pid}) when is_pid(Pid) ->
-    %% `is_process_alive/1' raises an error for a process of another node.
-    try is_process_alive(Pid) of
-        true -> Pid;
-        false -> undefined
-    catch
-        error:badarg -> Pid
-    end;
-ref(_NoProcess) ->
-    undefined.
-
 %% @doc The LogServers that receive the body of the record `LSN', out of
-%% the LogServers `Logs', with the replication degree `K'. The choice
-%% rotates with the LSN.
+%% the LogServers `Logs', with the replication degree `Replication'. The
+%% choice rotates with the LSN.
 %%
 %% FoundationDB chooses the LogServers from the tags of the record.
 %% redwall has no tags yet. This part is not in the paper.
 -spec replicas([Log], pos_integer(), version()) -> [Log].
-replicas(Logs, K, LSN) ->
-    M = length(Logs),
-    [lists:nth((LSN + I) rem M + 1, Logs) || I <- lists:seq(0, K - 1)].
-
--spec start_link(options()) -> {ok, pid()} | {error, term()}.
-start_link(Options) ->
-    gen_server:start_link(?MODULE, Options, []).
-
--spec stop(gen_server:server_ref()) -> ok.
-stop(Log) ->
-    %% A call, and not `gen_server:stop/1'. `gen_server:stop/1' starts a
-    %% process inside OTP, which the scheduler of eta does not own.
-    gen_server:call(Log, stop).
+replicas(Logs, Replication, LSN) ->
+    Count = length(Logs),
+    [
+        lists:nth((LSN + Offset) rem Count + 1, Logs)
+     || Offset <- lists:seq(0, Replication - 1)
+    ].
 
 %% @equiv push(Log, Epoch, Prev, LSN, KCV, Body, 5000)
 -spec push(gen_server:server_ref(), epoch(), version(), version(), version(), body()) ->
@@ -336,7 +352,9 @@ push(Log, Epoch, Prev, LSN, KCV, Body) ->
 %% <li>`{error, {conflict, LSN}}': the LogServer has a different record
 %%   with the same LSN or with the same previous LSN.</li>
 %% </ul>
--spec push(gen_server:server_ref(), epoch(), version(), version(), version(), body(), timeout()) ->
+-spec push(
+    gen_server:server_ref(), epoch(), version(), version(), version(), body(), timeout()
+) ->
     {ok, version()} | {error, term()}.
 push(Log, Epoch, Prev, LSN, KCV, Body, Timeout) ->
     gen_server:call(Log, {push, Epoch, Prev, LSN, KCV, Body}, Timeout).
@@ -383,7 +401,7 @@ peek(Log, After, UpTo, Timeout) ->
     gen_server:call(Log, {peek, After, UpTo}, Timeout).
 
 %% @equiv tail(Log, After, 5000)
--spec tail(gen_server:server_ref(), version()) -> {ok, [record()], boolean(), version()} | {popped, version()}.
+-spec tail(gen_server:server_ref(), version()) -> tail_answer().
 tail(Log, After) ->
     tail(Log, After, ?TIMEOUT_MS).
 
@@ -393,7 +411,7 @@ tail(Log, After) ->
 %% stopped. The result is `{popped, Popped}' if `After' is below the
 %% popped version `Popped' of the LogServer: the LogServer has discarded
 %% records above `After'.
--spec tail(gen_server:server_ref(), version(), timeout()) -> {ok, [record()], boolean(), version()} | {popped, version()}.
+-spec tail(gen_server:server_ref(), version(), timeout()) -> tail_answer().
 tail(Log, After, Timeout) ->
     gen_server:call(Log, {tail, After}, Timeout).
 
@@ -418,14 +436,10 @@ pop(Log, Version, Limit) when is_integer(Version), Limit =:= kcv orelse Limit =:
 info(Log) ->
     gen_server:call(Log, info).
 
-%% ---------------------------------------------------------------------------
-%% Server
-%% ---------------------------------------------------------------------------
-
 %% @private
 init(Options = #{epoch := Epoch}) ->
     Start = maps:get(start, Options, 0),
-    Copied = lists:keysort(1, maps:get(records, Options, [])),
+    Copied = sort_by_lsn(maps:get(records, Options, [])),
     case [LSN || {LSN, _Body} <- Copied, LSN > Start] of
         [] ->
             {ok, #state{
@@ -433,127 +447,207 @@ init(Options = #{epoch := Epoch}) ->
                 dv = Start,
                 kcv = maps:get(kcv, Options, 0),
                 order = maps:get(order, Options, true),
-                records = chain(Copied)
+                records = table_of_copied_records(Copied)
             }};
         Above ->
             {stop, {records_above_start, Above}}
     end.
 
-%% The copied records, each with the LSN of the copied record before it as
-%% the previous LSN.
-chain(Copied) ->
+sort_by_lsn(Copied) ->
+    lists:keysort(1, Copied).
+
+table_of_copied_records(Copied) ->
     Table = ets:new(redwall_log_records, [ordered_set, protected]),
-    _Last = lists:foldl(
-        fun({LSN, Body}, Prev) ->
-            true = ets:insert(Table, {LSN, Prev, Body}),
-            LSN
-        end,
-        0,
-        Copied
-    ),
+    ok = insert_copied_records(Copied, 0, Table),
     Table.
 
+%% Each copied record has the LSN of the copied record before it as the
+%% previous LSN.
+insert_copied_records([], _Prev, _Table) ->
+    ok;
+insert_copied_records([{LSN, Body} | Rest], Prev, Table) ->
+    true = ets:insert(Table, {LSN, Prev, Body}),
+    insert_copied_records(Rest, LSN, Table).
+
 %% @private
-handle_call({push, Epoch, _Prev, _LSN, _KCV, _Body}, _From, State = #state{epoch = Mine}) when Epoch =/= Mine ->
-    {reply, {error, {epoch, Mine}}, State};
-handle_call({push, _Epoch, _Prev, _LSN, _KCV, _Body}, _From, State = #state{stopped_by = By}) when By =/= undefined ->
-    {reply, {error, stopped}, State};
-handle_call({push, _Epoch, Prev, LSN, KCV, Body}, From, State = #state{dv = DV}) when Prev =:= DV, LSN > DV ->
-    State1 = store(Prev, LSN, KCV, Body, State),
-    gen_server:reply(From, {ok, State1#state.dv}),
-    %% The push can have raised the Known Committed Version, which is the
-    %% limit of a pop.
-    {noreply, discard(answer_tails(false, release(State1)))};
-handle_call({push, _Epoch, Prev, LSN, KCV, Body}, _From, State = #state{dv = DV, order = false}) when Prev > DV, LSN > Prev ->
-    %% The planted defect `order => false': the LogServer stores the
-    %% record without the record with the previous LSN.
-    State1 = store(Prev, LSN, KCV, Body, State),
-    {reply, {ok, State1#state.dv}, State1};
-handle_call({push, _Epoch, Prev, LSN, KCV, Body}, From, State = #state{dv = DV, waiting = Waiting}) when Prev > DV, LSN > Prev ->
-    %% The record with the previous LSN has not arrived.
-    case Waiting of
-        #{Prev := {LSN, KCV, Body, Callers}} ->
-            {noreply, State#state{waiting = Waiting#{Prev := {LSN, KCV, Body, [From | Callers]}}}};
-        #{Prev := _Other} ->
-            {reply, {error, {conflict, LSN}}, State};
-        _ ->
-            {noreply, State#state{waiting = Waiting#{Prev => {LSN, KCV, Body, [From]}}}}
-    end;
-handle_call({push, _Epoch, _Prev, LSN, _KCV, _Body}, _From, State = #state{dv = DV, popped = Popped}) when LSN =< Popped ->
-    %% The LogServer has stored the record and has discarded it after a
-    %% pop.
-    {reply, {ok, DV}, State};
-handle_call({push, _Epoch, Prev, LSN, _KCV, Body}, _From, State = #state{dv = DV, records = Records}) ->
-    %% The LSN is at or below the DV, or the previous LSN is below the DV.
-    case ets:lookup(Records, LSN) of
-        [{LSN, Prev, Body}] ->
-            %% The same record, sent a second time.
-            {reply, {ok, DV}, State};
-        _ ->
-            {reply, {error, {conflict, LSN}}, State}
-    end;
-handle_call({lock, Epoch}, _From, State = #state{epoch = Mine}) when Epoch =< Mine ->
-    {reply, {error, {epoch, Mine}}, State};
-handle_call({lock, Epoch}, _From, State = #state{stopped_by = By}) when By =/= undefined, By > Epoch ->
-    {reply, {error, {locked, By}}, State};
-handle_call({lock, Epoch}, _From, State = #state{dv = DV, kcv = KCV, waiting = Waiting}) ->
-    maps:foreach(
-        fun(_Prev, {_LSN, _KCV, _Body, Callers}) ->
-            [gen_server:reply(Caller, {error, stopped}) || Caller <- Callers]
-        end,
-        Waiting
-    ),
-    {reply, {ok, #{dv => DV, kcv => KCV}}, answer_tails(true, State#state{stopped_by = Epoch, waiting = #{}})};
-handle_call({confirm, Epoch}, _From, State = #state{epoch = Mine}) when Epoch =/= Mine ->
-    {reply, {error, {epoch, Mine}}, State};
-handle_call({confirm, _Epoch}, _From, State = #state{stopped_by = undefined}) ->
-    {reply, ok, State};
-handle_call({confirm, _Epoch}, _From, State) ->
-    {reply, {error, stopped}, State};
-handle_call({tail, After}, {Caller, _Tag}, State = #state{popped = Popped, tails = Tails}) when After < Popped ->
-    %% The LogServer has discarded records above `After'.
-    {reply, {popped, Popped}, State#state{tails = maps:remove(Caller, Tails)}};
-handle_call({tail, After}, From = {Caller, _Tag}, State = #state{dv = DV, kcv = KCV, stopped_by = By, records = Records, tails = Tails}) ->
-    case After < DV orelse By =/= undefined of
-        true ->
-            Reply = {ok, range(Records, After, infinity), By =/= undefined, KCV},
-            {reply, Reply, State#state{tails = maps:remove(Caller, Tails)}};
-        false ->
-            {noreply, State#state{tails = Tails#{Caller => {From, After}}}}
-    end;
+handle_call(Push = {push, _Epoch, _Prev, _LSN, _KCV, _Body}, From, State) ->
+    handle_push(Push, From, State);
+handle_call({lock, Epoch}, _From, State) ->
+    handle_lock(Epoch, State);
+handle_call({confirm, Epoch}, _From, State) ->
+    handle_confirm(Epoch, State);
+handle_call({tail, After}, From, State) ->
+    handle_tail(After, From, State);
 handle_call({peek, After, UpTo}, _From, State = #state{records = Records}) ->
-    {reply, {ok, range(Records, After, UpTo)}, State};
+    {reply, {ok, records_between(Records, After, UpTo)}, State};
 handle_call(stop, _From, State) ->
     {stop, normal, ok, State};
 handle_call(info, _From, State) ->
-    #state{epoch = Epoch, dv = DV, kcv = KCV, stopped_by = By, waiting = Waiting, popped = Popped, records = Records} = State,
-    Info = #{
-        epoch => Epoch,
-        dv => DV,
-        kcv => KCV,
-        stopped_by => By,
-        waiting => map_size(Waiting),
-        popped => Popped,
-        records => ets:info(Records, size)
-    },
-    {reply, Info, State}.
+    {reply, info_of_state(State), State}.
+
+%% A push can raise the Known Committed Version, which is the limit of a
+%% pop. The LogServer therefore discards records after a push.
+%%
+%% A push with an LSN at or below the popped version is a push of a record
+%% that the LogServer has stored and has discarded after a pop.
+-spec handle_push(push(), gen_server:from(), #state{}) ->
+    {reply, {ok, version()} | {error, term()}, #state{}} | {noreply, #state{}}.
+handle_push({push, Epoch, _Prev, _LSN, _KCV, _Body}, _From, State = #state{epoch = Mine}) when
+    Epoch =/= Mine
+->
+    {reply, {error, {epoch, Mine}}, State};
+handle_push(_Push, _From, State = #state{stopped_by = StoppedBy}) when StoppedBy =/= undefined ->
+    {reply, {error, stopped}, State};
+handle_push({push, _Epoch, Prev, LSN, KCV, Body}, From, State = #state{dv = DurableVersion}) when
+    Prev =:= DurableVersion, LSN > DurableVersion
+->
+    Stored = store(Prev, LSN, KCV, Body, State),
+    gen_server:reply(From, {ok, Stored#state.dv}),
+    {noreply, discard_popped(answer_tails_after_push(release(Stored)))};
+handle_push(Push = {push, _Epoch, Prev, LSN, _KCV, _Body}, From, State) when
+    Prev > State#state.dv, LSN > Prev
+->
+    handle_push_before_previous(Push, From, State);
+handle_push({push, _Epoch, _Prev, LSN, _KCV, _Body}, _From, State) when
+    LSN =< State#state.popped
+->
+    {reply, {ok, State#state.dv}, State};
+handle_push(Push, _From, State) ->
+    handle_push_at_or_below_dv(Push, State).
+
+%% Stores the waiting records whose previous LSN is now the DV.
+release(State = #state{dv = DurableVersion, waiting = Waiting}) ->
+    case maps:take(DurableVersion, Waiting) of
+        {{LSN, KCV, Body, Callers}, Others} ->
+            Stored = store(DurableVersion, LSN, KCV, Body, State#state{waiting = Others}),
+            ok = reply_to_callers(Callers, {ok, LSN}),
+            release(Stored);
+        error ->
+            State
+    end.
+
+%% Answers the tail requests that wait with `After' below the DV.
+answer_tails_after_push(State = #state{dv = DurableVersion, tails = Tails}) ->
+    Unanswered = maps:filter(
+        fun(_Caller, Tail) -> not answered_tail_below(DurableVersion, Tail, State) end,
+        Tails
+    ),
+    State#state{tails = Unanswered}.
+
+answered_tail_below(DurableVersion, {From, After}, State) when After < DurableVersion ->
+    gen_server:reply(From, tail_answer(After, State)),
+    true;
+answered_tail_below(_DurableVersion, _Tail, _State) ->
+    false.
+
+%% The record with the previous LSN has not arrived. The push waits for
+%% that record.
+%%
+%% With the planted defect `order => false', the LogServer stores the
+%% record without the record with the previous LSN.
+handle_push_before_previous({push, _Epoch, Prev, LSN, KCV, Body}, _From, State) when
+    State#state.order =:= false
+->
+    Stored = store(Prev, LSN, KCV, Body, State),
+    {reply, {ok, Stored#state.dv}, Stored};
+handle_push_before_previous({push, _Epoch, Prev, LSN, KCV, Body}, From, State) ->
+    Waiting = State#state.waiting,
+    case Waiting of
+        #{Prev := {LSN, KCV, Body, Callers}} ->
+            Pushes = Waiting#{Prev := {LSN, KCV, Body, [From | Callers]}},
+            {noreply, State#state{waiting = Pushes}};
+        #{Prev := _OtherRecord} ->
+            {reply, {error, {conflict, LSN}}, State};
+        _NoRecord ->
+            {noreply, State#state{waiting = Waiting#{Prev => {LSN, KCV, Body, [From]}}}}
+    end.
+
+%% The LSN is at or below the DV, or the previous LSN is below the DV. The
+%% push is not a conflict if the LogServer has the same record.
+handle_push_at_or_below_dv({push, _Epoch, Prev, LSN, _KCV, Body}, State) ->
+    case ets:lookup(State#state.records, LSN) of
+        [{LSN, Prev, Body}] ->
+            {reply, {ok, State#state.dv}, State};
+        _NoRecordOrOtherRecord ->
+            {reply, {error, {conflict, LSN}}, State}
+    end.
+
+store(Prev, LSN, KCV, Body, State = #state{kcv = Mine, records = Records}) ->
+    true = ets:insert(Records, {LSN, Prev, Body}),
+    State#state{dv = LSN, kcv = max(Mine, KCV)}.
+
+handle_lock(Epoch, State = #state{epoch = Mine}) when Epoch =< Mine ->
+    {reply, {error, {epoch, Mine}}, State};
+handle_lock(Epoch, State = #state{stopped_by = StoppedBy}) when
+    StoppedBy =/= undefined, StoppedBy > Epoch
+->
+    {reply, {error, {locked, StoppedBy}}, State};
+handle_lock(Epoch, State = #state{dv = DurableVersion, kcv = KCV, waiting = Waiting}) ->
+    maps:foreach(
+        fun(_Prev, {_LSN, _KCV, _Body, Callers}) ->
+            reply_to_callers(Callers, {error, stopped})
+        end,
+        Waiting
+    ),
+    Stopped = answer_tails_after_lock(State#state{stopped_by = Epoch, waiting = #{}}),
+    {reply, {ok, #{dv => DurableVersion, kcv => KCV}}, Stopped}.
+
+%% Answers every tail request that waits.
+answer_tails_after_lock(State = #state{tails = Tails}) ->
+    maps:foreach(
+        fun(_Caller, {From, After}) -> gen_server:reply(From, tail_answer(After, State)) end,
+        Tails
+    ),
+    State#state{tails = #{}}.
+
+handle_confirm(Epoch, State = #state{epoch = Mine}) when Epoch =/= Mine ->
+    {reply, {error, {epoch, Mine}}, State};
+handle_confirm(_Epoch, State = #state{stopped_by = undefined}) ->
+    {reply, ok, State};
+handle_confirm(_Epoch, State) ->
+    {reply, {error, stopped}, State}.
+
+handle_tail(After, {Caller, _Tag}, State = #state{popped = Popped, tails = Tails}) when
+    After < Popped
+->
+    {reply, {popped, Popped}, State#state{tails = maps:remove(Caller, Tails)}};
+handle_tail(After, From = {Caller, _Tag}, State = #state{tails = Tails}) ->
+    case After < State#state.dv orelse State#state.stopped_by =/= undefined of
+        true ->
+            Answered = State#state{tails = maps:remove(Caller, Tails)},
+            {reply, tail_answer(After, State), Answered};
+        false ->
+            {noreply, State#state{tails = Tails#{Caller => {From, After}}}}
+    end.
+
+-spec tail_answer(version(), #state{}) -> tail_answer().
+tail_answer(After, #state{kcv = KCV, stopped_by = StoppedBy, records = Records}) ->
+    {ok, records_between(Records, After, infinity), StoppedBy =/= undefined, KCV}.
+
+-spec info_of_state(#state{}) -> info().
+info_of_state(State) ->
+    #{
+        epoch => State#state.epoch,
+        dv => State#state.dv,
+        kcv => State#state.kcv,
+        stopped_by => State#state.stopped_by,
+        waiting => map_size(State#state.waiting),
+        popped => State#state.popped,
+        records => ets:info(State#state.records, size)
+    }.
 
 %% @private
 handle_cast({pop, Version, Limit}, State = #state{pop_request = Request}) ->
-    {noreply, discard(State#state{pop_request = max(Request, Version), pop_limit = Limit})};
+    Requested = State#state{pop_request = max(Request, Version), pop_limit = Limit},
+    {noreply, discard_popped(Requested)};
 handle_cast(_Message, State) ->
     {noreply, State}.
 
 %% Discards the records at or below the lower one of the highest version
 %% of the pop requests and of the Known Committed Version. See "Pop" in
-%% the module documentation. With the planted defect of the limit `none',
-%% the Known Committed Version is no limit.
-discard(State = #state{pop_request = Request, pop_limit = Limit, kcv = KCV, popped = Popped, records = Records}) ->
-    Target =
-        case Limit of
-            kcv -> min(Request, KCV);
-            none -> Request
-        end,
+%% the module documentation.
+discard_popped(State = #state{popped = Popped, records = Records}) ->
+    Target = pop_target(State),
     case Target > Popped of
         true ->
             ok = delete_up_to(Target, ets:first(Records), Records),
@@ -561,6 +655,13 @@ discard(State = #state{pop_request = Request, pop_limit = Limit, kcv = KCV, popp
         false ->
             State
     end.
+
+%% With the planted defect of the limit `none', the Known Committed Version
+%% is no limit.
+pop_target(#state{pop_limit = kcv, pop_request = Request, kcv = KCV}) ->
+    min(Request, KCV);
+pop_target(#state{pop_limit = none, pop_request = Request}) ->
+    Request.
 
 %% Deletes the rows with an LSN at or below `Target', from the lowest LSN
 %% up. The function reads only these rows and the row after them.
@@ -571,43 +672,16 @@ delete_up_to(Target, LSN, Records) when is_integer(LSN), LSN =< Target ->
 delete_up_to(_Target, _LSNAboveTargetOrEndOfTable, _Records) ->
     ok.
 
-%% Answers the tail requests that wait: after a push, the requests with
-%% `After' below the DV; after a lock, every request.
-answer_tails(Stopped, State = #state{dv = DV, kcv = KCV, records = Records, tails = Tails}) ->
-    Later = maps:filter(
-        fun
-            (_Caller, {From, After}) when Stopped; After < DV ->
-                gen_server:reply(From, {ok, range(Records, After, infinity), Stopped, KCV}),
-                false;
-            (_Caller, _Tail) ->
-                true
-        end,
-        Tails
-    ),
-    State#state{tails = Later}.
-
-store(Prev, LSN, KCV, Body, State = #state{kcv = Mine, records = Records}) ->
-    true = ets:insert(Records, {LSN, Prev, Body}),
-    State#state{dv = LSN, kcv = max(Mine, KCV)}.
-
-%% Stores the waiting records whose previous LSN is now the DV.
-release(State = #state{dv = DV, waiting = Waiting}) ->
-    case maps:take(DV, Waiting) of
-        {{LSN, KCV, Body, Callers}, Waiting1} ->
-            State1 = store(DV, LSN, KCV, Body, State#state{waiting = Waiting1}),
-            [gen_server:reply(Caller, {ok, LSN}) || Caller <- Callers],
-            release(State1);
-        error ->
-            State
-    end.
-
 %% The records with `After < LSN =< UpTo', in the order of the LSNs. The
 %% function reads only these rows of the table.
-range(Records, After, UpTo) ->
+records_between(Records, After, UpTo) ->
     case ets:next(Records, After) of
         LSN when is_integer(LSN), UpTo =:= infinity orelse LSN =< UpTo ->
             [Record] = ets:lookup(Records, LSN),
-            [Record | range(Records, LSN, UpTo)];
+            [Record | records_between(Records, LSN, UpTo)];
         _EndOfTableOrAbove ->
             []
     end.
+
+reply_to_callers(Callers, Reply) ->
+    lists:foreach(fun(Caller) -> gen_server:reply(Caller, Reply) end, Callers).

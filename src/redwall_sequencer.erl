@@ -122,43 +122,52 @@
 -spec defaults(map()) -> map().
 defaults(Options) ->
     PerSecond = maps:get(versions_per_second, Options, 1000000),
-    Window =
-        case PerSecond of
-            0 -> infinity;
-            _ -> 5 * PerSecond
-        end,
-    InFlight =
-        case PerSecond of
-            0 -> 1000;
-            _ -> 100 * PerSecond
-        end,
+    InFlight = default_max_versions_in_flight(PerSecond),
     #{
         versions_per_second => PerSecond,
         max_versions_in_flight => maps:get(max_versions_in_flight, Options, InFlight),
         max_read_life => maps:get(max_read_life, Options, max(1, 5 * PerSecond)),
-        mvcc_window => maps:get(mvcc_window, Options, Window)
+        mvcc_window => maps:get(mvcc_window, Options, default_mvcc_window(PerSecond))
     }.
 
+default_max_versions_in_flight(0) ->
+    1000;
+default_max_versions_in_flight(PerSecond) ->
+    100 * PerSecond.
+
+default_mvcc_window(0) ->
+    infinity;
+default_mvcc_window(PerSecond) ->
+    5 * PerSecond.
+
 %% @doc The first commit version of an epoch with the Recovery Version
-%% `RV'. This is the rule of `readTransactionSystemState' in the source.
+%% `RecoveryVersion'. This is the rule of `readTransactionSystemState' in
+%% the source.
 -spec first_version(version(), map()) -> version().
 first_version(0, _Options) ->
     1;
-first_version(RV, Options) ->
+first_version(RecoveryVersion, Options) ->
     #{max_versions_in_flight := InFlight} = defaults(Options),
-    RV + maps:get(epoch_gap, Options, InFlight).
+    RecoveryVersion + maps:get(epoch_gap, Options, InFlight).
 
 %% @doc The commit version after `Last'. `LastTime' is the time of the
 %% assignment of `Last', and `Now' is the time of this assignment, both
-%% in microseconds. `Live' is the read version. The result is
+%% in microseconds. `ReadVersion' is the read version. The result is
 %% `{error, versions_in_flight}' if the version would be
 %% `max_versions_in_flight' or more above the read version. This is the
 %% rule of `getVersion' in the source.
--spec next_version(version(), integer(), integer(), version(), map()) -> {ok, version()} | {error, versions_in_flight}.
-next_version(Last, LastTime, Now, Live, Options) ->
-    #{versions_per_second := PerSecond, max_read_life := MaxReadLife, max_versions_in_flight := InFlight} = defaults(Options),
-    Add = max(1, min(MaxReadLife, PerSecond * (Now - LastTime) div 1000000)),
-    case Last + Add < Live + InFlight of
-        true -> {ok, Last + Add};
-        false -> {error, versions_in_flight}
+-spec next_version(version(), integer(), integer(), version(), map()) ->
+    {ok, version()} | {error, versions_in_flight}.
+next_version(Last, LastTime, Now, ReadVersion, Options) ->
+    #{
+        versions_per_second := PerSecond,
+        max_read_life := MaxReadLife,
+        max_versions_in_flight := InFlight
+    } = defaults(Options),
+    Added = max(1, min(MaxReadLife, PerSecond * (Now - LastTime) div 1000000)),
+    case Last + Added < ReadVersion + InFlight of
+        true ->
+            {ok, Last + Added};
+        false ->
+            {error, versions_in_flight}
     end.

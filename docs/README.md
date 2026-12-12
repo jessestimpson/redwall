@@ -35,14 +35,17 @@ documents state where redwall departs from the two sources.
 | [src/redwall_resolver.erl](../src/redwall_resolver.erl) | The conflict check of the Resolver, as functions on two ETS tables |
 | [src/redwall_epoch.erl](../src/redwall_epoch.erl) | The process of an epoch: the Sequencer, the Resolver and the Proxy |
 | [src/redwall_storage.erl](../src/redwall_storage.erl) | The StorageServer |
+| [src/redwall_storage_watches.erl](../src/redwall_storage_watches.erl) | The watches of a StorageServer |
 | [src/redwall_storage_engine.erl](../src/redwall_storage_engine.erl) | The behaviour of a storage engine, and the names of the engines |
 | [src/redwall_storage_ets.erl](../src/redwall_storage_ets.erl) | The storage engine `ets`: the data in ETS tables in memory |
 | [src/redwall.erl](../src/redwall.erl) | The client, with the function names of erlfdb |
+| [src/redwall_tx.erl](../src/redwall_tx.erl) | The transaction of a client: the operations on the ETS table of a transaction |
+| [src/redwall_watch.erl](../src/redwall_watch.erl) | The process of one watch of a client, and the future of a watch |
 | [src/redwall_status.erl](../src/redwall_status.erl) | The health of a cluster and its fault tolerance in Erlang nodes |
 | [src/redwall_key.erl](../src/redwall_key.erl) | The kinds of key, and the key range of a prefix |
 | [src/redwall_idempotency.erl](../src/redwall_idempotency.erl) | The keys of the idempotency ids |
 | [src/redwall_mapper.erl](../src/redwall_mapper.erl) | The mapper of a mapped range read |
-| [src/redwall_tuple.erl](../src/redwall_tuple.erl), [src/redwall_float.erl](../src/redwall_float.erl) | The tuple layer: copies of `erlfdb_tuple` and `erlfdb_float` of erlfdb 1.2.3 |
+| [src/redwall_tuple.erl](../src/redwall_tuple.erl), [src/redwall_float.erl](../src/redwall_float.erl) | The tuple layer, derived from `erlfdb_tuple` and `erlfdb_float` of erlfdb 1.2.3 |
 | [src/redwall_cluster_controller.erl](../src/redwall_cluster_controller.erl) | The ClusterController: the election, the workers and the recruitment |
 | [src/redwall_worker.erl](../src/redwall_worker.erl) | The worker of one node, which starts roles for the ClusterController |
 | [src/redwall_coordinator.erl](../src/redwall_coordinator.erl) | A coordinator: a server of the peace cluster with the coordinated state on a disk |
@@ -56,7 +59,7 @@ documents state where redwall departs from the two sources.
 | [test/redwall_coordinator_tests.erl](../test/redwall_coordinator_tests.erl) | Tests for `redwall_coordinator`: the options, and the coordinated state after the stop of one coordinator and of every coordinator |
 | [bench/redwall_bench.erl](../bench/redwall_bench.erl), [bench/run.sh](../bench/run.sh) | The benchmark of a cluster on one computer |
 | [dst/run.sh](../dst/run.sh) | Runs each test of the simulation suite in a node of its own |
-| [src/redwall_app.erl](../src/redwall_app.erl), [src/redwall_sup.erl](../src/redwall_sup.erl) | The application and its supervisor, which has no child |
+| [src/redwall_app.erl](../src/redwall_app.erl), [src/redwall_sup.erl](../src/redwall_sup.erl) | The application and its supervisor. The children of the supervisor are the coordinator, the worker and the StorageServer of the node, if the application environment has the options `coordinator`, `worker` and `storage` |
 | [test/redwall_cstate_tests.erl](../test/redwall_cstate_tests.erl) | Tests for `redwall_cstate` |
 | [test/redwall_cluster_controller_tests.erl](../test/redwall_cluster_controller_tests.erl) | Tests for `redwall_cluster_controller` and `redwall_worker` |
 | [test/redwall_log_tests.erl](../test/redwall_log_tests.erl) | Tests for `redwall_log` |

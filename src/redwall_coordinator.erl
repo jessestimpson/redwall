@@ -68,27 +68,37 @@
 -spec start_link(options()) -> {ok, pid()} | {error, term()}.
 start_link(Options) ->
     case config(Options) of
-        {ok, Config} -> peace_server:start_link(Config);
-        {error, Reason} -> {error, Reason}
+        {ok, Config} ->
+            peace_server:start_link(Config);
+        {error, Reason} ->
+            {error, Reason}
     end.
 
 %% @doc Returns the configuration of the peace server of a coordinator.
 -spec config(options()) -> {ok, peace:server_config()} | {error, term()}.
 config(Options = #{id := {Name, Node}}) when is_atom(Name), is_atom(Node) ->
-    case Options of
-        #{storage := _} ->
-            {error, {option_not_allowed, storage}};
-        #{machine := _} ->
-            {error, {option_not_allowed, machine}};
-        #{dir := Dir} when is_list(Dir), Dir =/= []; is_binary(Dir), Dir =/= <<>> ->
-            Wal = maps:get(wal, Options, #{}),
-            Server = maps:without([dir, wal], Options),
-            {ok, Server#{machine => redwall_cstate:machine(), storage => {peace_storage_wal, Wal#{dir => Dir}}}};
-        _ ->
-            {error, {missing_option, dir}}
-    end;
+    config_of_server(Options);
 config(_Options) ->
     {error, {missing_option, id}}.
+
+config_of_server(#{storage := _}) ->
+    {error, {option_not_allowed, storage}};
+config_of_server(#{machine := _}) ->
+    {error, {option_not_allowed, machine}};
+config_of_server(Options = #{dir := Dir}) when is_list(Dir), Dir =/= [] ->
+    {ok, config_with_dir(Dir, Options)};
+config_of_server(Options = #{dir := Dir}) when is_binary(Dir), Dir =/= <<>> ->
+    {ok, config_with_dir(Dir, Options)};
+config_of_server(_Options) ->
+    {error, {missing_option, dir}}.
+
+config_with_dir(Dir, Options) ->
+    Wal = maps:get(wal, Options, #{}),
+    Server = maps:without([dir, wal], Options),
+    Server#{
+        machine => redwall_cstate:machine(),
+        storage => {peace_storage_wal, Wal#{dir => Dir}}
+    }.
 
 %% @equiv form(Coordinators, 5000)
 -spec form([peace:server_id()]) -> ok | {error, term()}.
@@ -102,7 +112,10 @@ form(Coordinators) ->
 -spec form([peace:server_id()], timeout()) -> ok | {error, term()}.
 form(Coordinators, Timeout) ->
     case peace:form_cluster(Coordinators, majority, Timeout) of
-        {ok, _Formed, []} -> ok;
-        {ok, _Formed, NotFormed} -> {error, {not_formed, NotFormed}};
-        {error, Reason} -> {error, Reason}
+        {ok, _Formed, []} ->
+            ok;
+        {ok, _Formed, NotFormed} ->
+            {error, {not_formed, NotFormed}};
+        {error, Reason} ->
+            {error, Reason}
     end.

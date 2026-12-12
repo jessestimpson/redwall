@@ -361,7 +361,7 @@ The elements of the mapper of FoundationDB:
 - The options are a list. `{limit, N}` returns the first `N` rows of the
   range. A caller continues after the key of the last row.
 - [src/redwall_tuple.erl](../src/redwall_tuple.erl) is the tuple layer:
-  a copy of `erlfdb_tuple` of erlfdb 1.2.3 (Apache License 2.0).
+  derived from `erlfdb_tuple` of erlfdb 1.2.3 (Apache License 2.0).
 - The handle of the StorageServer has the feature `mapped_range`.
 
 Differences from FoundationDB 7.3.62 and erlfdb 1.2.3:

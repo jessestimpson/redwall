@@ -102,9 +102,9 @@
 -export([selector/1, is_selector/1, space/1]).
 -export_type([kind/0, selector/0]).
 
--type selector() ::
-    {term(), lt | lteq | gt | gteq | boolean() | 0 | 1}
-    | {term(), lt | lteq | gt | gteq | boolean() | 0 | 1, integer()}.
+-type comparison() :: lt | lteq | gt | gteq | boolean() | 0 | 1.
+
+-type selector() :: {term(), comparison()} | {term(), comparison(), integer()}.
 
 -type kind() :: list | binary | any.
 
@@ -115,100 +115,133 @@
 range(Prefix) when is_binary(Prefix) ->
     {Prefix, strinc(Prefix)};
 range(Prefix) when is_list(Prefix) ->
-    {Prefix, upper(Prefix)};
+    {Prefix, list_range_end(Prefix)};
 range(_Other) ->
     error(badarg).
 
 %% The improper list with the elements of the list and the tail `<<>>'.
-upper([]) -> <<>>;
-upper([Head | Tail]) when is_list(Tail) -> [Head | upper(Tail)];
-upper(_Improper) -> error(badarg).
+list_range_end([]) ->
+    <<>>;
+list_range_end([Head | Tail]) when is_list(Tail) ->
+    [Head | list_range_end(Tail)];
+list_range_end(_Improper) ->
+    error(badarg).
 
 %% @doc Returns the first binary that is above every binary with the
 %% prefix `Prefix' (`strinc' of FoundationDB). The call raises `badarg'
 %% for a prefix without a byte below 255.
 -spec strinc(binary()) -> binary().
 strinc(Prefix) when is_binary(Prefix) ->
-    case strip(Prefix, byte_size(Prefix)) of
+    case without_trailing_255(Prefix, byte_size(Prefix)) of
         <<>> ->
             error(badarg);
         Stripped ->
-            Size = byte_size(Stripped) - 1,
-            <<Head:Size/binary, Last>> = Stripped,
+            HeadSize = byte_size(Stripped) - 1,
+            <<Head:HeadSize/binary, Last>> = Stripped,
             <<Head/binary, (Last + 1)>>
     end.
 
-strip(_Prefix, 0) ->
+without_trailing_255(_Prefix, 0) ->
     <<>>;
-strip(Prefix, Size) ->
+without_trailing_255(Prefix, Size) ->
     case binary:at(Prefix, Size - 1) of
-        16#FF -> strip(Prefix, Size - 1);
-        _ -> binary:part(Prefix, 0, Size)
+        255 ->
+            without_trailing_255(Prefix, Size - 1);
+        _ ->
+            binary:part(Prefix, 0, Size)
     end.
 
 %% @doc Returns the kind of a key.
 -spec kind(term()) -> list | binary | other.
-kind(Key) when is_list(Key) -> list;
-kind(Key) when is_binary(Key) -> binary;
-kind(_Key) -> other.
+kind(Key) when is_list(Key) ->
+    list;
+kind(Key) when is_binary(Key) ->
+    binary;
+kind(_Key) ->
+    other.
 
 %% @doc Raises `badarg' if the key is not a key of the kind.
 -spec check(kind(), term()) -> ok.
-check(any, _Key) -> ok;
-check(list, Key) when is_list(Key), length(Key) >= 0 -> ok;
-check(binary, Key) when is_binary(Key) -> ok;
-check(_Kind, _Key) -> error(badarg).
+check(any, _Key) ->
+    ok;
+check(list, Key) when is_list(Key), length(Key) >= 0 ->
+    ok;
+check(binary, Key) when is_binary(Key) ->
+    ok;
+check(_Kind, _Key) ->
+    error(badarg).
 
 %% @doc Raises `badarg' if the term is not a bound of a key range of the
 %% kind. A bound of the kind `list' is a list, or the end of the range of
 %% a prefix, which is an improper list.
 -spec check_bound(kind(), term()) -> ok.
-check_bound(any, _Bound) -> ok;
-check_bound(list, Bound) when is_list(Bound); Bound =:= <<>> -> ok;
-check_bound(binary, Bound) when is_binary(Bound) -> ok;
-check_bound(_Kind, _Bound) -> error(badarg).
+check_bound(any, _Bound) ->
+    ok;
+check_bound(list, Bound) when is_list(Bound) ->
+    ok;
+check_bound(list, <<>>) ->
+    ok;
+check_bound(binary, Bound) when is_binary(Bound) ->
+    ok;
+check_bound(_Kind, _Bound) ->
+    error(badarg).
 
 %% @doc Returns the key selector for the last key below `Key'.
 -spec last_less_than(term()) -> selector().
-last_less_than(Key) -> {Key, lt}.
+last_less_than(Key) ->
+    {Key, lt}.
 
 %% @doc Returns the key selector for the last key at or below `Key'.
 -spec last_less_or_equal(term()) -> selector().
-last_less_or_equal(Key) -> {Key, lteq}.
+last_less_or_equal(Key) ->
+    {Key, lteq}.
 
 %% @doc Returns the key selector for the first key above `Key'.
 -spec first_greater_than(term()) -> selector().
-first_greater_than(Key) -> {Key, gt}.
+first_greater_than(Key) ->
+    {Key, gt}.
 
 %% @doc Returns the key selector for the first key at or above `Key'.
 -spec first_greater_or_equal(term()) -> selector().
-first_greater_or_equal(Key) -> {Key, gteq}.
+first_greater_or_equal(Key) ->
+    {Key, gteq}.
 
 %% @doc Returns the key selector in the form of FoundationDB:
 %% `{Key, OrEqual, Offset}'. The key at the offset 0 is the last key below
 %% `Key', or at or below `Key' with `OrEqual'. The key at the offset 1 is
 %% the key after that one. The call raises `badarg' for another term.
 -spec selector(selector()) -> {term(), boolean(), integer()}.
-selector({Key, lt}) -> {Key, false, 0};
-selector({Key, lteq}) -> {Key, true, 0};
-selector({Key, gt}) -> {Key, true, 1};
-selector({Key, gteq}) -> {Key, false, 1};
-selector({Key, OrEqual}) when is_boolean(OrEqual) -> {Key, OrEqual, 0};
-selector({Key, OrEqual}) when OrEqual =:= 0; OrEqual =:= 1 -> {Key, OrEqual =:= 1, 0};
-selector({Key, Selector, Offset}) when is_integer(Offset) ->
-    {Key, OrEqual, Base} = selector({Key, Selector}),
-    {Key, OrEqual, Base + Offset};
+selector({Key, lt}) ->
+    {Key, false, 0};
+selector({Key, lteq}) ->
+    {Key, true, 0};
+selector({Key, gt}) ->
+    {Key, true, 1};
+selector({Key, gteq}) ->
+    {Key, false, 1};
+selector({Key, OrEqual}) when is_boolean(OrEqual) ->
+    {Key, OrEqual, 0};
+selector({Key, 0}) ->
+    {Key, false, 0};
+selector({Key, 1}) ->
+    {Key, true, 0};
+selector({Key, Comparison, Offset}) when is_integer(Offset) ->
+    {_Key, OrEqual, OffsetOfComparison} = selector({Key, Comparison}),
+    {Key, OrEqual, OffsetOfComparison + Offset};
 selector(_Other) ->
     error(badarg).
 
 %% @doc Returns whether the term has the form of a key selector.
 -spec is_selector(term()) -> boolean().
-is_selector({_Key, Selector}) -> is_comparison(Selector);
-is_selector({_Key, Selector, Offset}) -> is_comparison(Selector) andalso is_integer(Offset);
-is_selector(_Other) -> false.
+is_selector({_Key, Comparison}) ->
+    is_comparison(Comparison);
+is_selector({_Key, Comparison, Offset}) ->
+    is_comparison(Comparison) andalso is_integer(Offset);
+is_selector(_Other) ->
+    false.
 
-is_comparison(Selector) ->
-    lists:member(Selector, [lt, lteq, gt, gteq, true, false, 0, 1]).
+is_comparison(Comparison) ->
+    lists:member(Comparison, [lt, lteq, gt, gteq, true, false, 0, 1]).
 
 %% @doc Returns the bounds `{Lowest, Highest}' of the keys of a kind for
 %% key selectors: every key `K' that a key selector finds has
@@ -216,6 +249,9 @@ is_comparison(Selector) ->
 %% `{unsupported, key_selector}' for the kind `any'. See "Key selectors"
 %% in the module documentation.
 -spec space(kind()) -> {term(), term()}.
-space(list) -> {[], <<>>};
-space(binary) -> {<<>>, <<255>>};
-space(any) -> error({unsupported, key_selector}).
+space(list) ->
+    {[], <<>>};
+space(binary) ->
+    {<<>>, <<255>>};
+space(any) ->
+    error({unsupported, key_selector}).

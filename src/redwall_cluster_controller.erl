@@ -200,8 +200,8 @@
 
 -export_type([options/0, event/0]).
 
-%% `proxy' holds further options of the process of the epoch. `notify' receives the events of the process. A
-%% test uses it.
+%% `proxy' holds further options of the process of the epoch. `notify'
+%% receives the events of the process. A test uses it.
 -type options() :: #{
     coordinators := redwall_cstate:servers(),
     logs => pos_integer(),
@@ -250,6 +250,16 @@
 %% `poll_ms'.
 -define(RETRY_MS, 10).
 
+%% A registered worker.
+-record(worker, {
+    node :: node(),
+    class :: redwall_worker:class(),
+    monitor :: reference(),
+    %% The StorageServer of the node of the worker.
+    storage :: pid() | undefined
+}).
+
+%% The epoch of one attempt.
 -record(generation, {
     attempt :: pos_integer(),
     %% The process that waits for the recovery, with its monitor.
@@ -281,7 +291,7 @@
     %% candidate after the coordinated state did not answer.
     timer :: reference() | undefined,
     retry_ms = ?RETRY_MS :: pos_integer(),
-    workers = #{} :: #{pid() => {node(), redwall_worker:class(), reference(), pid() | undefined}},
+    workers = #{} :: #{pid() => #worker{}},
     %% The StorageServer of each node, from the last read of the
     %% coordinated state.
     storages = #{} :: #{node() => pid()},
@@ -326,138 +336,126 @@ info(Controller) ->
 force_recovery(Controller) ->
     gen_server:cast(Controller, force_recovery).
 
-%% ---------------------------------------------------------------------------
-%% Server
-%% ---------------------------------------------------------------------------
-
 %% @private
 init(Options) ->
     self() ! poll,
     {ok, #state{options = Options}}.
 
 %% @private
-handle_call(info, _From, State = #state{role = Role, term = Term, known = {Known, _}, workers = Workers, db_info = Info}) ->
+handle_call(info, _From, State = #state{role = Role, workers = Workers, db_info = Info}) ->
     Reply = #{
         role => Role,
-        term =>
-            case Role of
-                leader -> Term;
-                candidate -> Known
-            end,
-        workers => lists:sort([Node || {Node, _Class, _Monitor, _Storage} <- maps:values(Workers)]),
+        term => info_term(State),
+        workers => lists:sort([Node || #worker{node = Node} <- maps:values(Workers)]),
         storages => storages(State),
         db_info => Info
     },
     {reply, Reply, State}.
 
+info_term(#state{role = leader, term = Term}) ->
+    Term;
+info_term(#state{role = candidate, known = {Term, _Controller}}) ->
+    Term.
+
 %% @private
 %% The registration of a worker for the term of this leader.
-handle_cast({register, Worker, Registration = #{node := Node, class := Class}, Term}, State = #state{role = leader, term = Term, workers = Workers, db_info = Info}) ->
-    %% The StorageServer of the node of the worker, or `undefined'.
-    Storage = maps:get(storage, Registration, undefined),
-    Workers1 =
-        case Workers of
-            #{Worker := {_Node, _Class, Monitor, _Storage}} -> Workers#{Worker := {Node, Class, Monitor, Storage}};
-            _ -> Workers#{Worker => {Node, Class, erlang:monitor(process, Worker), Storage}}
-        end,
-    %% The information about the database has the StorageServers. Every
-    %% worker receives it when the StorageServers change.
-    %% The leader records a StorageServer that the coordinated state does
-    %% not have for the node. A temporary process writes it, and the
-    %% leader then reads the coordinated state, which has the list of the
-    %% StorageServers of the cluster.
-    _ =
-        is_pid(Storage) andalso maps:get(Node, State#state.storages, undefined) =/= Storage andalso
-            begin
-                Self = self(),
-                #{coordinators := Coordinators} = State#state.options,
-                Timeout = maps:get(cstate_timeout_ms, State#state.options, 1000),
-                spawn(fun() ->
-                    _ = redwall_cstate:storage(Coordinators, Node, Storage, Timeout),
-                    Self ! poll
-                end)
-            end,
-    ok = gen_server:cast(Worker, {db_info, Info}),
-    {noreply, maybe_recruit(State#state{workers = Workers1})};
+handle_cast(
+    {register, Worker, Registration = #{node := _, class := _}, Term},
+    State = #state{role = leader, term = LeaderTerm}
+) when Term =:= LeaderTerm ->
+    {noreply, register_worker(Worker, Registration, State)};
 handle_cast(force_recovery, State = #state{role = leader}) ->
     {noreply, maybe_recruit(abandon(State#state{waiting = false}))};
 handle_cast(_Message, State) ->
     {noreply, State}.
 
+register_worker(Worker, Registration = #{node := Node, class := Class}, State) ->
+    #state{workers = Workers, db_info = Info} = State,
+    Storage = maps:get(storage, Registration, undefined),
+    Registered = #worker{
+        node = Node,
+        class = Class,
+        monitor = worker_monitor(Worker, Workers),
+        storage = Storage
+    },
+    ok = record_storage(Node, Storage, State),
+    ok = gen_server:cast(Worker, {db_info, Info}),
+    maybe_recruit(State#state{workers = Workers#{Worker => Registered}}).
+
+worker_monitor(Worker, Workers) ->
+    case Workers of
+        #{Worker := #worker{monitor = Monitor}} ->
+            Monitor;
+        _ ->
+            erlang:monitor(process, Worker)
+    end.
+
+%% The leader records a StorageServer that the coordinated state does not
+%% have for the node. A temporary process writes it, and the leader then
+%% reads the coordinated state, which has the list of the StorageServers
+%% of the cluster. The information about the database has the
+%% StorageServers. Every worker receives it when the StorageServers
+%% change.
+record_storage(Node, Storage, #state{options = Options, storages = Storages})
+        when is_pid(Storage) ->
+    case maps:get(Node, Storages, undefined) =:= Storage of
+        true ->
+            ok;
+        false ->
+            Controller = self(),
+            #{coordinators := Coordinators} = Options,
+            Timeout = maps:get(cstate_timeout_ms, Options, 1000),
+            spawn(fun() ->
+                _ = redwall_cstate:storage(Coordinators, Node, Storage, Timeout),
+                Controller ! poll
+            end),
+            ok
+    end;
+record_storage(_Node, _NoStorage, _State) ->
+    ok.
+
 %% @private
+%% A `recruited' message of another attempt has a process of an attempt
+%% that the leader has abandoned. The leader stops the process of the
+%% epoch of that attempt.
 handle_info(poll, State = #state{options = Options, timer = Timer}) ->
     _ = is_reference(Timer) andalso erlang:cancel_timer(Timer),
-    {noreply, poll(State#state{timer = erlang:send_after(maps:get(poll_ms, Options, 1000), self(), poll)})};
+    Next = erlang:send_after(maps:get(poll_ms, Options, 1000), self(), poll),
+    {noreply, poll(State#state{timer = Next})};
 handle_info(recruit, State) ->
     {noreply, maybe_recruit(State#state{waiting = false})};
-handle_info({recruited, Attempt, Role, Pid}, State = #state{role = leader, generation = Generation = #generation{attempt = Attempt, roles = Roles}}) ->
-    Generation1 = Generation#generation{roles = Roles#{erlang:monitor(process, Pid) => {Role, Pid}}},
-    Generation2 =
-        case Role of
-            proxy -> Generation1#generation{proxy = Pid};
-            _ -> Generation1
-        end,
-    {noreply, State#state{generation = Generation2}};
+handle_info(
+    {recruited, Attempt, Role, Pid},
+    State = #state{role = leader, generation = #generation{attempt = Current}}
+) when Attempt =:= Current ->
+    {noreply, recruited(Role, Pid, State)};
 handle_info({recruited, _Attempt, proxy, Pid}, State = #state{role = leader}) ->
-    %% The process of an attempt that the leader has abandoned. The
-    %% clause above handles the attempt of the generation.
     exit(Pid, kill),
     {noreply, State};
-handle_info({recovered, Attempt, Result, Proxy}, State = #state{role = leader, generation = Generation = #generation{attempt = Attempt}}) ->
-    #state{term = Term} = State,
-    #generation{recruiter = {_Pid, Monitor}} = Generation,
-    true = erlang:demonitor(Monitor, [flush]),
-    Generation1 = Generation#generation{recruiter = undefined, proxy = Proxy, recovered = true},
-    Info = #{term => Term, epoch => maps:get(epoch, Result), proxies => [Proxy], storages => storages(State)},
-    ok = notify({recovered, Result#{proxy => Proxy}}, State),
-    %% The recovery has reset the database. See "Reset" in
-    %% `redwall_recovery'.
-    _ = maps:get(reset, Result, false) andalso notify({reset, maps:get(epoch, Result)}, State),
-    {noreply, broadcast(State#state{generation = Generation1, db_info = Info})};
-handle_info({recruit_failed, Attempt, Reason}, State = #state{role = leader, generation = #generation{attempt = Attempt}}) ->
+handle_info(
+    {recovered, Attempt, Result, Proxy},
+    State = #state{role = leader, generation = #generation{attempt = Current}}
+) when Attempt =:= Current ->
+    {noreply, recovered(Result, Proxy, State)};
+handle_info(
+    {recruit_failed, Attempt, Reason},
+    State = #state{role = leader, generation = #generation{attempt = Current}}
+) when Attempt =:= Current ->
     ok = notify({recovery_failed, Reason}, State),
     {noreply, retry(abandon(State))};
-handle_info({'DOWN', Job, process, _Pid, Reason}, State0 = #state{job = Job}) ->
-    State = State0#state{job = undefined},
-    case Reason of
-        {cstate, Result} -> {noreply, read(Result, State)};
-        {elected, Result} -> {noreply, elected(Result, State)};
-        _ -> {noreply, State}
-    end;
-handle_info({'DOWN', Monitor, process, _Pid, _Reason}, State = #state{pop_job = Monitor}) ->
+handle_info({'DOWN', Monitor, process, _Pid, Reason}, State = #state{job = Job})
+        when Monitor =:= Job ->
+    {noreply, job_ended(Reason, State#state{job = undefined})};
+handle_info({'DOWN', Monitor, process, _Pid, _Reason}, State = #state{pop_job = PopJob})
+        when Monitor =:= PopJob ->
     {noreply, State#state{pop_job = undefined}};
-handle_info({'DOWN', Monitor, process, _Pid, _Reason}, State = #state{monitor = Monitor}) ->
-    %% The ClusterController that this candidate watches.
+handle_info({'DOWN', Monitor, process, _Pid, _Reason}, State = #state{monitor = Watched})
+        when Monitor =:= Watched ->
     {noreply, elect(State#state{monitor = undefined, down = true})};
-handle_info({'DOWN', Monitor, process, Pid, Reason}, State = #state{workers = Workers, generation = Generation}) ->
-    case {Workers, Generation} of
-        {#{Pid := {_Node, _Class, Monitor, _Storage}}, _} ->
-            %% The StorageServer of the worker stays in the coordinated
-            %% state, so the status of the cluster names a StorageServer
-            %% that does not run.
-            {noreply, State#state{workers = maps:remove(Pid, Workers)}};
-        {_, #generation{recruiter = {Pid, Monitor}}} ->
-            ok = notify({recovery_failed, {recruiter, Reason}}, State),
-            {noreply, retry(abandon(State))};
-        {_, #generation{roles = Roles = #{Monitor := {proxy, Pid}}, recovered = false, recruiter = {_, _}}} ->
-            %% The process of the epoch stopped during its recovery. The
-            %% recruiter waits for the process and reports the reason.
-            {noreply, State#state{generation = Generation#generation{roles = maps:remove(Monitor, Roles)}}};
-        {_, #generation{roles = #{Monitor := {Role, Pid}}}} ->
-            ok = notify({role_failed, Role, Pid}, State),
-            case State#state.options of
-                #{monitor_roles := false} -> {noreply, State};
-                _ -> {noreply, retry(abandon(State))}
-            end;
-        _ ->
-            {noreply, State}
-    end;
+handle_info({'DOWN', Monitor, process, Pid, Reason}, State) ->
+    {noreply, process_down(Monitor, Pid, Reason, State)};
 handle_info(_Message, State) ->
     {noreply, State}.
-
-%% ---------------------------------------------------------------------------
-%% Election
-%% ---------------------------------------------------------------------------
 
 %% Starts a process that reads the coordinated state, if no read and no
 %% proposal is in progress. The ClusterController process does not wait
@@ -465,279 +463,132 @@ handle_info(_Message, State) ->
 %% time.
 poll(State = #state{job = undefined, options = Options = #{coordinators := Coordinators}}) ->
     Timeout = maps:get(cstate_timeout_ms, Options, 1000),
-    {_Pid, Monitor} = spawn_monitor(fun() -> exit({cstate, redwall_cstate:read(Coordinators, Timeout)}) end),
+    {_Pid, Monitor} = spawn_monitor(fun() ->
+        exit({cstate, redwall_cstate:read(Coordinators, Timeout)})
+    end),
     State#state{job = Monitor};
 poll(State) ->
     State.
 
-%% Handles the coordinated state that a read returned.
-read(Result, State0 = #state{options = Options, role = Role, term = Term, known = Known}) ->
-    Self = self(),
-    State =
-        case Result of
-            {ok, CState} -> known_storages(CState, State0);
-            _ -> State0
-        end,
-    case Result of
-        {ok, CState1 = #{controller := {Term, Self}, count := Count}} when Role =:= leader ->
-            superseded(Count, maybe_pop(CState1, State));
-        {ok, #{controller := _Controller}} when Role =:= leader, map_get(step_down, Options) =:= false ->
-            State;
-        {ok, #{controller := Controller}} when Role =:= leader ->
-            %% Another candidate has won an election.
-            State1 = watch(Controller, abandon(State)),
-            ok = notify({candidate, element(1, Controller)}, State1),
-            elect(forget_workers(State1#state{role = candidate, db_info = undefined}));
-        {ok, #{controller := {Term1, Self}}} ->
-            %% The coordinated state accepted a proposal of this process,
-            %% and the answer did not arrive.
-            lead(Term1, State);
-        {ok, #{controller := Known}} ->
-            elect(State#state{retry_ms = ?RETRY_MS});
-        {ok, #{controller := Controller}} ->
-            elect(watch(Controller, State#state{retry_ms = ?RETRY_MS}));
+recruited(proxy, Pid, State = #state{generation = Generation}) ->
+    Monitored = monitor_role(proxy, Pid, Generation),
+    State#state{generation = Monitored#generation{proxy = Pid}};
+recruited(Role, Pid, State = #state{generation = Generation}) ->
+    State#state{generation = monitor_role(Role, Pid, Generation)}.
+
+monitor_role(Role, Pid, Generation = #generation{roles = Roles}) ->
+    Generation#generation{roles = Roles#{erlang:monitor(process, Pid) => {Role, Pid}}}.
+
+%% The recovery of the attempt has ended. The event `reset' follows the
+%% event `recovered' when the recovery has reset the database. See "Reset"
+%% in `redwall_recovery'.
+recovered(Result, Proxy, State = #state{term = Term, generation = Generation}) ->
+    #generation{recruiter = {_Pid, Monitor}} = Generation,
+    true = erlang:demonitor(Monitor, [flush]),
+    Recovered = Generation#generation{recruiter = undefined, proxy = Proxy, recovered = true},
+    Epoch = maps:get(epoch, Result),
+    Info = #{term => Term, epoch => Epoch, proxies => [Proxy], storages => storages(State)},
+    ok = notify({recovered, Result#{proxy => Proxy}}, State),
+    _ = maps:get(reset, Result, false) andalso notify({reset, Epoch}, State),
+    broadcast(State#state{generation = Recovered, db_info = Info}).
+
+%% A worker has stopped, or the connection to its node has ended. The
+%% StorageServer of the worker stays in the coordinated state, so the
+%% status of the cluster names a StorageServer that does not run.
+process_down(Monitor, Pid, Reason, State = #state{workers = Workers}) ->
+    case Workers of
+        #{Pid := #worker{monitor = WorkerMonitor}} when WorkerMonitor =:= Monitor ->
+            State#state{workers = maps:remove(Pid, Workers)};
         _ ->
-            soon(State)
+            generation_process_down(Monitor, Pid, Reason, State)
     end.
 
-%% Polls again soon, after the coordinated state did not answer a
-%% candidate. A peace cluster without a leader does not answer, for
-%% example directly after its start. The time is 10 ms and doubles up to
-%% `poll_ms'.
-soon(State = #state{role = candidate, options = Options, timer = Timer, retry_ms = Retry}) ->
-    _ = is_reference(Timer) andalso erlang:cancel_timer(Timer),
-    PollMs = maps:get(poll_ms, Options, 1000),
-    State#state{timer = erlang:send_after(min(Retry, PollMs), self(), poll), retry_ms = min(PollMs, Retry * 2)};
-soon(State) ->
-    State.
-
-%% Recruits again if the recovery count of the coordinated state is above
-%% the epoch of the leader. Another Sequencer has then raised the count,
-%% and the LogServers of the epoch of the leader are stopped or will be
-%% stopped. No role of the epoch stops in this case, so the monitors of
-%% the leader do not show it. The other Sequencer belongs to another
-%% leader of an earlier term, or to an attempt that this leader has
-%% abandoned.
-superseded(Count, State = #state{generation = #generation{recovered = true}, db_info = #{epoch := Epoch}}) when is_integer(Epoch), Count > Epoch ->
-    ok = notify({superseded, Epoch, Count}, State),
-    maybe_recruit(abandon(State#state{waiting = false}));
-superseded(_Count, State) ->
-    State.
-
-%% Monitors the ClusterController of the term.
-watch(Controller = {_Term, Pid}, State = #state{monitor = Old}) ->
-    _ = is_reference(Old) andalso erlang:demonitor(Old, [flush]),
-    case is_pid(Pid) of
-        true -> State#state{known = Controller, monitor = erlang:monitor(process, Pid), down = false};
-        false -> State#state{known = Controller, monitor = undefined, down = true}
-    end.
-
-%% Starts a process that proposes this process, if the ClusterController
-%% of the term has stopped or is not connected, and no read and no
-%% proposal is in progress.
-elect(State = #state{role = candidate, down = true, job = undefined, known = {Term, _Pid}, options = Options = #{coordinators := Coordinators}}) ->
-    Self = self(),
-    Timeout = maps:get(cstate_timeout_ms, Options, 1000),
-    {_Pid1, Monitor} = spawn_monitor(fun() -> exit({elected, redwall_cstate:elect(Coordinators, Term, Self, Timeout)}) end),
-    State#state{job = Monitor};
-elect(State) ->
-    State.
-
-%% Handles the answer to a proposal.
-elected(Result, State = #state{role = candidate}) ->
-    case Result of
-        {ok, Term1} ->
-            lead(Term1, State);
-        {error, {term, Actual, Current}} when Current =:= self() ->
-            %% The coordinated state accepted an earlier proposal of this
-            %% process.
-            lead(Actual, State);
-        {error, {term, Actual, Current}} ->
-            elect(watch({Actual, Current}, State));
+%% The recruiter or a role of the attempt has stopped. When the process of
+%% the epoch stops during its recovery, the recruiter waits for the
+%% process and reports the reason, so the leader only removes the monitor.
+generation_process_down(Monitor, Pid, Reason, State = #state{generation = Generation}) ->
+    case Generation of
+        #generation{recruiter = {Pid, Monitor}} ->
+            ok = notify({recovery_failed, {recruiter, Reason}}, State),
+            retry(abandon(State));
+        #generation{
+            roles = Roles = #{Monitor := {proxy, Pid}}, recovered = false, recruiter = {_, _}
+        } ->
+            Recovering = Generation#generation{roles = maps:remove(Monitor, Roles)},
+            State#state{generation = Recovering};
+        #generation{roles = #{Monitor := {Role, Pid}}} ->
+            role_failed(Role, Pid, State);
         _ ->
-            %% The coordinated state did not answer. The next poll reads
-            %% it, and the process proposes itself again.
-            soon(State)
-    end;
-elected(_Result, State) ->
-    State.
-
-lead(Term, State = #state{monitor = Old}) ->
-    _ = is_reference(Old) andalso erlang:demonitor(Old, [flush]),
-    State1 = State#state{
-        role = leader,
-        term = Term,
-        known = {Term, self()},
-        monitor = undefined,
-        down = false,
-        db_info = #{term => Term, epoch => undefined, proxies => [], storages => storages(State)}
-    },
-    ok = notify({leader, Term}, State1),
-    State1.
-
-forget_workers(State = #state{workers = Workers}) ->
-    lists:foreach(fun({_Node, _Class, Monitor, _Storage}) -> erlang:demonitor(Monitor, [flush]) end, maps:values(Workers)),
-    State#state{workers = #{}}.
-
-%% ---------------------------------------------------------------------------
-%% Recruitment
-%% ---------------------------------------------------------------------------
-
-maybe_recruit(State = #state{role = leader, generation = undefined, waiting = false, workers = Workers, options = Options0, attempt = Attempt0}) ->
-    %% With several workers, each LogServer of an epoch is on a worker of
-    %% its own. With fewer workers than `logs', the epoch has one
-    %% LogServer for each worker, and `replication' is at most that
-    %% number. Two LogServers on one node stop together when the node
-    %% stops, so the two copies of a record could be lost with one node.
-    %% With one worker, every LogServer is on that worker: the stop of the
-    %% node ends the cluster in any case, and several LogServers let the
-    %% cluster continue after the stop of one LogServer process.
-    Logs =
-        case map_size(Workers) of
-            Count when Count > 1 -> min(maps:get(logs, Options0, 3), Count);
-            _ -> maps:get(logs, Options0, 3)
-        end,
-    Options = Options0#{logs => Logs, replication => min(maps:get(replication, Options0, 2), Logs)},
-    case map_size(Workers) >= maps:get(min_workers, Options, 1) of
-        true ->
-            Attempt = Attempt0 + 1,
-            Plan = plan(Workers, Logs, Attempt),
-            ok = notify({recruiting, Attempt, Plan}, State),
-            Recruiter = spawn_monitor(?MODULE, recruit, [self(), Attempt, Plan, Options]),
-            State#state{attempt = Attempt, generation = #generation{attempt = Attempt, recruiter = Recruiter}};
-        false ->
             State
-    end;
-maybe_recruit(State) ->
+    end.
+
+role_failed(Role, Pid, State = #state{options = Options}) ->
+    ok = notify({role_failed, Role, Pid}, State),
+    case Options of
+        #{monitor_roles := false} ->
+            State;
+        _ ->
+            retry(abandon(State))
+    end.
+
+%% The process that read the coordinated state or proposed this process
+%% has ended. The reason of its exit has the result.
+job_ended({cstate, Result}, State) ->
+    cstate_read(Result, State);
+job_ended({elected, Result}, State) ->
+    elected(Result, State);
+job_ended(_NoResult, State) ->
     State.
 
-%% The workers of the roles of one attempt. The workers are in the order
-%% of their nodes, and the attempt selects the first worker.
-plan(Workers, Logs, Attempt) ->
-    Sorted = lists:sort([{Node, Class, Worker} || {Worker, {Node, Class, _Monitor, _Storage}} <- maps:to_list(Workers)]),
-    Count = length(Sorted),
-    %% The workers of one rank in the order of their nodes, with a first
-    %% worker that the attempt selects. Two attempts in sequence then have
-    %% different workers for a role, if the rank has several workers.
-    Rotate = fun
-        ([]) ->
-            [];
-        (Group) ->
-            {Front, Back} = lists:split(Attempt rem length(Group), Group),
-            Back ++ Front
-    end,
-    Order = fun(Ranks) ->
-        lists:append([
-            Rotate([Worker || {_Node, Class, Worker} <- Sorted, maps:get(Class, Ranks) =:= Rank])
-         || Rank <- [0, 1, 2]
-        ])
-    end,
-    ForLogs = Order(#{log => 0, unset => 1, stateless => 2}),
-    Stateless = Order(#{stateless => 0, unset => 1, log => 2}),
-    Nth = fun(N, List) -> lists:nth(N rem Count + 1, List) end,
-    #{
-        logs => [Nth(N, ForLogs) || N <- lists:seq(0, Logs - 1)],
-        proxy => Nth(0, Stateless)
-    }.
-
-%% @private
-%% The process of one attempt. It starts the process of the epoch and waits
-%% for the end of its recovery. The process of the epoch calls `Recruit'
-%% in its own process.
-recruit(Controller, Attempt, Plan, Options = #{coordinators := Coordinators}) ->
-    #{logs := LogWorkers, proxy := ProxyWorker} = Plan,
-    Report = fun
-        (Role, Reply = {ok, Pid}) when is_pid(Pid) ->
-            Controller ! {recruited, Attempt, Role, Pid},
-            Reply;
-        (_Role, Reply) ->
-            Reply
-    end,
-    Recruit = fun(LogOptions = #{id := {_Epoch, Index}}) ->
-        Report(log, redwall_worker:start_role(lists:nth(Index, LogWorkers), log, LogOptions))
-    end,
-    ProxyOptions = (maps:get(proxy, Options, #{}))#{
-        coordinators => Coordinators,
-        logs => maps:get(logs, Options, 3),
-        replication => maps:get(replication, Options, 2),
-        recruit => Recruit
-    },
-    case Report(proxy, redwall_worker:start_role(ProxyWorker, proxy, ProxyOptions)) of
-        {ok, Proxy} ->
-            try redwall_epoch:recovered(Proxy, maps:get(recovery_timeout_ms, Options, 10000)) of
-                {ok, Result} ->
-                    Controller ! {recovered, Attempt, Result, Proxy}
-            catch
-                exit:{{shutdown, {recovery, Reason}}, _Call} ->
-                    Controller ! {recruit_failed, Attempt, Reason};
-                exit:{Reason, _Call} ->
-                    Controller ! {recruit_failed, Attempt, {proxy, Reason}}
-            end;
-        {error, Reason} ->
-            Controller ! {recruit_failed, Attempt, {proxy, Reason}}
-    end.
-
-%% Ends the attempt. The leader stops the Sequencer of an attempt whose
-%% recovery has not ended, so that the Sequencer does not recruit after
-%% this point. If the leader does not know the Sequencer yet, it stops the
-%% Sequencer when the message of the recruiter arrives. The recruiter and
-%% the other roles continue. The leader ignores the later messages of the
-%% recruiter.
-abandon(State = #state{generation = undefined}) ->
-    State;
-abandon(State = #state{generation = Generation, db_info = Info}) ->
-    #generation{recruiter = Recruiter, proxy = Proxy, roles = Roles, recovered = Recovered} = Generation,
-    case Recruiter of
-        {_Pid, Monitor} -> true = erlang:demonitor(Monitor, [flush]);
-        undefined -> true
-    end,
-    _ = is_pid(Proxy) andalso not Recovered andalso exit(Proxy, kill),
-    lists:foreach(fun(Monitor) -> erlang:demonitor(Monitor, [flush]) end, maps:keys(Roles)),
-    State1 = State#state{generation = undefined},
-    case Info of
-        #{epoch := Epoch} when Epoch =/= undefined ->
-            broadcast(State1#state{db_info = Info#{epoch := undefined, proxies := []}});
-        _ ->
-            State1
-    end.
-
-%% Recruits again after `retry_ms'. A registration of a worker in that
-%% time does not start an attempt.
-retry(State = #state{waiting = true}) ->
-    State;
-retry(State = #state{options = Options}) ->
-    _ = erlang:send_after(maps:get(retry_ms, Options, 500), self(), recruit),
-    State#state{waiting = true}.
-
-%% The StorageServers of the cluster from the coordinated state, in the
-%% order of their nodes.
-storages(#state{storages = Storages}) ->
-    [Storage || {_Node, Storage} <- lists:sort(maps:to_list(Storages))].
+%% Handles the answer to a read of the coordinated state.
+cstate_read({ok, CState}, State) ->
+    controller_read(CState, known_storages(CState, State));
+cstate_read(_NoAnswer, State) ->
+    poll_soon(State).
 
 %% Takes the StorageServers from a read of the coordinated state. If they
 %% have changed, every worker receives the information about the
-%% database.
-known_storages(#{storages := Storages}, State = #state{role = leader, storages = Known, db_info = Info}) when Storages =/= Known, is_map(Info) ->
-    State1 = State#state{storages = Storages},
-    broadcast(State1#state{db_info = Info#{storages => storages(State1)}});
+%% database. A candidate keeps the list, so that it has the list when it
+%% becomes the leader.
+known_storages(
+    #{storages := Storages},
+    State = #state{role = leader, storages = Known, db_info = Info}
+) when Storages =/= Known, is_map(Info) ->
+    Changed = State#state{storages = Storages},
+    broadcast(Changed#state{db_info = Info#{storages => storages(Changed)}});
 known_storages(#{storages := Storages}, State) ->
-    %% A candidate keeps the list, so that it has the list when it
-    %% becomes the leader.
     State#state{storages = Storages};
 known_storages(_CState, State) ->
     State.
 
-%% ---------------------------------------------------------------------------
-%% Pop
-%% ---------------------------------------------------------------------------
+controller_read(CState = #{controller := Controller}, State = #state{role = leader}) ->
+    leader_read(Controller, CState, State);
+controller_read(#{controller := Controller}, State) ->
+    candidate_read(Controller, State);
+controller_read(_CState, State) ->
+    poll_soon(State).
+
+%% The leader is a candidate again when the coordinated state has another
+%% ClusterController: another candidate has won an election. `step_down
+%% => false' is a planted defect.
+leader_read({Term, Pid}, CState = #{count := Count}, State = #state{term = LeaderTerm})
+        when Term =:= LeaderTerm, Pid =:= self() ->
+    recruit_if_superseded(Count, maybe_pop(CState, State));
+leader_read(_Controller, _CState, State = #state{options = #{step_down := false}}) ->
+    State;
+leader_read(Controller = {Term, _Pid}, _CState, State) ->
+    Watching = watch(Controller, abandon(State)),
+    ok = notify({candidate, Term}, Watching),
+    elect(forget_workers(Watching#state{role = candidate, db_info = undefined})).
 
 %% Starts the process of one pop, if the process of the pop before has
 %% ended, the coordinated state has a log system, and its list has at
 %% least `pop_storages' StorageServers. See "Pop" in the module
 %% documentation.
-maybe_pop(CState = #{storages := Storages, current := Current}, State = #state{pop_job = undefined, options = Options}) when
-    map_size(Storages) > 0, Current =/= undefined
-->
+maybe_pop(
+    CState = #{storages := Storages, current := Current},
+    State = #state{pop_job = undefined, options = Options}
+) when map_size(Storages) > 0, Current =/= undefined ->
     case map_size(Storages) >= maps:get(pop_storages, Options, maps:get(replication, Options, 2)) of
         true ->
             PopOptions = #{
@@ -752,6 +603,270 @@ maybe_pop(CState = #{storages := Storages, current := Current}, State = #state{p
 maybe_pop(_CState, State) ->
     State.
 
+%% Recruits again if the recovery count of the coordinated state is above
+%% the epoch of the leader. Another Sequencer has then raised the count,
+%% and the LogServers of the epoch of the leader are stopped or will be
+%% stopped. No role of the epoch stops in this case, so the monitors of
+%% the leader do not show it. The other Sequencer belongs to another
+%% leader of an earlier term, or to an attempt that this leader has
+%% abandoned.
+recruit_if_superseded(
+    Count,
+    State = #state{generation = #generation{recovered = true}, db_info = #{epoch := Epoch}}
+) when is_integer(Epoch), Count > Epoch ->
+    ok = notify({superseded, Epoch, Count}, State),
+    maybe_recruit(abandon(State#state{waiting = false}));
+recruit_if_superseded(_Count, State) ->
+    State.
+
+forget_workers(State = #state{workers = Workers}) ->
+    lists:foreach(
+        fun(#worker{monitor = Monitor}) -> erlang:demonitor(Monitor, [flush]) end,
+        maps:values(Workers)
+    ),
+    State#state{workers = #{}}.
+
+%% The coordinated state can have this candidate as the ClusterController:
+%% the coordinated state accepted a proposal of this process, and the
+%% answer did not arrive.
+candidate_read({Term, Pid}, State) when Pid =:= self() ->
+    lead(Term, State);
+candidate_read(Controller, State = #state{known = Known}) when Controller =:= Known ->
+    elect(State#state{retry_ms = ?RETRY_MS});
+candidate_read(Controller, State) ->
+    elect(watch(Controller, State#state{retry_ms = ?RETRY_MS})).
+
+%% Polls again soon, after the coordinated state did not answer a
+%% candidate. A peace cluster without a leader does not answer, for
+%% example directly after its start. The time is 10 ms and doubles up to
+%% `poll_ms'.
+poll_soon(State = #state{role = candidate, options = Options, timer = Timer}) ->
+    #state{retry_ms = RetryMs} = State,
+    _ = is_reference(Timer) andalso erlang:cancel_timer(Timer),
+    PollMs = maps:get(poll_ms, Options, 1000),
+    Next = erlang:send_after(min(RetryMs, PollMs), self(), poll),
+    State#state{timer = Next, retry_ms = min(PollMs, RetryMs * 2)};
+poll_soon(State) ->
+    State.
+
+%% Monitors the ClusterController of the term.
+watch(Controller = {_Term, Pid}, State = #state{monitor = Watched}) ->
+    _ = is_reference(Watched) andalso erlang:demonitor(Watched, [flush]),
+    case is_pid(Pid) of
+        true ->
+            Monitor = erlang:monitor(process, Pid),
+            State#state{known = Controller, monitor = Monitor, down = false};
+        false ->
+            State#state{known = Controller, monitor = undefined, down = true}
+    end.
+
+%% Starts a process that proposes this process, if the ClusterController
+%% of the term has stopped or is not connected, and no read and no
+%% proposal is in progress.
+elect(
+    State = #state{
+        role = candidate,
+        down = true,
+        job = undefined,
+        known = {Term, _Pid},
+        options = Options = #{coordinators := Coordinators}
+    }
+) ->
+    Candidate = self(),
+    Timeout = maps:get(cstate_timeout_ms, Options, 1000),
+    {_Job, Monitor} = spawn_monitor(fun() ->
+        exit({elected, redwall_cstate:elect(Coordinators, Term, Candidate, Timeout)})
+    end),
+    State#state{job = Monitor};
+elect(State) ->
+    State.
+
+%% Handles the answer to a proposal. The error `term' with this process
+%% means that the coordinated state accepted an earlier proposal of this
+%% process. Without an answer of the coordinated state, the next poll
+%% reads the coordinated state, and the process proposes itself again.
+elected(Result, State = #state{role = candidate}) ->
+    case Result of
+        {ok, Term} ->
+            lead(Term, State);
+        {error, {term, Actual, Current}} when Current =:= self() ->
+            lead(Actual, State);
+        {error, {term, Actual, Current}} ->
+            elect(watch({Actual, Current}, State));
+        _NoAnswer ->
+            poll_soon(State)
+    end;
+elected(_Result, State) ->
+    State.
+
+lead(Term, State = #state{monitor = Watched}) ->
+    _ = is_reference(Watched) andalso erlang:demonitor(Watched, [flush]),
+    Info = #{term => Term, epoch => undefined, proxies => [], storages => storages(State)},
+    Leader = State#state{
+        role = leader,
+        term = Term,
+        known = {Term, self()},
+        monitor = undefined,
+        down = false,
+        db_info = Info
+    },
+    ok = notify({leader, Term}, Leader),
+    Leader.
+
+%% Starts an attempt, if the leader has no epoch, does not wait after a
+%% failure, and has at least `min_workers' workers.
+maybe_recruit(State = #state{role = leader, generation = undefined, waiting = false}) ->
+    #state{workers = Workers, options = Options} = State,
+    case map_size(Workers) >= maps:get(min_workers, Options, 1) of
+        true ->
+            start_attempt(State);
+        false ->
+            State
+    end;
+maybe_recruit(State) ->
+    State.
+
+start_attempt(State = #state{workers = Workers, attempt = Previous}) ->
+    Attempt = Previous + 1,
+    Options = #{logs := Logs} = epoch_options(State),
+    Plan = plan(Workers, Logs, Attempt),
+    ok = notify({recruiting, Attempt, Plan}, State),
+    Recruiter = spawn_monitor(?MODULE, recruit, [self(), Attempt, Plan, Options]),
+    Generation = #generation{attempt = Attempt, recruiter = Recruiter},
+    State#state{attempt = Attempt, generation = Generation}.
+
+%% With several workers, each LogServer of an epoch is on a worker of its
+%% own. With fewer workers than `logs', the epoch has one LogServer for
+%% each worker, and `replication' is at most that number. Two LogServers
+%% on one node stop together when the node stops, so the two copies of a
+%% record could be lost with one node. With one worker, every LogServer is
+%% on that worker: the stop of the node ends the cluster in any case, and
+%% several LogServers let the cluster continue after the stop of one
+%% LogServer process.
+epoch_options(#state{options = Options, workers = Workers}) ->
+    Logs = log_count(map_size(Workers), maps:get(logs, Options, 3)),
+    Options#{logs => Logs, replication => min(maps:get(replication, Options, 2), Logs)}.
+
+log_count(WorkerCount, Logs) when WorkerCount > 1 ->
+    min(Logs, WorkerCount);
+log_count(_WorkerCount, Logs) ->
+    Logs.
+
+%% The workers of the roles of one attempt. The workers are in the order
+%% of their nodes, and the attempt selects the first worker.
+plan(Workers, Logs, Attempt) ->
+    Sorted = lists:sort([
+        {Node, Class, Worker}
+     || {Worker, #worker{node = Node, class = Class}} <- maps:to_list(Workers)
+    ]),
+    ForLogs = order_by_rank(Sorted, #{log => 0, unset => 1, stateless => 2}, Attempt),
+    ForProxy = order_by_rank(Sorted, #{stateless => 0, unset => 1, log => 2}, Attempt),
+    #{
+        logs => [worker_at(Index, ForLogs) || Index <- lists:seq(0, Logs - 1)],
+        proxy => worker_at(0, ForProxy)
+    }.
+
+%% The workers of the rank 0, then of the rank 1, then of the rank 2.
+order_by_rank(Sorted, Ranks, Attempt) ->
+    rotate(workers_of_rank(0, Sorted, Ranks), Attempt) ++
+        rotate(workers_of_rank(1, Sorted, Ranks), Attempt) ++
+        rotate(workers_of_rank(2, Sorted, Ranks), Attempt).
+
+workers_of_rank(Rank, Sorted, Ranks) ->
+    [Worker || {_Node, Class, Worker} <- Sorted, maps:get(Class, Ranks) =:= Rank].
+
+%% The workers of one rank in the order of their nodes, with a first
+%% worker that the attempt selects. Two attempts in sequence then have
+%% different workers for a role, if the rank has several workers.
+rotate([], _Attempt) ->
+    [];
+rotate(Group, Attempt) ->
+    {Front, Back} = lists:split(Attempt rem length(Group), Group),
+    Back ++ Front.
+
+%% The worker of the role `Index', from 0. With fewer workers than roles,
+%% a worker receives several roles.
+worker_at(Index, Ordered) ->
+    lists:nth(Index rem length(Ordered) + 1, Ordered).
+
+%% @private
+%% The process of one attempt. It starts the process of the epoch and waits
+%% for the end of its recovery. The process of the epoch calls the function
+%% of the option `recruit' in its own process.
+recruit(Controller, Attempt, Plan, Options = #{coordinators := Coordinators}) ->
+    #{logs := LogWorkers, proxy := ProxyWorker} = Plan,
+    ProxyOptions = (maps:get(proxy, Options, #{}))#{
+        coordinators => Coordinators,
+        logs => maps:get(logs, Options, 3),
+        replication => maps:get(replication, Options, 2),
+        recruit => fun(LogOptions) -> recruit_log(LogOptions, LogWorkers, Controller, Attempt) end
+    },
+    Started = redwall_worker:start_role(ProxyWorker, proxy, ProxyOptions),
+    case report_recruited(proxy, Started, Controller, Attempt) of
+        {ok, Proxy} ->
+            await_recovery(Proxy, Controller, Attempt, Options);
+        {error, Reason} ->
+            Controller ! {recruit_failed, Attempt, {proxy, Reason}}
+    end.
+
+recruit_log(LogOptions = #{id := {_Epoch, Index}}, LogWorkers, Controller, Attempt) ->
+    Started = redwall_worker:start_role(lists:nth(Index, LogWorkers), log, LogOptions),
+    report_recruited(log, Started, Controller, Attempt).
+
+%% Sends the process of a started role to the leader, which monitors the
+%% process.
+report_recruited(Role, Started = {ok, Pid}, Controller, Attempt) when is_pid(Pid) ->
+    Controller ! {recruited, Attempt, Role, Pid},
+    Started;
+report_recruited(_Role, NotStarted, _Controller, _Attempt) ->
+    NotStarted.
+
+await_recovery(Proxy, Controller, Attempt, Options) ->
+    try redwall_epoch:recovered(Proxy, maps:get(recovery_timeout_ms, Options, 10000)) of
+        {ok, Result} ->
+            Controller ! {recovered, Attempt, Result, Proxy}
+    catch
+        exit:{{shutdown, {recovery, Reason}}, _Call} ->
+            Controller ! {recruit_failed, Attempt, Reason};
+        exit:{Reason, _Call} ->
+            Controller ! {recruit_failed, Attempt, {proxy, Reason}}
+    end.
+
+%% Ends the attempt. The leader stops the Sequencer of an attempt whose
+%% recovery has not ended, so that the Sequencer does not recruit after
+%% this point. If the leader does not know the Sequencer yet, it stops the
+%% Sequencer when the message of the recruiter arrives. The recruiter and
+%% the other roles continue. The leader ignores the later messages of the
+%% recruiter.
+abandon(State = #state{generation = undefined}) ->
+    State;
+abandon(State = #state{generation = Generation, db_info = Info}) ->
+    #generation{recruiter = Recruiter, proxy = Proxy, roles = Roles, recovered = Recovered} =
+        Generation,
+    true = demonitor_recruiter(Recruiter),
+    _ = is_pid(Proxy) andalso not Recovered andalso exit(Proxy, kill),
+    lists:foreach(fun(Monitor) -> erlang:demonitor(Monitor, [flush]) end, maps:keys(Roles)),
+    Abandoned = State#state{generation = undefined},
+    case Info of
+        #{epoch := Epoch} when Epoch =/= undefined ->
+            broadcast(Abandoned#state{db_info = Info#{epoch := undefined, proxies := []}});
+        _ ->
+            Abandoned
+    end.
+
+demonitor_recruiter({_Pid, Monitor}) ->
+    erlang:demonitor(Monitor, [flush]);
+demonitor_recruiter(undefined) ->
+    true.
+
+%% Recruits again after `retry_ms'. A registration of a worker in that
+%% time does not start an attempt.
+retry(State = #state{waiting = true}) ->
+    State;
+retry(State = #state{options = Options}) ->
+    _ = erlang:send_after(maps:get(retry_ms, Options, 500), self(), recruit),
+    State#state{waiting = true}.
+
 %% @private
 %% The process of one pop. It asks each StorageServer of the coordinated
 %% state `CState' for its stored version, and sends the lowest one to
@@ -761,51 +876,76 @@ maybe_pop(_CState, State) ->
 %% database, so a stored version of another generation is no version of
 %% these LogServers.
 -spec pop(redwall_cstate:state(), #{timeout := timeout(), limit := boolean()}) -> ok.
-pop(#{generation := Generation, storages := Storages, current := Current, old := Old}, #{timeout := Timeout, limit := Limit}) ->
+pop(
+    #{generation := Generation, storages := Storages, current := Current, old := Old},
+    #{timeout := Timeout, limit := Limit}
+) ->
     Pids = [Pid || {_Node, Pid} <- lists:sort(maps:to_list(Storages))],
-    case stored(Pids, Generation, Timeout, []) of
+    case stored_versions(Pids, Generation, Timeout, []) of
         {ok, Answers} ->
-            {Version, LogLimit} =
-                case Limit of
-                    true -> {lists:min([Stored || #{stored := Stored} <- Answers]), kcv};
-                    %% The planted defect `pop_limit => false'.
-                    false -> {lists:max([Highest || #{version := Highest} <- Answers]), none}
-                end,
-            lists:foreach(
-                fun(Log) ->
-                    case redwall_log:ref(Log) of
-                        undefined -> ok;
-                        Pid -> redwall_log:pop(Pid, Version, LogLimit)
-                    end
-                end,
-                [Log || Version > 0, #{logs := Logs} <- [Current | Old], Log <- Logs]
-            );
+            {Version, LogLimit} = pop_version(Limit, Answers),
+            pop_log_systems([Current | Old], Version, LogLimit);
         error ->
             ok
     end.
 
 %% The answers of the StorageServers, if each of them answers with the
 %% generation `Generation'.
-stored([], _Generation, _Timeout, Answers) ->
+stored_versions([], _Generation, _Timeout, Answers) ->
     {ok, Answers};
-stored([Pid | Pids], Generation, Timeout, Answers) ->
+stored_versions([Pid | Pids], Generation, Timeout, Answers) ->
     try redwall_storage:stored(Pid, Timeout) of
-        {ok, Answer = #{generation := Generation}} -> stored(Pids, Generation, Timeout, [Answer | Answers]);
-        _NotReadyOrOtherGeneration -> error
+        {ok, Answer = #{generation := Generation}} ->
+            stored_versions(Pids, Generation, Timeout, [Answer | Answers]);
+        _NotReadyOrOtherGeneration ->
+            error
     catch
-        exit:_ -> error
+        exit:_ ->
+            error
     end.
+
+%% The pop version, and the limit of a LogServer for the pop. With the
+%% planted defect `pop_limit => false', the pop version is the highest
+%% version of a StorageServer, and a LogServer has no limit.
+pop_version(true, Answers) ->
+    {lists:min([Stored || #{stored := Stored} <- Answers]), kcv};
+pop_version(false, Answers) ->
+    {lists:max([Highest || #{version := Highest} <- Answers]), none}.
+
+pop_log_systems(_LogSystems, Version, _LogLimit) when Version =< 0 ->
+    ok;
+pop_log_systems([], _Version, _LogLimit) ->
+    ok;
+pop_log_systems([#{logs := Logs} | Rest], Version, LogLimit) ->
+    ok = pop_logs(Logs, Version, LogLimit),
+    pop_log_systems(Rest, Version, LogLimit).
+
+pop_logs([], _Version, _LogLimit) ->
+    ok;
+pop_logs([Log | Rest], Version, LogLimit) ->
+    case redwall_log:ref(Log) of
+        undefined ->
+            ok;
+        Pid ->
+            redwall_log:pop(Pid, Version, LogLimit)
+    end,
+    pop_logs(Rest, Version, LogLimit).
+
+%% The StorageServers of the cluster from the coordinated state, in the
+%% order of their nodes.
+storages(#state{storages = Storages}) ->
+    [Storage || {_Node, Storage} <- lists:sort(maps:to_list(Storages))].
 
 %% Sends the information about the database to every registered worker.
 broadcast(State = #state{workers = Workers, db_info = Info}) ->
-    lists:foreach(fun(Worker) -> gen_server:cast(Worker, {db_info, Info}) end, lists:sort(maps:keys(Workers))),
+    lists:foreach(
+        fun(Worker) -> gen_server:cast(Worker, {db_info, Info}) end,
+        lists:sort(maps:keys(Workers))
+    ),
     State.
 
-notify(Event, #state{options = Options}) ->
-    case Options of
-        #{notify := Notify} ->
-            _ = Notify(Event),
-            ok;
-        _ ->
-            ok
-    end.
+notify(Event, #state{options = #{notify := Notify}}) ->
+    _ = Notify(Event),
+    ok;
+notify(_Event, _State) ->
+    ok.
