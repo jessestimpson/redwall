@@ -271,6 +271,25 @@ controller_partitions_test_() ->
 controller_partitions(Seed, Mode) ->
     (opts(Seed, #{controller => true, last_op => 80, partitions => controllers, mode => Mode}))#{settle_steps => 20000}.
 
+%% Seeds outside the suite in which the Proxy of an epoch stops after the
+%% recruiter has received the result of the recovery, and the `'DOWN''
+%% message of the Proxy reaches the leader before the message `recovered'.
+%% Before the leader checked the monitor of the Proxy in `recovered/3',
+%% these runs ended with a dead Proxy and failed the check `epoch'.
+recovered_proxy_down_test_() ->
+    Runs = [
+        {controller_faults, 1802},
+        {controller_partitions, 1802},
+        {pop_faults, 1091}
+    ],
+    {timeout, ?TIMEOUT, fun() ->
+        sweep(Runs, fun
+            ({controller_faults, Seed}) -> (opts(Seed, #{controller => true, last_op => 80}))#{settle_steps => 20000};
+            ({controller_partitions, Seed}) -> controller_partitions(Seed, correct);
+            ({pop_faults, Seed}) -> pop(Seed, correct)
+        end)
+    end}.
+
 %% Runs with ClusterControllers in which the LogServers discard the
 %% records that every StorageServer has stored (the pop). A run with 2 or
 %% 3 StorageServers has pops.

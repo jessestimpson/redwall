@@ -482,7 +482,19 @@ monitor_role(Role, Pid, Generation = #generation{roles = Roles}) ->
 %% The recovery of the attempt has ended. The event `reset' follows the
 %% event `recovered' when the recovery has reset the database. See "Reset"
 %% in `redwall_recovery'.
-recovered(Result, Proxy, State = #state{term = Term, generation = Generation}) ->
+%%
+%% The recruiter can receive the result of the recovery before the Proxy
+%% stops, and the `'DOWN'' message of the Proxy can reach the leader before
+%% the message `recovered'. The leader has then removed the monitor of the
+%% Proxy, and the Proxy is not among the roles. The leader treats the
+%% recovery as failed, because the Proxy of the epoch does not run.
+recovered(Result, Proxy, State = #state{generation = #generation{roles = Roles}}) ->
+    case lists:member({proxy, Proxy}, maps:values(Roles)) of
+        true -> recovered_monitored(Result, Proxy, State);
+        false -> role_failed(proxy, Proxy, State)
+    end.
+
+recovered_monitored(Result, Proxy, State = #state{term = Term, generation = Generation}) ->
     #generation{recruiter = {_Pid, Monitor}} = Generation,
     true = erlang:demonitor(Monitor, [flush]),
     Recovered = Generation#generation{recruiter = undefined, proxy = Proxy, recovered = true},
@@ -506,6 +518,8 @@ process_down(Monitor, Pid, Reason, State = #state{workers = Workers}) ->
 %% The recruiter or a role of the attempt has stopped. When the process of
 %% the epoch stops during its recovery, the recruiter waits for the
 %% process and reports the reason, so the leader only removes the monitor.
+%% If the recruiter reports a result instead, `recovered/3' finds that the
+%% monitor is gone.
 generation_process_down(Monitor, Pid, Reason, State = #state{generation = Generation}) ->
     case Generation of
         #generation{recruiter = {Pid, Monitor}} ->

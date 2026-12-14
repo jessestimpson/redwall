@@ -78,7 +78,7 @@ Dependencies with a `VERIFIED.md`:
 
 | Dependency | Version | Entries relied on | Used for | Treatment |
 |---|---|---|---|---|
-| [peace](https://github.com/jessestimpson/peace/blob/main/VERIFIED.md) | The commit that `rebar.lock` records. | `C1`, `C2`, `C3`, `K1`, `K2`, `K4`, `K5`, `D1`, `D2`, `L1`, `L2`, `L3` | The coordinated state, which is assumption `A1`. The coordinators are a peace cluster with majority quorums, the write-ahead log backend, no read leases, no sessions and no membership change. A value is proposed with `peace:propose/3` and read with `peace:consistent_query/3`. | `TLC`: assumed. `Recovery.tla` has one register with the atomic operations `LockCState` and `WriteCState`. `SIM`: replaced by one `redwall_cstate_local` process in 43 tests, and included in the 9 tests with the name `peace_`. `UNIT`: included in the tests of the coordinated state, the coordinator and the recovery, and replaced in others. |
+| [peace](https://github.com/jessestimpson/peace/blob/main/VERIFIED.md) | The commit that `rebar.lock` records. The `dst` profile of `rebar.config` fixes the same commit, for the `SIM`, `TRACE` and `PORC` runs. | `C1`, `C2`, `C3`, `K1`, `K2`, `K4`, `K5`, `D1`, `D2`, `L1`, `L2`, `L3` | The coordinated state, which is assumption `A1`. The coordinators are a peace cluster with majority quorums, the write-ahead log backend, no read leases, no sessions and no membership change. A value is proposed with `peace:propose/3` and read with `peace:consistent_query/3`. | `TLC`: assumed. `Recovery.tla` has one register with the atomic operations `LockCState` and `WriteCState`. `SIM`: replaced by one `redwall_cstate_local` process in 43 tests, and included in the 9 tests with the name `peace_`. `UNIT`: included in the tests of the coordinated state, the coordinator and the recovery, and replaced in others. |
 
 Comparison of the use with the bounds of the entries relied on:
 
@@ -248,7 +248,7 @@ The model is `Watch.tla`. The config has 1 key, 1 watch, 1 StorageServer,
 ## Simulation runs
 
 The entries with the method `SIM` and the bound "every run" refer to the
-42 tests of [dst/redwall_dst_tests.erl](dst/redwall_dst_tests.erl) without
+43 tests of [dst/redwall_dst_tests.erl](dst/redwall_dst_tests.erl) without
 a planted defect.
 
 | Runs | Seeds |
@@ -256,6 +256,7 @@ a planted defect.
 | No faults | 200 |
 | Kills, partitions, lost and delayed messages | 500 |
 | ClusterControllers: no faults, faults, and cuts between ClusterController nodes | 50, 200 and 100 |
+| ClusterControllers: 3 seeds outside the seeds above, in which the Proxy of an epoch stops after the recruiter has received the result of the recovery (`recovered_proxy_down_test_`) | 3 |
 | The pop: no faults, faults, and kills of StorageServers only | 30, 100 and 60 |
 | Watches: no faults, and faults | 60 and 150 |
 | Watches with clears: no faults, and faults | 50 and 70 |
@@ -265,6 +266,13 @@ a planted defect.
 | A peace cluster: no faults, faults, and ClusterControllers | 50, 200 and 200 |
 | Preemption points (`G4`): ClusterControllers with faults, and the pop with kills of StorageServers | 80 and 80 |
 | Determinism | 97 |
+
+A sweep of 24,900 further seeds on 2026-12-14 found no violation after
+the change of `recovered/3`. The sweep is a single run, and the entries
+do not extend their bounds to its seeds.
+[docs/verification.md](docs/verification.md), "Wider sweep of
+2026-12-14", has the runs and the defect that the sweep found before the
+change.
 
 Every run has:
 
@@ -432,8 +440,8 @@ Entries without a planted defect that is specific to them:
 |---|---|---|---|---|
 | `UNIT` | `make test` | 40 seconds | Yes, on each push | |
 | `SIM` | `make dst` | about 6 minutes | Yes, on each push | |
-| `TRACE` | `make trace`. The command needs Java. | 6 minutes | No | 2026-11-27: 11 tests passed in 6 min 1 s, with eta at the commit of the preemption points. 2026-12-12: 11 tests passed in 10 min 44 s, after the rewrite of `src/` for readability, with eta at commit `bb5d06f`. |
-| `PORC` | `make porcupine`. The command needs Go. | 3 to 7 minutes | No | 2026-11-26: 17 tests passed in 6 min 26 s, at the same time as `make dst`. 14 of them passed in 2 min 36 s alone on the same day. 17 tests passed in 3 min 35 s after the change of the published state of `redwall_epoch` and `redwall_storage`. 2026-11-27: 17 tests passed in 3 min 37 s, with eta at the commit of the preemption points. 2026-12-12: 17 tests passed in 4 min 8 s, after the rewrite of `src/` for readability, with eta at commit `bb5d06f`. |
+| `TRACE` | `make trace`. The command needs Java. | 6 minutes | No | 2026-11-27: 11 tests passed in 6 min 1 s, with eta at the commit of the preemption points. 2026-12-12: 11 tests passed in 10 min 44 s, after the rewrite of `src/` for readability, with eta at commit `bb5d06f`. 2026-12-13: 11 tests passed in 5 min 58 s, with eta at commit `0639c52` and peace at commit `88f1d18`. 2026-12-14: 11 tests passed in 6 min 3 s, after the change of `recovered/3` of the ClusterController. |
+| `PORC` | `make porcupine`. The command needs Go. | 3 to 7 minutes | No | 2026-11-26: 17 tests passed in 6 min 26 s, at the same time as `make dst`. 14 of them passed in 2 min 36 s alone on the same day. 17 tests passed in 3 min 35 s after the change of the published state of `redwall_epoch` and `redwall_storage`. 2026-11-27: 17 tests passed in 3 min 37 s, with eta at the commit of the preemption points. 2026-12-12: 17 tests passed in 4 min 8 s, after the rewrite of `src/` for readability, with eta at commit `bb5d06f`. 2026-12-13: 17 tests passed in 3 min 36 s, with eta at commit `0639c52` and peace at commit `88f1d18`. 2026-12-14: 17 tests passed in 3 min 45 s, after the change of `recovered/3` of the ClusterController. |
 | `TLC`, quick configs | `make tlc` | about 6 minutes | Yes, on each change in `formal/` | 2026-11-22 for Recovery and Resolver, 2026-11-24 for Watch |
 | `TLC`, Recovery with 3 epochs | `make tlc-long` | about 4 hours | On a manual start | Commit `1b56582` of 2026-11-22. `Recovery.tla` has changed only in comments since that commit. |
 

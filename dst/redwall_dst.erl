@@ -781,6 +781,13 @@ describe_op({partition, _R1, _R2}) ->
 describe_op(heal) ->
     <<"Heal all partitions">>.
 
+check_peace_dst() ->
+    Options = proplists:get_value(options, peace_server:module_info(compile), []),
+    case lists:member({d, 'DST'}, Options) of
+        true -> ok;
+        false -> error({peace_compiled_without_dst, code:which(peace_server)})
+    end.
+
 init(Seed, Config) ->
     Mode = maps:get(mode, Config, correct),
     %% The MVCC window of the StorageServer is 100,000 versions in the runs
@@ -794,6 +801,9 @@ init(Seed, Config) ->
     %% The modules in dst/ are not part of the redwall application, so
     %% `preload => [redwall]' does not load them.
     {module, _} = code:ensure_loaded(redwall_dst_client),
+    %% A peace compiled without DST runs outside the scheduler of eta, and
+    %% the checks of the coordinated state then see too little.
+    ok = check_peace_dst(),
     Tab = ets:new(redwall_dst, [public, ordered_set]),
     %% Whether the LogServers discard records. See "Runs with the pop".
     _ = maps:get(pop, Config, false) andalso ets:insert(Tab, {pop, true}),

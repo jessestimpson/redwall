@@ -420,6 +420,56 @@ Limitations of the simulation:
   after the end of a run, until the tables of eta are deleted. They
   write an error report.
 
+### Wider sweep of 2026-12-14
+
+A sweep outside `make dst` ran each test without a planted defect with 10
+times the seeds of the test, from seed 1001. Each run ran with the options
+of its test. A run passed when its outcome was `ok` and the audit of eta
+reported nothing. The sweep used eta at commit `0639c52` and peace at
+commit `88f1d18`, compiled with `DST`.
+
+| Kind of run | Runs |
+|---|---|
+| No faults | 2,000 |
+| Kills, partitions, lost and delayed messages | 5,000 |
+| ClusterControllers: no faults, faults, and cuts between ClusterController nodes | 500, 2,000 and 1,000 |
+| The pop: no faults, faults, and kills of StorageServers only | 300, 1,000 and 600 |
+| Watches: no faults, and faults | 600 and 1,500 |
+| Watches with clears: no faults, and faults | 500 and 700 |
+| Late watches: without the pop, and with the pop | 500 and 500 |
+| Mixed keys: no faults, faults, ClusterControllers with faults, the pop with kills of StorageServers, and a peace cluster with faults | 400, 700, 400, 300 and 300 |
+| A peace cluster: no faults, faults, ClusterControllers with faults, and cuts between ClusterController nodes | 500, 2,000, 1,000 and 1,000 |
+| Preemption points: ClusterControllers with faults, and the pop with kills of StorageServers | 800 and 800 |
+| Total | 24,900 |
+
+Results:
+
+| Version of `redwall_cluster_controller` | Failed runs | Time |
+|---|---|---|
+| Before the change of `recovered/3` | 3: seed 1802 of ClusterControllers with faults, seed 1802 of cuts between ClusterController nodes, and seed 1091 of the pop with faults | 2,583 s for 18 kinds of run with 8 nodes, and 809 s for the other 7 kinds with 7 nodes |
+| After the change of `recovered/3` | 0 | 3,251 s with 8 nodes |
+
+The 3 failed runs violated `epoch` with the reason `role_down` (`E3`). The
+Proxy of the current epoch had stopped, and the leader did not recruit
+again. The runs failed in the same way with 200,000 steps after the last
+operation instead of 20,000.
+
+The cause was an order of messages:
+
+1. The recruiter of the attempt received the result of the recovery from
+   the Proxy.
+2. The Proxy stopped.
+3. The `'DOWN'` message of the Proxy reached the leader before the
+   message `recovered` of the recruiter. The recovery had not ended, so
+   `generation_process_down/4` removed the monitor of the Proxy and
+   waited for the recruiter.
+4. `recovered/3` made the stopped Proxy the Proxy of the epoch, without a
+   monitor.
+
+`recovered/3` now checks that the Proxy is among the monitored roles. If
+the Proxy is not, the leader handles the recovery as a failure of the
+Proxy, and recruits again. `recovered_proxy_down_test_` runs the 3 seeds.
+
 ### Trace validation
 
 `make trace` checks with TLC that each of 220 simulation runs is a

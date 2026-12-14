@@ -258,8 +258,11 @@ The most important limitations are:
 - Erlang/OTP 28 and rebar3.
 - peace. `rebar.config` declares it as a git dependency, and `rebar.lock`
   records its commit. `rebar3 upgrade peace` moves the lock to the newest
-  commit of the branch `main`. For local development, link a checkout at
-  `_checkouts/peace`.
+  commit of the branch `main`. The `dst` profile of `rebar.config` also
+  declares peace, with the commit in `rebar.lock`, so that `make dst`,
+  `make trace` and `make porcupine` use a copy of peace compiled with
+  `DST`. A change of the commit of peace changes both files. For local
+  development, link a checkout at `_checkouts/peace`.
 - eta, for `make dst` only. The `dst` profile of `rebar.config` declares
   it and fixes its commit, because `rebar.lock` does not hold the
   dependencies of a profile. For local development, link a checkout at
