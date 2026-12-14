@@ -280,6 +280,62 @@ The most important limitations are:
 | `bench/` | The benchmark |
 | `docs/` | The design documents |
 
+## Viewing a simulation run
+
+[eta_explore](https://github.com/jessestimpson/eta/blob/main/docs/08-inspecting-a-run.md)
+writes a simulation run to an HTML file. The page shows each message, log
+line, timer and state change of the run, with the source line that caused
+it. The workload `conflict` gives two short runs that differ in the
+decision of the Resolver:
+
+| Run | Outcome | Rows at seed 1 |
+|---|---|---|
+| Healthy: the Resolver checks each transaction | `ok` | 223 |
+| Planted defect `no_check`: the Resolver admits every transaction | `no_conflict` fails | 219 |
+
+In both runs, a recovery starts epoch 1. Then 2 clients start at the same
+time. Each client gets a read version, reads key `k1` from the
+StorageServer, writes key `k1`, and commits through the Proxy.
+
+To write both pages, run the following in `rebar3 as dst shell`:
+
+```erlang
+Healthy = redwall_dst_tests:conflict(1, correct),
+Bug = redwall_dst_tests:conflict(1, no_check),
+#{outcome := ok, trace := HealthyTrace} = eta_run:run(redwall_dst, Healthy),
+{ok, HealthyRec} = eta_explore:record(redwall_dst, HealthyTrace, Healthy),
+ok = eta_explore:write("conflict_healthy.html", HealthyRec),
+#{outcome := {violation, Violation}, trace := BugTrace} = eta_run:run(redwall_dst, Bug),
+{ok, BugRec} = eta_explore:record(redwall_dst, BugTrace, Bug),
+ok = eta_explore:write("conflict_no_check.html", BugRec),
+Violation.
+```
+
+To compare the two pages:
+
+1. Open the Fields menu and show only `commits`. The page saves the
+   choice in the browser.
+2. Find the `read_version` calls of `client-21` and `client-22`. Both
+   clients get read version 1.
+3. Find the `read` of key `k1` by each client. Both reads return
+   `not_found`.
+4. Find the `commit` call of each client. Both transactions read `k1` at
+   version 1 and set `k1`.
+5. The Proxy puts both transactions in one batch with commit version
+   305001. In the healthy run, the Resolver checks the second transaction
+   of the batch against the first. `client-21` gets
+   `{error,not_committed}`, and the batch that the Proxy pushes to the
+   LogServers holds only the write of `client-22`.
+6. In the run with `no_check`, the batch holds the writes of both
+   clients, and both clients get `{ok,305001,...}`. The last row shows the
+   violation of `no_conflict`: `client-21` read `k1` at version 1, and
+   `client-22` wrote `k1` at version 305001, before the commit of
+   `client-21`.
+
+Other seeds give other runs of the same workload. Seeds 1 to 20 give
+pages of 215 to 454 rows. A run of the random workload has many more
+rows.
+
 ## License
 
 Apache License 2.0. See [LICENSE.md](LICENSE.md).

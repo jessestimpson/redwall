@@ -6,7 +6,7 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
--export([opts/2, calm/1, run/1, peace/1]).
+-export([opts/2, calm/1, happy_path/1, conflict/2, run/1, peace/1]).
 -export([mixed_controller/1, mixed_pop/1, mixed_peace/1]).
 -export([watch_clear_live/2, watch_clear_faults/2, watch_late/2, watch_late_pop/2]).
 -export([preempt_controller/2, preempt_pop/2]).
@@ -37,6 +37,35 @@ opts(Seed, Config) ->
 %% The options for a run without kills, partitions and lost messages.
 calm(Seed) ->
     (opts(Seed, #{faults => false}))#{net => true}.
+
+%% The options for a small run to read on a page of `eta_explore': a recovery
+%% and 3 transactions, without faults. Operations start only when no process
+%% can run, and the clock advances first in 9 cases of 10, so a transaction
+%% usually commits before the next operation starts. With seed 7, the 3
+%% transactions commit, and the run has 306 trace entries.
+happy_path(Seed) ->
+    Opts = calm(Seed),
+    Opts#{
+        config => (maps:get(config, Opts))#{workload => happy_path},
+        max_ops => 4,
+        op_p => 0.0,
+        quiet_p => 0.9,
+        settle_steps => 150
+    }.
+
+%% The options for a run with 2 conflicting transactions, to read on a page
+%% of `eta_explore': a recovery, then 2 clients that start at the same time.
+%% Each client reads key 1 and writes key 1. `Mode' is `correct' or a
+%% planted defect, such as `no_check'.
+conflict(Seed, Mode) ->
+    Opts = calm(Seed),
+    Opts#{
+        config => (maps:get(config, Opts))#{workload => conflict, mode => Mode},
+        max_ops => 2,
+        op_p => 0.0,
+        quiet_p => 0.9,
+        settle_steps => 150
+    }.
 
 run(Opts) ->
     eta_run:run(redwall_dst, Opts).
@@ -975,6 +1004,22 @@ no_copy_rows_is_found_test_() ->
         {Seed, Violation} = first_violation(lists:seq(1, 300), fun(Seed) -> opts(Seed, #{mode => no_copy_rows}) end),
         ?debugFmt("no_copy_rows: seed ~p, ~p", [Seed, Violation]),
         ?assertMatch(#{property := read_value}, Violation)
+    end}.
+
+%% The workload `conflict': 2 clients read and write key 1 at the same time.
+%% Without a defect the run passes, so the Resolver rejects one of the 2
+%% transactions. With the planted defect `no_check' both transactions commit,
+%% and `no_conflict' fails. The run with the defect fails at every seed, so
+%% the 2 transactions overlap at every seed.
+conflict_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        lists:foreach(
+            fun(Seed) ->
+                ?assertMatch(#{outcome := ok}, run(conflict(Seed, correct))),
+                ?assertMatch(#{outcome := {violation, #{property := no_conflict}}}, run(conflict(Seed, no_check)))
+            end,
+            lists:seq(1, 20)
+        )
     end}.
 
 %% A planted defect: the Resolver admits every transaction.

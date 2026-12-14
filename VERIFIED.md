@@ -177,7 +177,7 @@ The model is `Watch.tla`. The config has 1 key, 1 watch, 1 StorageServer,
 
 | Id | Property | Method | Bound |
 |---|---|---|---|
-| `X1` | `no_conflict`. No acknowledged transaction read a key that another acknowledged transaction wrote between the read version and the commit version of the first one. | `SIM` | Every run. Transactions have read keys, read ranges, sets and clears from 4 keys. |
+| `X1` | `no_conflict`. No acknowledged transaction read a key that another acknowledged transaction wrote between the read version and the commit version of the first one. | `SIM` | Every run. Transactions have read keys, read ranges, sets and clears from 4 keys. In `conflict_test_`, 2 transactions read and write one key at the same time: in 20 seeds the run passes, and with the planted defect `no_check` `no_conflict` fails. |
 | `X2` | `read_version_order`. A read version is at or above the commit version of every transaction that was acknowledged before the client asked for it, in any epoch. | `SIM` | Every run. |
 | `X3` | `read_value`. A read of a key at a read version returns the write of the acknowledged transaction with the highest commit version at or below the read version, or a later write at or below the read version whose client received no answer. | `SIM` | Every run. |
 | `X4` | `own_writes`. Before the commit, the reads of a transaction return its sets and its clears. After a failed commit, `on_error/2` leaves a transaction without a read version and without a mutation. | `SIM` | Every run. |

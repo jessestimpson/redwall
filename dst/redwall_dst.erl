@@ -646,6 +646,7 @@
 -behaviour(eta_harness).
 
 -export([init/2, processes/1, generate/2, execute/2, check/1, check_final/2, settle_done/1, terminate/1]).
+-export([labels/1, describe/1, describe_op/1]).
 -export([stats/0, reset_stats/0]).
 %% For `redwall_dst_trace'.
 -export([cstate/1, logs/1]).
@@ -664,6 +665,121 @@
 %% ---------------------------------------------------------------------------
 %% eta_harness
 %% ---------------------------------------------------------------------------
+
+%% Names the processes of the system that do not label themselves: the
+%% coordinated state, the process of each epoch, each LogServer and each
+%% StorageServer. A client and a recovery label themselves (see
+%% `redwall_dst_client'). eta calls this function once, after the run.
+labels(#{tab := Tab, cstate := CState}) ->
+    Own =
+        case CState of
+            {local, Pid} -> [{Pid, cstate}];
+            _ -> []
+        end,
+    Epochs = [Pid || [_N, Pid] <- lists:sort(ets:match(Tab, {{sequencer, '$1'}, '$2'})), is_pid(Pid)],
+    Logs = lists:sort([Pid || [_Id, Pid] <- ets:match(Tab, {{log, '$1'}, '$2'})]),
+    Storages = [{Pid, {storage, Slot}} || [Slot, Pid] <- ets:match(Tab, {{storage_started, {'$1', '_'}}, '$2'})],
+    maps:from_list(
+        Own ++
+            [{Pid, {epoch, I}} || {I, Pid} <- lists:enumerate(Epochs)] ++
+            [{Pid, {log, I}} || {I, Pid} <- lists:enumerate(Logs)] ++
+            Storages
+    ).
+
+%% Describes the workload of a run for a page of `eta_explore'. The config key
+%% `workload' names a workload that has its own description.
+%% `redwall_dst_tests:happy_path/1' sets it.
+describe(Config = #{workload := happy_path}) ->
+    #{
+        title => <<"Happy path">>,
+        text =>
+            <<
+                "A recovery starts epoch 1: one Sequencer, Proxy and Resolver process and 3 LogServers. "
+                "Clients then run 3 transactions. Each transaction gets a read version, reads from a "
+                "StorageServer, and commits through the Proxy. No network faults, no kills. Invariants "
+                "are checked after every step."
+            >>,
+        facts => facts(Config)
+    };
+describe(Config = #{workload := conflict}) ->
+    #{
+        title =>
+            case maps:get(mode, Config, correct) of
+                correct -> <<"Conflict">>;
+                Mode -> <<"Conflict, planted defect: ", (atom_to_binary(Mode))/binary>>
+            end,
+        text =>
+            <<
+                "A recovery starts epoch 1. Then 2 clients start at the same time. Each client gets a read "
+                "version, reads key k1 by message to a StorageServer, writes key k1, and commits through "
+                "the Proxy. The Resolver must reject the second commit, because the first commit wrote k1 "
+                "after the read version of the second. No network faults, no kills."
+            >>,
+        facts => facts(Config)
+    };
+describe(Config) ->
+    #{
+        title => title(maps:get(mode, Config, correct)),
+        text => iolist_to_binary(lists:join(" ", [S || S <- sentences(Config), S =/= <<>>])),
+        facts => facts(Config)
+    }.
+
+title(correct) -> <<"redwall simulation">>;
+title(Mode) -> <<"Planted defect: ", (atom_to_binary(Mode))/binary>>.
+
+sentences(Config) ->
+    [
+        <<"Recoveries start new epochs. Clients run transactions against the current epoch.">>,
+        flag(Config, faults, true, <<"Faults: LogServer, Sequencer, Proxy, Resolver and StorageServer kills, partitions.">>),
+        flag(Config, controller, false, <<"ClusterControllers recruit the roles of each epoch.">>),
+        flag(Config, pop, false, <<"LogServers discard records that every StorageServer has stored.">>),
+        flag(Config, watches, false, <<"Clients set watches on keys.">>),
+        case maps:get(cstate, Config, local) of
+            peace -> <<"The coordinated state is a peace cluster of 3 servers.">>;
+            _ -> <<>>
+        end,
+        case maps:get(mode, Config, correct) of
+            correct -> <<>>;
+            Mode -> <<"Planted defect: ", (atom_to_binary(Mode))/binary, " (see redwall_dst). Expect an invariant to fail.">>
+        end,
+        <<"Invariants are checked after every step.">>
+    ].
+
+flag(Config, Key, Default, Sentence) ->
+    case maps:get(Key, Config, Default) of
+        false -> <<>>;
+        _ -> Sentence
+    end.
+
+facts(Config) ->
+    maps:without([workload, history, trace], Config).
+
+%% Describes one operation for a page of `eta_explore'. `R', `R1' and `R2' are
+%% random numbers from 1 to 1000 that select a process or a key, not indexes.
+describe_op(recover) ->
+    <<"Recover: start a new epoch and recruit 3 LogServers">>;
+describe_op({transaction, _R1, _R2}) ->
+    <<"New client runs a transaction: get a read version, read, commit">>;
+describe_op({conflict, _R}) ->
+    <<"2 clients start at the same time. Each reads key k1 and writes key k1">>;
+describe_op({watch, _R1, _R2}) ->
+    <<"New client sets a watch on a key">>;
+describe_op({kill_log, _R}) ->
+    <<"Kill a LogServer of the current epoch">>;
+describe_op({kill_sequencer, _R}) ->
+    <<"Kill the process of an epoch (Sequencer)">>;
+describe_op({kill_proxy, _R}) ->
+    <<"Kill the process of a recovered epoch (Proxy)">>;
+describe_op({kill_resolver, _R}) ->
+    <<"Kill the process of a recovered epoch (Resolver)">>;
+describe_op({kill_storage, _R}) ->
+    <<"Kill a StorageServer and start an empty one">>;
+describe_op({kill_coordinator, _R}) ->
+    <<"Crash the node of a peace server of the coordinated state">>;
+describe_op({partition, _R1, _R2}) ->
+    <<"Partition two nodes">>;
+describe_op(heal) ->
+    <<"Heal all partitions">>.
 
 init(Seed, Config) ->
     Mode = maps:get(mode, Config, correct),
@@ -759,6 +875,9 @@ init(Seed, Config) ->
         %% or `undefined'. See `redwall_dst_history'.
         history => maps:get(history, Config, undefined),
         coordinators_started => false,
+        %% The workload that `generate/2' follows: `random', or `conflict'
+        %% for the two clients of `redwall_dst_tests:conflict/2'.
+        workload => maps:get(workload, Config, random),
         %% Every process that an operation started, oldest first.
         ops => [],
         %% The number of operations that the run has executed.
@@ -785,6 +904,9 @@ processes(#{ops := Ops}) ->
 %% With the planted defect `one_no_clear', the StorageServer of the place
 %% 2 does not apply a clear. A run with one StorageServer has no defect.
 start_storage(Tab, CState, {Mode, Window}, {Slot, N}, Generation) ->
+    %% This module is not compiled with the parse transform of eta, so it
+    %% calls eta_log in the place of the macro ETA_LABEL.
+    ok = eta_log:label(storage_starter),
     ok = redwall_dst_client:join(Tab, Mode),
     {ok, Storage} = redwall_storage:start(#{
         coordinators => redwall_dst_client:coordinators(CState),
@@ -843,6 +965,10 @@ storages(Tab) ->
 %% The first operation of a run is a recovery, which creates epoch 1.
 generate(#{n := 0}, Rand) ->
     {recover, Rand};
+%% The workload `conflict' has one more operation, with 2 clients. See
+%% `conflict_r/0'.
+generate(#{workload := conflict}, Rand) ->
+    {{conflict, conflict_r()}, Rand};
 generate(#{faults := Faults, cstate := CState, watches := Watches}, Rand0) ->
     {Roll, Rand1} = rand:uniform_s(Rand0),
     {R, Rand2} = rand:uniform_s(1000, Rand1),
@@ -1056,6 +1182,22 @@ execute({transaction, R1, R2}, N, S = #{tab := Tab}) ->
                     _ -> clients
                 end,
             spawn_op(Node, fun() -> redwall_dst_client:transaction(Tab, N, Reader, Proxy, R1 + R2) end, S)
+    end;
+execute({conflict, R}, N, S = #{tab := Tab}) ->
+    %% Both clients use the Proxy of the highest epoch and run on the node
+    %% `clients'. Their numbers are 1 and 2 after the number of the
+    %% operation, so the numbers of the clients of the workload are 21 and
+    %% 22.
+    case lists:keysort(2, [{Proxy, Epoch} || [Proxy, Epoch] <- ets:match(Tab, {{proxy, '_'}, '$1', '$2'}), is_process_alive(Proxy)]) of
+        [] ->
+            S;
+        Proxies ->
+            Proxy = lists:last(Proxies),
+            lists:foldl(
+                fun(C, Acc) -> spawn_op(clients, fun() -> redwall_dst_client:transaction(Tab, C, Proxy, Proxy, R) end, Acc) end,
+                S,
+                [N * 10 + 1, N * 10 + 2]
+            )
     end;
 execute({watch, R1, R2}, N, S = #{tab := Tab}) ->
     %% A client with a watch. 1 client in 2 runs on the node of a
@@ -1554,6 +1696,12 @@ settle_done(State = #{controller := true, last_op := Last}) when is_integer(Last
     final_checks(State) =:= ok;
 settle_done(State = #{watches := live}) ->
     final_checks(State) =:= ok;
+%% A run of the workload `conflict' ends when both clients have an answer
+%% to their commit and the checks of `check_final/2' hold, so that the page
+%% of the run ends with the commits.
+settle_done(State = #{workload := conflict, tab := Tab}) ->
+    length(ets:match(Tab, {{ack, '_'}, '_', '_'})) + length(ets:match(Tab, {{rejected, '_'}, '_'})) =:= 2 andalso
+        final_checks(State) =:= ok;
 settle_done(_State) ->
     false.
 
@@ -2343,6 +2491,22 @@ spawn_op(Node, Fun, S = #{ops := Ops}) ->
 %% Element `R' of the list, counted in a circle, or `none'.
 pick(_R, []) -> none;
 pick(R, List) -> lists:nth(R rem length(List) + 1, List).
+
+%% The random number of the 2 clients of the workload `conflict'. See
+%% `redwall_dst_client:transaction/5'. The number gives each client the
+%% same transaction:
+%%
+%% <ul>
+%% <li>Bit 0 and bit 4 are set, and the other bits below 8 are not: the
+%%   client reads key 1 and writes key 1.</li>
+%% <li>`R rem 5' is 0: the client reads by message, not from the ETS
+%%   table of the StorageServer.</li>
+%% <li>`R rem 3' is not 0: the client commits at once, through the Proxy
+%%   of the read version.</li>
+%% <li>`R rem 7' and `R rem 11' are 2 or more: the client reads no range
+%%   and clears no range.</li>
+%% </ul>
+conflict_r() -> 4625.
 
 %% Starts the coordinator `Id' on its node.
 start_coordinator(Id = {_Name, Node}, S = #{mode := Mode}) ->

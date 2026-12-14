@@ -19,6 +19,7 @@
 %%
 %% `N' is the number of the operation. `Mode' selects a planted defect.
 recover(Tab, N, CState, Mode) ->
+    ?ETA_LABEL({recovery, N}),
     ok = join(Tab, Mode),
     %% A recovery waits for the peace cluster only until the first read
     %% of the run has succeeded. A later recovery can fail because the
@@ -231,6 +232,7 @@ join(Tab, _Mode) ->
 %% Starts a LogServer on the node of the caller. `erpc' calls this
 %% function on the node of the LogServer.
 start_log(Tab, Log = #{id := Id}, Mode) ->
+    ?ETA_LABEL(log_starter),
     ok = join(Tab, Mode),
     case redwall_log:start(Log#{order => Mode =/= no_push_order}) of
         {ok, Pid} ->
@@ -287,6 +289,7 @@ start_log(Tab, Log = #{id := Id}, Mode) ->
 %% the canonical form of the key (`canon/1'), so the harness compares two
 %% keys that are equal and not identical as one key.
 transaction(Tab, C, {Reader, ReaderEpoch}, Chosen, R) ->
+    ?ETA_LABEL({client, C}),
     Space = {_Kind, Keys, _Bound} = key_space(Tab, R),
     Reads = [Key || {I, Key} <- lists:enumerate(0, Keys), (R bsr I) band 1 =:= 1],
     Writes0 = [Key || {I, Key} <- lists:enumerate(4, Keys), (R bsr I) band 1 =:= 1],
