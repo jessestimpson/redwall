@@ -95,8 +95,15 @@
 
 -export_type([options/0, status/0]).
 
+%% `coordinators' are the servers of the coordinated state
+%% (`redwall_cstate:servers()'). The default is the servers of the cluster
+%% `cluster' of the application, `redwall_cluster:servers(Cluster)'.
+%% Without `cluster', the cluster is `redwall_cluster:default()'. When the
+%% coordinated state has a list of the coordinators, the function
+%% examines the coordinators of that list.
 -type options() :: #{
-    coordinators := [peace:server_id()],
+    cluster => redwall_cluster:name(),
+    coordinators => redwall_cstate:servers(),
     storages => [gen_server:server_ref()],
     min_workers => pos_integer(),
     timeout => pos_integer()
@@ -167,7 +174,7 @@
 
 %% @doc Returns the health of the cluster. See the module documentation.
 -spec status(options()) -> status().
-status(Options = #{coordinators := Coordinators}) ->
+status(Options) ->
     View = read_cluster(Options),
     #view{coordinators = CoordinatorsUp, logs = Logs} = View,
     #view{workers = Workers, storages = Storages} = View,
@@ -182,7 +189,7 @@ status(Options = #{coordinators := Coordinators}) ->
         generation => generation(View#view.cstate),
         controller => View#view.controller,
         coordinators => #{
-            total => length(Coordinators),
+            total => length(CoordinatorsUp),
             up => count_running(CoordinatorsUp, 0),
             majority => View#view.majority
         },
@@ -206,13 +213,15 @@ status(Options = #{coordinators := Coordinators}) ->
 %% `storages', the StorageServers are the StorageServers of the coordinated
 %% state.
 -spec read_cluster(options()) -> #view{}.
-read_cluster(Options = #{coordinators := Coordinators}) ->
+read_cluster(Options) ->
+    Servers = servers(Options),
     Timeout = maps:get(timeout, Options, ?TIMEOUT_MS),
+    CState = read_cstate(Servers, Timeout),
+    Coordinators = coordinator_list(Servers, CState),
     CoordinatorsUp = [
         {Node, is_registered_on(Node, Name, Timeout)}
      || {Name, Node} <- Coordinators
     ],
-    CState = read_cstate(Coordinators, Timeout),
     {Epoch, Logs, Replication} = read_log_system(CState, Timeout),
     {Controller, Workers, GivenEpoch} = read_controller(CState),
     Asked = maps:get(storages, Options, recorded_storages(CState)),
@@ -247,6 +256,24 @@ is_registered_on(Node, Name, Timeout) ->
 %% A process with the registered name runs on this node.
 registered(Name) ->
     is_pid(whereis(Name)).
+
+servers(#{coordinators := Servers}) ->
+    Servers;
+servers(#{cluster := Cluster}) ->
+    redwall_cluster:servers(Cluster);
+servers(#{}) ->
+    redwall_cluster:servers(redwall_cluster:default()).
+
+%% The coordinators of the list of the coordinated state, or the servers
+%% of the option before `redwall_coordinator:form/1' has written a list.
+%% A `redwall_cstate_local' process is no coordinator.
+coordinator_list(_Servers, #{coordinators := {Change, Coordinators}}) when Change > 0 ->
+    Coordinators;
+coordinator_list(Servers, _CState) ->
+    case redwall_cstate:server_list(Servers) of
+        {local, _Server} -> [];
+        Coordinators -> Coordinators
+    end.
 
 read_cstate(Coordinators, Timeout) ->
     case redwall_cstate:read(Coordinators, Timeout) of

@@ -2,8 +2,8 @@
 
 | Level | What it checks | Command | Time |
 |---|---|---|---|
-| Unit tests | The coordinated state machine, alone and on a peace cluster of three servers on one node. One LogServer: the order of the LSNs, the KCV, repeated records and the lock. The recovery on a peace cluster: the first epoch, a second epoch with records to copy, 1 and 2 LogServers down, and two recoveries at the same time. The Proxy: commits in sequence, 50 commits at the same time, a recovery after commits, a LogServer down and the Sequencer down | `make test` | 3 seconds |
-| Simulation | The LogServer, the recovery, the Sequencer, the Resolver, the Proxy and the StorageServer under the scheduler and the simulated network of eta, with kills, partitions, and lost and delayed messages | `make dst` | about 3 minutes |
+| Unit tests | The coordinated state machine, alone and on a peace cluster of three servers on one node. One LogServer: the order of the LSNs, the KCV, repeated records and the lock. The recovery on a peace cluster: the first epoch, a second epoch with records to copy, 1 and 2 LogServers down, and two recoveries at the same time. The Proxy: commits in sequence, 50 commits at the same time, a recovery after commits, a LogServer down and the Sequencer down. A change of the coordinators and the replacement of a coordinator on a peace cluster of four servers on one node. Two clusters on one node, with two storage engines. The coordinator of a node first in the list of the coordinators | `make test` | 3 seconds |
+| Simulation | The LogServer, the recovery, the Sequencer, the Resolver, the Proxy and the StorageServer under the scheduler and the simulated network of eta, with kills, partitions, and lost and delayed messages. Changes and replacements of the coordinators, and two clusters on the same nodes | `make dst` | about 8 minutes |
 | Model checking | The logging protocol, the recovery, the read versions, the StorageServer and the Resolver, with 2 epochs, and the watch | `make tlc` | about 6 minutes |
 | Model checking | The logging protocol, the recovery and the StorageServer, with 3 epochs | `make tlc-long` | about 4 hours |
 
@@ -403,13 +403,14 @@ Limitations of the simulation:
   not let a server that lost its data act as the member that it was, so
   that defect costs the availability of the coordinated state, and
   `check_final/2` finds it in the runs with ClusterControllers.
-- The simulation does not replace a coordinator whose data is lost, and
-  does not change the members of the peace cluster.
+- The runs of this section do not change or replace a coordinator. See
+  [Runs with changes of the coordinators](#runs-with-changes-of-the-coordinators).
 - A run with a peace cluster and faults acknowledges 4.3 transactions
   on average, against 5.0 without the cluster.
 
 - The application start (`redwall_sup`) and `redwall:open/0` are not
-  in the simulation. Unit tests on two nodes cover them.
+  in the simulation. A unit test on one node covers them (`U1` of
+  [VERIFIED.md](../VERIFIED.md)).
 - `redwall:transactional/2` is not in the simulation. A client calls
   `on_error/2` after a failed commit, and does not run the transaction
   again.
@@ -419,6 +420,95 @@ Limitations of the simulation:
 - Temporary processes of a worker and of a ClusterController can run
   after the end of a run, until the tables of eta are deleted. They
   write an error report.
+
+### Runs with changes of the coordinators
+
+The config `coordinator_changes => true` adds changes and replacements
+of the coordinators to the runs with a peace cluster and
+ClusterControllers. Every process reads the list of the coordinators from
+the `persistent_term` of its simulated node, as a process of the
+application does. [dst/redwall_dst.erl](../dst/redwall_dst.erl), "Runs
+with changes of the coordinators", describes the workload:
+
+- 1 operation in 25 changes or replaces a coordinator, one at a time.
+- A change starts a new coordinator on a new node, and calls
+  `redwall_coordinator:change/3` with a list in which the new
+  coordinator takes the place of one member. The removed coordinator
+  runs until a kill.
+- A replacement kills the node of a member and starts the member again
+  in an empty directory, then calls `redwall_coordinator:replace/3`.
+- After a change, the harness writes the new list to the configuration
+  of every node, which a new worker node reads.
+
+The checks at the end of a run are `coordinator_change_done`,
+`coordinator_members`, `coordinator_list` and `coordinators_learned`,
+with the checks of the runs with ClusterControllers.
+
+The first version of the workload found a defect in
+`redwall_coordinator` at seed 11:
+
+1. `replace/2` returned `ok` for coordinator 1 when the leader,
+   coordinator 3, had decided the final configuration.
+2. Coordinators 1 and 2 had not applied the final configuration. A
+   candidate that has not applied it needs a quorum of the old
+   configuration.
+3. The next operation replaced coordinator 3. The old configuration had
+   then lost 2 of its 3 members, and no candidate won an election until
+   the end of the run.
+
+`change/2` and `replace/2` now wait until every coordinator of the list
+has a commit index at or above the commit index of the leader that
+answered. The planted defect `no_apply_wait` removes the wait from a
+replacement, and seed 11 finds it.
+
+Results of `make dst` on 2026-12-18, with peace at commit `2cdddf0`. The 82 tests pass in 438 s.
+
+| Test | Runs | Result |
+|---|---|---|
+| `peace_coordinator_changes_test_` | 100 seeds, 80 operations each | No violation, and each run ends with a leader and an epoch. 233 acknowledged transactions, 66 changes and 64 replacements of a coordinator, 86 kills of a coordinator, of which 16 times every coordinator, 151 kills of a worker node, 57 partitions, 313 recoveries, 136 elections |
+| `peace_second_cluster_test_` | 50 seeds, with a second cluster | No violation. 120 acknowledged transactions of the first cluster, 30 changes and 30 replacements of a coordinator, 37 kills of a coordinator |
+| Planted defect `no_list_write`: a change does not write the list to the coordinated state | Seeds from 1 | Found at seed 4, `coordinator_list` |
+| Planted defect `fixed_coordinators`: the workers keep the first list of the coordinators | Seeds from 1 | Found at seed 1, `coordinators_learned` |
+| Planted defect `no_apply_wait`: a replacement does not wait for the application of the configuration | Seeds from 1 | Found at seed 11, `epoch`: the run ends without an epoch |
+
+
+### Runs with two clusters
+
+The config `second_cluster => true` adds a second cluster `b` to the
+runs with ClusterControllers. [dst/redwall_dst.erl](../dst/redwall_dst.erl),
+"Runs with two clusters", describes the runs:
+
+- Each worker node has a worker of each cluster. Each worker node of the
+  class `stateless` has a StorageServer of cluster `b`, with the storage
+  engine `redwall_storage_test_engine`. The StorageServers of cluster
+  `a` use the engine `ets`.
+- The processes of cluster `b` have the names of `redwall_cluster`. A
+  StorageServer of cluster `b` registers with the worker and copies from
+  the other StorageServers of that list, as a StorageServer of the
+  application does.
+- A kill of a worker node stops the roles of both clusters.
+- The clients of cluster `b` call `redwall:open(#{cluster => b})` and
+  increment a counter. Each transaction also writes a key of the workload
+  of cluster `a`.
+
+The invariants of cluster `b` are `isolation`, `read_value` with the
+reason `second_cluster_value`, and `b_serial`. The checks at the end of
+a run are `b_live` and `b_counter`.
+
+The first version of the check `b_counter` failed at seeds 2 and 26. The
+final client read the counter before the commits of older clients, which
+retried through the faults and committed later. The history of cluster
+`b` in its LogServers was serializable. The final client now waits until
+every other client of cluster `b` has ended.
+
+Results of `make dst` on 2026-12-18:
+
+| Test | Runs | Result |
+|---|---|---|
+| `second_cluster_test_` | 100 seeds, 80 operations each | No violation, and each run ends with a leader and an epoch of the first cluster and a final transaction of the second cluster. 357 acknowledged transactions of the first cluster, 511 acknowledged increments of the second cluster, 0 failed final transactions, 234 kills of a worker node, 127 kills of a ClusterController, 60 partitions |
+| `peace_second_cluster_test_` | 50 seeds, with a peace cluster and changes of the coordinators of the first cluster | No violation. 296 acknowledged increments of the second cluster, 64 kills of a worker node |
+| Planted defect `wrong_cluster`: the clients of the second cluster open the Proxy and the StorageServers of the first cluster | Seeds from 1 | Found at seed 5, `isolation` |
+
 
 ### Wider sweep of 2026-12-14
 

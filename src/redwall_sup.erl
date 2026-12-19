@@ -1,67 +1,135 @@
 %% @private
-%% The supervisor of the redwall application. Its children are the
-%% coordinator, the worker and the StorageServer of this node, if the
-%% application environment has the options `coordinator', `worker' and
-%% `storage'. See "Start" in `docs/cluster.md'.
+%% The supervisors of the redwall application.
+%%
+%% The top supervisor starts without a child. `start_cluster/2' adds one
+%% child for a cluster: a supervisor of this module for that cluster.
+%% `stop_cluster/1' stops the child and removes it. The child
+%% specification holds the configuration of the cluster, and
+%% `cluster_config/1' reads it. See `redwall_cluster' and "Start" in
+%% `docs/cluster.md'.
+%%
+%% The supervisor of a cluster has the coordinator, the worker and the
+%% StorageServer of the cluster on this node, if the configuration of the
+%% cluster has the keys `coordinator', `worker' and `storage'.
+%%
+%% The key `coordinators' names the coordinated state of the cluster. The
+%% worker and the StorageServer get it as their option `coordinators'. A
+%% list of servers of peace is written to the `persistent_term' of
+%% `redwall_cluster:servers/1', with the coordinator of the cluster on this
+%% node first, and the worker and the StorageServer get that term. A read of the coordinated state then replaces the list after
+%% a change of the coordinators. Another value, for example
+%% `{local, Server}', is given to them unchanged.
 -module(redwall_sup).
 
 -behaviour(supervisor).
 
--export([start_link/0]).
+-export([start_link/0, start_cluster/2, stop_cluster/1, clusters/0, cluster_config/1]).
 -export([init/1]).
 
 start_link() ->
-    supervisor:start_link({local, ?MODULE}, ?MODULE, []).
+    supervisor:start_link({local, ?MODULE}, ?MODULE, top).
 
-%% The coordinator is the first child, because the worker and the
-%% StorageServer of the node read the coordinated state.
-init([]) ->
-    Coordinator = coordinator_children(),
-    Worker = worker_children(),
-    Storage = storage_children(worker_name()),
-    {ok, {#{strategy => one_for_one}, Coordinator ++ Worker ++ Storage}}.
+%% Starts the processes of the cluster `Name' on this node. The call raises
+%% `{badarg, {cluster, Name}}' if `Name' is not an atom or `Config' is not
+%% a map.
+start_cluster(Name, Config) ->
+    supervisor:start_child(?MODULE, cluster_child(Name, Config)).
 
-coordinator_children() ->
-    case application:get_env(redwall, coordinator) of
-        {ok, Options} ->
-            Start = {redwall_coordinator, start_link, [Options]},
-            [#{id => redwall_coordinator, start => Start}];
-        undefined ->
-            []
+%% Stops the processes of the cluster `Name' on this node, and erases the
+%% `persistent_term' of its coordinators.
+stop_cluster(Name) ->
+    case supervisor:terminate_child(?MODULE, {cluster, Name}) of
+        ok ->
+            ok = supervisor:delete_child(?MODULE, {cluster, Name}),
+            _ = persistent_term:erase(redwall_cluster:term_key(Name)),
+            ok;
+        {error, not_found} ->
+            {error, not_found}
     end.
 
-worker_children() ->
-    case application:get_env(redwall, worker) of
-        {ok, Options} ->
-            [#{id => redwall_worker, start => {redwall_worker, start_link, [Options]}}];
-        undefined ->
-            []
-    end.
+%% The names of the clusters that run on this node, in order.
+clusters() ->
+    lists:sort([Name || {{cluster, Name}, _Pid, supervisor, _Modules} <- supervisor:which_children(?MODULE)]).
 
-worker_name() ->
-    case application:get_env(redwall, worker) of
-        {ok, Options} ->
-            {ok, maps:get(name, Options, redwall_worker)};
-        undefined ->
+%% The configuration of the cluster `Name', from its child specification.
+cluster_config(Name) ->
+    case supervisor:get_childspec(?MODULE, {cluster, Name}) of
+        {ok, #{start := {supervisor, start_link, [?MODULE, {cluster, Name, Config}]}}} ->
+            {ok, Config};
+        {error, not_found} ->
             undefined
     end.
 
-%% `storage_engine' is the storage engine of the cluster. See
-%% `redwall_storage_engine'.
-storage_children(WorkerName) ->
-    case application:get_env(redwall, storage) of
-        {ok, Options} ->
-            Engine = application:get_env(redwall, storage_engine, ets),
-            StorageOptions = storage_options(maps:merge(#{engine => Engine}, Options), WorkerName),
-            [#{id => redwall_storage, start => {redwall_storage, start_link, [StorageOptions]}}];
-        undefined ->
-            []
-    end.
+init(top) ->
+    {ok, {#{strategy => one_for_one}, []}};
+%% The coordinator is the first child, because the worker and the
+%% StorageServer of the node read the coordinated state.
+init({cluster, Name, Config}) ->
+    Servers = servers(Name, Config),
+    Coordinator = coordinator_children(Config),
+    Worker = worker_children(Name, Config, Servers),
+    Storage = storage_children(Name, Config, Servers),
+    {ok, {#{strategy => one_for_one}, Coordinator ++ Worker ++ Storage}}.
 
-%% The StorageServer registers with the worker of the node, so that the
-%% ClusterController has it in the list of the StorageServers of the
-%% cluster.
-storage_options(Options, {ok, WorkerName}) when not is_map_key(worker, Options) ->
-    Options#{worker => WorkerName};
-storage_options(Options, _WorkerName) ->
+cluster_child(Name, Config) when is_atom(Name), is_map(Config) ->
+    #{
+        id => {cluster, Name},
+        start => {supervisor, start_link, [?MODULE, {cluster, Name, Config}]},
+        type => supervisor
+    };
+cluster_child(Name, _Config) ->
+    error({badarg, {cluster, Name}}).
+
+coordinator_children(#{coordinator := Options}) ->
+    [#{id => redwall_coordinator, start => {redwall_coordinator, start_link, [Options]}}];
+coordinator_children(#{}) ->
+    [].
+
+%% The servers of the coordinated state, from the key `coordinators'. The
+%% coordinator of the cluster on this node is the first server of the
+%% list, also when the key `coordinators' does not have it. See "Servers of
+%% the coordinated state" in `docs/cluster.md'.
+servers(Name, Config = #{coordinators := Coordinators}) when is_list(Coordinators) ->
+    Key = redwall_cluster:term_key(Name),
+    ok = redwall_cstate:put_servers(Key, with_local(Config, Coordinators)),
+    {ok, {persistent_term, Key}};
+servers(_Name, #{coordinators := Servers}) ->
+    {ok, Servers};
+servers(_Name, #{}) ->
+    undefined.
+
+with_local(#{coordinator := #{id := Id}}, Coordinators) ->
+    [Id | lists:delete(Id, Coordinators)];
+with_local(_Config, Coordinators) ->
+    Coordinators.
+
+worker_children(Name, #{worker := Options}, Servers) ->
+    WorkerOptions = (with_servers(Name, Options, Servers))#{name => redwall_cluster:worker(Name)},
+    [#{id => redwall_worker, start => {redwall_worker, start_link, [WorkerOptions]}}];
+worker_children(_Name, #{}, _Servers) ->
+    [].
+
+%% `storage_engine' is the storage engine of the cluster. See
+%% `redwall_storage_engine'. The StorageServer registers with the worker of
+%% the cluster on this node, so that the ClusterController has it in the
+%% list of the StorageServers of the cluster.
+storage_children(Name, Config = #{storage := Options}, Servers) ->
+    Engine = maps:get(storage_engine, Config, ets),
+    StorageOptions0 = maps:merge(#{engine => Engine}, with_servers(Name, Options, Servers)),
+    StorageOptions = StorageOptions0#{name => redwall_cluster:storage(Name)},
+    WithWorker = storage_worker(StorageOptions, Name, Config),
+    [#{id => redwall_storage, start => {redwall_storage, start_link, [WithWorker]}}];
+storage_children(_Name, #{}, _Servers) ->
+    [].
+
+storage_worker(Options, Name, #{worker := _}) when not is_map_key(worker, Options) ->
+    Options#{worker => redwall_cluster:worker(Name)};
+storage_worker(Options, _Name, _Config) ->
+    Options.
+
+with_servers(_Name, Options, {ok, Servers}) ->
+    Options#{coordinators => Servers};
+with_servers(Name, Options, undefined) when not is_map_key(coordinators, Options) ->
+    error({missing_option, {Name, coordinators}});
+with_servers(_Name, Options, undefined) ->
     Options.

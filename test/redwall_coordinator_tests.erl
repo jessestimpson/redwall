@@ -18,8 +18,11 @@ dir() ->
     Dir.
 
 ids() ->
+    ids(3).
+
+ids(Count) ->
     Tag = erlang:unique_integer([positive]),
-    [{list_to_atom(lists:concat([redwall_coordinator_test_, Tag, "_", N])), node()} || N <- [1, 2, 3]].
+    [{list_to_atom(lists:concat([redwall_coordinator_test_, Tag, "_", N])), node()} || N <- lists:seq(1, Count)].
 
 %% Starts a coordinator without a link to the test process.
 start(Id, Dir) ->
@@ -133,17 +136,24 @@ restart_test_() ->
         ok = kill(Lost)
     end}.
 
-%% The application starts the coordinator of the node from its
-%% environment, and starts it again after a failure.
+%% `redwall:start_cluster/2' starts the coordinator of the node from the
+%% configuration of the cluster. The supervisor starts it again after a
+%% failure, and the coordinator keeps its data over a stop of the cluster
+%% and a stop of the application.
 application_test_() ->
     {timeout, 60, fun() ->
         Dir = dir(),
         Id = {redwall_coordinator_app_test, node()},
-        _ = application:load(redwall),
-        ok = application:set_env(redwall, coordinator, #{id => Id, dir => Dir, election_timeout_ms => 100}),
+        Config = #{coordinator => #{id => Id, dir => Dir, election_timeout_ms => 100}, coordinators => [Id]},
+        Servers = redwall_cluster:servers(main),
         try
             {ok, _} = application:ensure_all_started(redwall),
+            {ok, _} = redwall:start_cluster(main, Config),
+            %% The application writes the list of the configuration to the
+            %% term of `redwall_cluster:servers(main)'.
+            ?assertEqual([Id], redwall_cstate:server_list(Servers)),
             ok = redwall_coordinator:form([Id]),
+            #{coordinators := {1, [Id]}} = await(fun() -> redwall_cstate:read(Servers, 1000) end, 100),
             {ok, 1, _} = await(fun() ->
                 case redwall_cstate:lock([Id], 0, self(), 1000) of
                     {ok, 1, State} -> {ok, {ok, 1, State}};
@@ -151,17 +161,134 @@ application_test_() ->
                 end
             end, 100),
             Pid = whereis(redwall_coordinator_app_test),
-            ?assert(lists:keymember(redwall_coordinator, 1, supervisor:which_children(redwall_sup))),
+            [{{cluster, main}, ClusterSup, supervisor, _}] = supervisor:which_children(redwall_sup),
+            ?assert(lists:keymember(redwall_coordinator, 1, supervisor:which_children(ClusterSup))),
             exit(Pid, kill),
             #{count := 1} = await(fun() -> redwall_cstate:read([Id], 1000) end, 100),
             ?assertNotEqual(Pid, whereis(redwall_coordinator_app_test)),
+            %% The cluster stops and starts again. The coordinator reads
+            %% its data from the directory.
+            ok = redwall:stop_cluster(main),
+            ?assertEqual(undefined, whereis(redwall_coordinator_app_test)),
+            ?assertError(badarg, redwall_cstate:server_list(Servers)),
+            {ok, _} = redwall:start_cluster(main, Config),
+            #{count := 1} = await(fun() -> redwall_cstate:read([Id], 1000) end, 100),
             %% The application stops and starts again.
             ok = application:stop(redwall),
             ?assertEqual(undefined, whereis(redwall_coordinator_app_test)),
             {ok, _} = application:ensure_all_started(redwall),
+            {ok, _} = redwall:start_cluster(main, Config),
             #{count := 1} = await(fun() -> redwall_cstate:read([Id], 1000) end, 100)
         after
-            _ = application:stop(redwall),
-            ok = application:unset_env(redwall, coordinator)
+            _ = application:stop(redwall)
         end
+    end}.
+
+%% The list of the configuration starts with a coordinator on a node that
+%% does not run, and does not have the coordinator of this node.
+%% `start_cluster/2' puts the coordinator of this node first, and the
+%% reads of the coordinated state succeed. The first read replaces the
+%% list with the list of the coordinated state. peace passes over a server
+%% on a node that it cannot connect to, so a read through a list with that
+%% server first also succeeds.
+local_coordinator_test_() ->
+    {timeout, 60, fun() ->
+        Dir = dir(),
+        Id = {redwall_coordinator_local_test, node()},
+        Down = {c1, 'down@nohost'},
+        Config = #{coordinator => #{id => Id, dir => Dir, election_timeout_ms => 100}, coordinators => [Down]},
+        Servers = redwall_cluster:servers(main),
+        try
+            {ok, _} = application:ensure_all_started(redwall),
+            {ok, _} = redwall:start_cluster(main, Config),
+            ?assertEqual([Id, Down], redwall_cstate:server_list(Servers)),
+            ok = redwall_coordinator:form([Id]),
+            #{coordinators := {1, [Id]}} = await(fun() -> redwall_cstate:read(Servers, 1000) end, 100),
+            ?assertEqual([Id], redwall_cstate:server_list(Servers)),
+            ?assertMatch({ok, #{coordinators := {1, [Id]}}}, redwall_cstate:read([Down, Id], 1000)),
+            ?assertEqual({error, nodedown}, redwall_cstate:read([Down], 1000))
+        after
+            _ = application:stop(redwall)
+        end
+    end}.
+
+%% A change of the coordinators from c1, c2 and c3 to c2, c3 and c4. The
+%% `persistent_term' of the caller has the new list after the change, and
+%% the term of another process learns it with its next read. A process
+%% that still names the old list reaches the cluster through c2 and c3,
+%% while c1 runs and after c1 stops. A coordinator that has lost its
+%% directory becomes a member again with `replace/2'.
+change_test_() ->
+    {timeout, 60, fun() ->
+        {ok, _} = application:ensure_all_started(peace),
+        Dir = dir(),
+        Ids = [Id1, Id2, Id3, Id4] = ids(4),
+        Old = [Id1, Id2, Id3],
+        New = [Id2, Id3, Id4],
+        [C1, C2, C3] = [start(Id, Dir) || Id <- Old],
+        ok = redwall_coordinator:form(Old),
+        ?assertMatch(#{coordinators := {1, Old}}, await(fun() -> redwall_cstate:read(Old, 1000) end, 100)),
+        Key = {?MODULE, erlang:unique_integer()},
+        Servers = {persistent_term, Key},
+        ok = redwall_cstate:put_servers(Key, Old),
+        _ = await(fun() -> redwall_cstate:read(Servers, 1000) end, 100),
+        ?assertEqual({1, Old}, persistent_term:get(Key)),
+        %% A list without a coordinator of the present list.
+        ?assertEqual({error, no_common_coordinator}, redwall_coordinator:change(Servers, [Id4])),
+        ?assertEqual({error, no_coordinators}, redwall_coordinator:change(Servers, [])),
+        C4 = start(Id4, Dir),
+        ok = redwall_coordinator:change(Servers, New),
+        ?assertEqual({2, New}, persistent_term:get(Key)),
+        ?assertMatch({ok, [_, _, _], _}, peace:members(Id2)),
+        {ok, Members, _} = peace:members(Id2),
+        ?assertEqual(lists:sort(New), lists:sort(Members)),
+        %% The same call again changes nothing.
+        ok = redwall_coordinator:change(Servers, New),
+        ?assertEqual({2, New}, persistent_term:get(Key)),
+        %% Another process with the old list in its term.
+        Other = {persistent_term, {?MODULE, erlang:unique_integer()}},
+        ok = redwall_cstate:put_servers(element(2, Other), Old),
+        #{coordinators := {2, New}} = await(fun() -> redwall_cstate:read(Other, 1000) end, 100),
+        ?assertEqual(New, redwall_cstate:server_list(Other)),
+        %% A process with the old list, while c1 runs and after c1 stops.
+        #{coordinators := {2, New}} = await(fun() -> redwall_cstate:read(Old, 1000) end, 100),
+        ok = kill(C1),
+        #{coordinators := {2, New}} = await(fun() -> redwall_cstate:read(Old, 1000) end, 100),
+        {ok, 1, _} = await(fun() ->
+            case redwall_cstate:lock(Servers, 0, self(), 1000) of
+                {ok, 1, State} -> {ok, {ok, 1, State}};
+                Locked -> Locked
+            end
+        end, 100),
+        %% c4 loses its directory. A majority of c2, c3 and c4 runs, so the
+        %% cluster decides values, and c4 is not a member until `replace/2'.
+        ok = kill(C4),
+        Lost = start(Id4, dir()),
+        ?assertMatch({error, _}, redwall_cstate:read([Id4], 500)),
+        ok = await(fun() ->
+            case redwall_coordinator:replace(Servers, Id4, 1000) of
+                ok -> {ok, ok};
+                Error -> Error
+            end
+        end, 100),
+        #{count := 1} = await(fun() -> redwall_cstate:read([Id4], 1000) end, 100),
+        %% The status examines the coordinators of the list of the
+        %% coordinated state.
+        ?assertMatch(
+            #{coordinators := #{total := 3, up := 3}},
+            redwall_status:status(#{coordinators => Servers, timeout => 500})
+        ),
+        %% A change that stopped after the change of the members of peace
+        %% and before the write of the list is made again. The second
+        %% change also removes a coordinator without adding one.
+        Smaller = [Id2, Id3],
+        {ok, ok, _} = peace:change_members(New, Smaller, majority),
+        ?assertMatch(#{coordinators := {2, New}}, await(fun() -> redwall_cstate:read(Smaller, 1000) end, 100)),
+        ok = redwall_coordinator:change(Servers, Smaller),
+        ?assertEqual({3, Smaller}, persistent_term:get(Key)),
+        ?assertMatch(#{coordinators := {3, Smaller}}, await(fun() -> redwall_cstate:read(Servers, 1000) end, 100)),
+        [ok = kill(C) || C <- [C2, C3, Lost]],
+        true = persistent_term:erase(Key),
+        true = persistent_term:erase(element(2, Other)),
+        _ = Ids
     end}.

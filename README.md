@@ -56,33 +56,39 @@ which is in-memory. A durable storage engine is on the roadmap.
 
 ## Example
 
-Below is an excerpt of a `sys.config` for a single node called `a@host`
-in a cluster of three nodes. Under `redwall`, the env vars `coordinator`,
-`worker`, and `storage` each define a separate role of a process in redwall,
-and the value is the configuration for that role.
+The redwall application starts without a cluster.
+`redwall:start_cluster/2` starts the processes of a cluster on a node,
+with the name of the cluster and its configuration. A node can run
+several clusters. Below is the start of the cluster `main` on a single
+node called `a@host`, in a cluster of three nodes. In the configuration,
+the keys `coordinator`, `worker`, and `storage` each define a separate
+role of a process in redwall, and the value is the configuration for
+that role. The key `coordinators` is the list of the coordinators of the
+cluster, which every role of the cluster on the node uses.
 
-In this example, the nodes `b@host` and `c@host` would also specify a
-`coordinator`, `worker`, and `storage` in the same manner, but with the
-ids `{c2, 'b@host'}` and `{c3, 'c@host'}`:
+In this example, the nodes `b@host` and `c@host` would also start the
+cluster with a `coordinator`, `worker`, and `storage` in the same
+manner, but with the ids `{c2, 'b@host'}` and `{c3, 'c@host'}`, and the
+same `coordinators`:
 
 ```erlang
-[
-    {redwall, [
-        {coordinator, #{id => {c1, 'a@host'}, dir => "/var/lib/redwall/coordinator"}},
-        {worker, #{coordinators => [{c1, 'a@host'}, {c2, 'b@host'}, {c3, 'c@host'}], candidate => #{min_workers => 2}}},
-        {storage, #{coordinators => [{c1, 'a@host'}, {c2, 'b@host'}, {c3, 'c@host'}]}}
-    ]}
-].
+{ok, _} = application:ensure_all_started(redwall),
+{ok, _} = redwall:start_cluster(main, #{
+    coordinators => [{c1, 'a@host'}, {c2, 'b@host'}, {c3, 'c@host'}],
+    coordinator => #{id => {c1, 'a@host'}, dir => "/var/lib/redwall/coordinator"},
+    worker => #{candidate => #{min_workers => 2}},
+    storage => #{}
+}).
 ```
 
-1. Start the application `redwall` on each node.
+1. Start the cluster on each node.
 2. Call `redwall_coordinator:form([{c1, 'a@host'}, {c2, 'b@host'}, {c3, 'c@host'}])`
    once, on one node.
 
 A transaction on any of these nodes:
 
 ```erlang
-Db = redwall:open(),
+Db = redwall:open(#{cluster => main}),
 redwall:transactional(Db, fun(Tx) ->
     Balance = redwall:wait(redwall:get(Tx, account)),
     redwall:set(Tx, account, Balance + 1)
@@ -126,6 +132,14 @@ end).
 - **Status.** `redwall_status:status/1` returns the health of a cluster,
   the number of nodes that can fail, and the nodes that are safe to
   stop.
+- **Several clusters on one node.** `redwall:start_cluster/2` and
+  `redwall:stop_cluster/1` start and stop a cluster. Each cluster has
+  its own coordinators, roles, data and storage engine. The application
+  reads no application environment.
+- **Change of the coordinators.** `redwall_coordinator:change/2`
+  changes the coordinators of a running cluster, and
+  `redwall_coordinator:replace/2` replaces a coordinator that lost its
+  data. Each node learns the new list from the coordinated state.
 
 ## Architecture
 
@@ -171,8 +185,8 @@ Each module also has its design in its module documentation.
 
 | Level | What it checks | Command | Time |
 |---|---|---|---|
-| Unit tests | Each module, and clusters on one node and on two Erlang nodes. 135 tests | `make test` | 40 seconds |
-| Simulation | The whole system under the scheduler and the simulated network of [eta](https://github.com/jessestimpson/eta), with kills, partitions, and lost and delayed messages. 73 tests with about 2,510 seeds and 28 planted defects | `make dst` | about 6 minutes |
+| Unit tests | Each module, and clusters on one node and on two Erlang nodes. 140 tests | `make test` | 40 seconds |
+| Simulation | The whole system under the scheduler and the simulated network of [eta](https://github.com/jessestimpson/eta), with kills, partitions, and lost and delayed messages. 82 tests with about 2,770 seeds and 32 planted defects | `make dst` | about 8 minutes |
 | Strict serializability | The client histories of 360 simulation runs, with [Porcupine](https://github.com/anishathalye/porcupine), a checker that shares no code with redwall. 17 tests with 9 planted defects | `make porcupine` | 3 to 7 minutes |
 | Trace validation | 220 simulation runs are behaviours of the TLA+ model of the logging protocol, the recovery, the read versions and the StorageServer, checked with TLC. 11 tests with 7 planted defects | `make trace` | 6 minutes |
 | Model checking | Three TLA+ models with TLC: the logging protocol, the recovery, the read versions and the StorageServer; the Resolver; and the watch. 13 planted bugs | `make tlc` | about 6 minutes |

@@ -62,6 +62,54 @@
 %% <li>A call to the cluster can end without an answer after peace has
 %%   decided its value. The `redwall_cstate_local' process has this case
 %%   only for a lost answer.</li>
+%% <li>Every process names the coordinators with the `persistent_term'
+%%   `redwall_dst_client:term_key()' of its simulated node, as a process of
+%%   the application does. The harness writes the first list to the term
+%%   of the VM, which a simulated node reads until the node writes a term
+%%   of its own. A read of the coordinated state writes the list of the
+%%   state to the term of the node.</li>
+%% <li>The process that forms the cluster calls `redwall_coordinator:form/2',
+%%   which also writes the list of the coordinators to the coordinated
+%%   state.</li>
+%% </ul>
+%%
+%% == Runs with changes of the coordinators ==
+%%
+%% With the configs `cstate => peace' and `coordinator_changes => true',
+%% 1 operation in 25 is `{change_coordinators, R}'. The operation does
+%% nothing before the cluster has formed, and nothing while an earlier
+%% change or replacement runs. Otherwise it does one of two things:
+%%
+%% <ul>
+%% <li>A change, for an even `R'. The harness starts a new coordinator
+%%   `redwall_coordinator_K' on a new node `coordinator_K', and a process
+%%   on the node `clients' that calls `redwall_coordinator:change/3' with
+%%   a list in which the new coordinator takes the place of one member.
+%%   The removed coordinator keeps running until a `kill_coordinator'
+%%   operation kills it. A `recover' operation does not start it
+%%   again.</li>
+%% <li>A replacement, for an odd `R'. The harness kills the node of a
+%%   member that runs and starts the member again in an empty directory.
+%%   A process on the node `clients' then calls
+%%   `redwall_coordinator:replace/3'.</li>
+%% </ul>
+%%
+%% The process tries again every 50 ms until the call returns `ok'. The
+%% harness then writes the new list to the term of the VM, as an operator
+%% writes it to the configuration with which every node starts the
+%% cluster. A worker node that starts
+%% after that point starts with the new list. `check_final/2' of a run
+%% with ClusterControllers checks at the end of the run:
+%%
+%% <ul>
+%% <li>`coordinator_change_done' - no change and no replacement still
+%%   runs.</li>
+%% <li>`coordinator_members' - after each change, the leader of the peace
+%%   cluster reported the new list as its members.</li>
+%% <li>`coordinator_list' - the list of the coordinated state has the
+%%   members of the last change.</li>
+%% <li>`coordinators_learned' - the term of each worker node that runs has
+%%   the list and the number of changes of the coordinated state.</li>
 %% </ul>
 %%
 %% == Runs with ClusterControllers ==
@@ -533,6 +581,62 @@
 %%   LSN of the record before it.</li>
 %% </ul>
 %%
+%% == Runs with two clusters ==
+%%
+%% With the configs `controller' and `second_cluster => true', a second
+%% cluster `b' runs on the same worker nodes as the first cluster:
+%%
+%% <ul>
+%% <li>The coordinated state of the second cluster is a
+%%   `redwall_cstate_local' process on the node `coordinators_b'.</li>
+%% <li>Each worker node has a worker of the second cluster, with the
+%%   registered name `redwall_cluster:worker(b)', the class and the
+%%   candidate of the worker of the first cluster.</li>
+%% <li>Each worker node of the class `stateless' has a StorageServer of the
+%%   second cluster, with the registered name `redwall_cluster:storage(b)'
+%%   and the storage engine `redwall_storage_test_engine'. The
+%%   StorageServer registers with the worker, as a StorageServer of the
+%%   application does, and copies from the other StorageServers of that
+%%   list.</li>
+%% <li>The second cluster records its rows in a table of its own.</li>
+%% <li>A kill of a worker node stops the roles of both clusters on the
+%%   node. The harness kills a worker node only if no epoch of either
+%%   cluster then has 2 killed LogServers.</li>
+%% <li>3 operations in 50 are `{b_transaction, R}': a client on a worker
+%%   node of the second cluster opens the database with
+%%   `redwall:open(#{cluster => b})', and increments the key `counter'.
+%%   The transaction also reads a key of the workload of the first
+%%   cluster and writes the value `{b, C}' to it.</li>
+%% <li>After the last operation, `repair/2' starts a final client of the
+%%   second cluster. The client waits until every other client of the
+%%   second cluster has ended, increments the counter, and reads it.</li>
+%% </ul>
+%%
+%% The invariants of the second cluster:
+%%
+%% <ul>
+%% <li>`isolation' - a read of the second cluster returns no value of the
+%%   first cluster.</li>
+%% <li>`read_value' with the reason `second_cluster_value' - a read of the
+%%   first cluster returns no value of the second cluster.</li>
+%% <li>`b_serial' - no two acknowledged increments read the same value of
+%%   the counter.</li>
+%% </ul>
+%%
+%% `check_final/2' checks at the end of the run:
+%%
+%% <ul>
+%% <li>`b_live' - the final client of the second cluster has
+%%   committed.</li>
+%% <li>`b_counter' - the counter that the final client read is at least
+%%   the number of acknowledged increments, and above every value that an
+%%   acknowledged increment read.</li>
+%% </ul>
+%%
+%% A reset of the second cluster empties its database. `b_serial' and
+%% `b_counter' do not apply after a reset. The statistic `b_resets' counts
+%% the runs with a reset.
+%%
 %% == Planted defects ==
 %%
 %% The config key `mode' selects a defect:
@@ -594,6 +698,16 @@
 %% <li>`no_equal_keys' - the Resolver does not treat two keys that are
 %%   equal and not identical as one key. See "Runs with mixed
 %%   keys".</li>
+%% <li>`no_list_write' - a change of the coordinators changes the members
+%%   of the peace cluster and does not write the list to the coordinated
+%%   state. See "Runs with changes of the coordinators".</li>
+%% <li>`fixed_coordinators' - each worker uses the first list of the
+%%   coordinators of the run, and never learns a change.</li>
+%% <li>`no_apply_wait' - a replacement of a coordinator returns when the
+%%   leader has decided the final configuration, without the wait until
+%%   every coordinator has applied it.</li>
+%% <li>`wrong_cluster' - a client of the second cluster opens the database
+%%   of the first cluster. See "Runs with two clusters".</li>
 %% <li>`pop_no_limit' - the pop version of the ClusterController is the
 %%   highest version of a StorageServer, and a LogServer discards the
 %%   records without the limit of its Known Committed Version. A recovery
@@ -605,8 +719,9 @@
 %% <ul>
 %% <li>Without the config `cstate => peace', the coordinated state is one
 %%   process that is never killed.</li>
-%% <li>The peace cluster has no change of its members in a run, and no
-%%   server is replaced.</li>
+%% <li>A run without the config `coordinator_changes' has no change of the
+%%   members of the peace cluster, and no server is replaced. A run with
+%%   it has one change or replacement at a time, and keeps 3 members.</li>
 %% <li>A killed process does not start again. A LogServer has no disk.</li>
 %% <li>The application start and `redwall:open/0' are not in the run. A
 %%   client names its Proxy and its StorageServers.</li>
@@ -738,6 +853,8 @@ sentences(Config) ->
             peace -> <<"The coordinated state is a peace cluster of 3 servers.">>;
             _ -> <<>>
         end,
+        flag(Config, coordinator_changes, false, <<"The workload changes the coordinators and replaces coordinators that lose their data.">>),
+        flag(Config, second_cluster, false, <<"A second cluster runs on the worker nodes, with the storage engine redwall_storage_test_engine.">>),
         case maps:get(mode, Config, correct) of
             correct -> <<>>;
             Mode -> <<"Planted defect: ", (atom_to_binary(Mode))/binary, " (see redwall_dst). Expect an invariant to fail.">>
@@ -774,6 +891,12 @@ describe_op({kill_resolver, _R}) ->
     <<"Kill the process of a recovered epoch (Resolver)">>;
 describe_op({kill_storage, _R}) ->
     <<"Kill a StorageServer and start an empty one">>;
+describe_op({change_coordinators, R}) when R rem 2 =:= 0 ->
+    <<"Change the coordinators: a new coordinator in the place of one member">>;
+describe_op({change_coordinators, _R}) ->
+    <<"Replace a coordinator: its node stops, and it starts again without its data">>;
+describe_op({b_transaction, _R}) ->
+    <<"New client of the second cluster increments the counter">>;
 describe_op({kill_coordinator, _R}) ->
     <<"Crash the node of a peace server of the coordinated state">>;
 describe_op({partition, _R1, _R2}) ->
@@ -853,10 +976,28 @@ init(Seed, Config) ->
                 [ok = eta_net:place(Node, []) || Node <- Nodes],
                 [true = eta_net:with_node(A, fun() -> eta_net:connect_node(B) end) || A <- Nodes, B <- Nodes, A < B],
                 true = ets:insert(Tab, [{{node, Node}, true} || Node <- Nodes]),
+                %% The list of the coordinators in the configuration of every
+                %% node, as `redwall:start_cluster/2' writes it. See "Runs with changes
+                %% of the coordinators".
+                ok = persistent_term:put(redwall_dst_client:term_key(), {0, Ids}),
+                true = ets:insert(Tab, [{coordinator_ids, Ids}, {members, Ids}, {environment, 0}]),
                 {peace, Tab, Ids}
         end,
     ok = eta_net:place(clients, []),
     true = ets:insert(Tab, {{node, clients}, true}),
+    %% The second cluster of a run with two clusters. See "Runs with two
+    %% clusters".
+    Second = maps:get(second_cluster, Config, false),
+    true = not Second orelse maps:get(controller, Config, false),
+    _ =
+        Second andalso
+            begin
+                {module, _} = code:ensure_loaded(redwall_storage_test_engine),
+                TabB = ets:new(redwall_dst_b, [public, ordered_set]),
+                {ok, LocalB} = redwall_cstate_local:start(#{cas => true, elect_cas => true}),
+                ok = eta_net:place(coordinators_b, [LocalB]),
+                ets:insert(Tab, [{second_cluster, TabB, LocalB}, {{node, coordinators_b}, true}])
+            end,
     %% 1, 2 or 3 StorageServers, each on a node of its own. The first
     %% `recover' operation starts them, because a process on a simulated
     %% node starts only in a step of the scheduler.
@@ -885,6 +1026,12 @@ init(Seed, Config) ->
         %% or `undefined'. See `redwall_dst_history'.
         history => maps:get(history, Config, undefined),
         coordinators_started => false,
+        %% Whether the workload changes and replaces coordinators. See
+        %% "Runs with changes of the coordinators".
+        coordinator_changes => element(1, CState) =:= peace andalso maps:get(coordinator_changes, Config, false),
+        %% Whether the run has a second cluster. See "Runs with two
+        %% clusters".
+        second_cluster => Second,
         %% The workload that `generate/2' follows: `random', or `conflict'
         %% for the two clients of `redwall_dst_tests:conflict/2'.
         workload => maps:get(workload, Config, random),
@@ -898,10 +1045,15 @@ init(Seed, Config) ->
 %% their start. The scheduler adopts the Sequencers, the
 %% Proxies, the LogServers and the StorageServers as children of the
 %% processes that start them.
-processes(#{cstate := {local, CState}, ops := Ops}) ->
-    [CState | [Pid || Pid <- Ops, is_process_alive(Pid)]];
-processes(#{ops := Ops}) ->
-    [Pid || Pid <- Ops, is_process_alive(Pid)].
+processes(S = #{cstate := {local, CState}, ops := Ops}) ->
+    [CState | second_cstate(S) ++ [Pid || Pid <- Ops, is_process_alive(Pid)]];
+processes(S = #{ops := Ops}) ->
+    second_cstate(S) ++ [Pid || Pid <- Ops, is_process_alive(Pid)].
+
+%% The `redwall_cstate_local' process of the second cluster, in a run with
+%% two clusters.
+second_cstate(#{tab := Tab}) ->
+    [LocalB || {second_cluster, _TabB, LocalB} <- ets:lookup(Tab, second_cluster)].
 
 %% Starts the StorageServer of the place `Slot'. `N' is the number of the
 %% operation, and `Generation' is the number of StorageServers of the
@@ -979,11 +1131,17 @@ generate(#{n := 0}, Rand) ->
 %% `conflict_r/0'.
 generate(#{workload := conflict}, Rand) ->
     {{conflict, conflict_r()}, Rand};
-generate(#{faults := Faults, cstate := CState, watches := Watches}, Rand0) ->
+generate(#{faults := Faults, cstate := CState, watches := Watches, coordinator_changes := Changes, second_cluster := Second}, Rand0) ->
     {Roll, Rand1} = rand:uniform_s(Rand0),
     {R, Rand2} = rand:uniform_s(1000, Rand1),
     Op =
         if
+            %% In a run with changes of the coordinators, 1 operation in
+            %% 25 changes or replaces a coordinator.
+            Changes, Roll >= 0.80, Roll < 0.84 -> {change_coordinators, R};
+            %% In a run with two clusters, 3 operations in 50 are
+            %% transactions of the second cluster.
+            Second, Roll >= 0.84, Roll < 0.90 -> {b_transaction, R};
             %% In a run with watches, 1 operation in 4 is a watch. Every
             %% kind of run has a transaction for these values of `Roll'.
             Watches =/= false, Roll >= 0.55, Roll < 0.80 -> {watch, R};
@@ -1026,6 +1184,7 @@ generate(#{faults := Faults, cstate := CState, watches := Watches}, Rand0) ->
 
 execute(Op, S0 = #{n := N0}) ->
     N = N0 + 1,
+    ok = update_environment(S0),
     S = execute(Op, N, S0#{n := N}),
     case S of
         #{last_op := N, controller := true} -> repair(N, S);
@@ -1052,7 +1211,25 @@ repair(N, S00 = #{tab := Tab, cstate := CState, mode := Mode, window := Window})
         S0,
         lists:sort(ets:match(Tab, {{storage_down, '$1'}, '$2'}))
     ),
-    late_watches(N, replace_workers(N * 100, S1)).
+    second_final_client(N, late_watches(N, replace_workers(N * 100, S1))).
+
+%% Starts the final transaction of the second cluster, in a run with two
+%% clusters, on a worker node of that cluster that runs. Without such a
+%% node, the client runs on the first new worker node of `repair/2'.
+second_final_client(N, S = #{tab := Tab, second_cluster := true}) ->
+    [{second_cluster, TabB, _LocalB}] = ets:lookup(Tab, second_cluster),
+    Node =
+        case second_nodes(TabB) of
+            [First | _] -> First;
+            [] -> redwall_dst_client:worker_node(N * 100 + 1)
+        end,
+    spawn_op(Node, fun() -> redwall_dst_client:b_final(Tab, TabB, N * 100 + 99) end, S);
+second_final_client(_N, S) ->
+    S.
+
+%% The worker nodes of the second cluster whose worker runs.
+second_nodes(TabB) ->
+    [Node || [Node, Pid] <- lists:sort(ets:match(TabB, {{worker, '$1'}, '$2', '_'})), is_process_alive(Pid)].
 
 %% Asks the ClusterControllers for a recovery, and starts the clients of
 %% the late watches and of the late changes, on the node `clients'. See
@@ -1101,7 +1278,46 @@ execute(recover, 1, S0 = #{cstate := {peace, Tab, Ids}, coordinators_started := 
     S1 = lists:foldl(fun(Id, Acc) -> start_coordinator(Id, Acc) end, S0, Ids),
     S2 = spawn_op(clients, fun() -> redwall_dst_client:form_cluster(Tab, Ids) end, S1),
     execute(recover, 1, S2#{coordinators_started := true});
-execute({kill_coordinator, R}, _N, S = #{tab := Tab, cstate := {peace, Tab, Ids}}) ->
+execute({change_coordinators, R}, N, S = #{tab := Tab, ops := Ops, mode := Mode}) ->
+    %% One change or replacement at a time, after the cluster has formed
+    %% and the coordinated state has the list.
+    Busy = [Pid || [Pid] <- ets:match(Tab, {{coordinator_admin, '_'}, '$1'}), lists:member(Pid, Ops), is_process_alive(Pid)],
+    [{members, Members}] = ets:lookup(Tab, members),
+    Running = [Id || Id <- Members, not ets:member(Tab, {coordinator_down, Id})],
+    case {ets:member(Tab, cluster_formed), Busy, R rem 2} of
+        {false, _, _} ->
+            S;
+        {true, [_ | _], _} ->
+            S;
+        {true, [], 0} ->
+            %% A change: a new coordinator, on a new node, in the place of
+            %% one member. The new list has the other 2 members.
+            K = length(started_coordinators(Tab)) + 1,
+            NewId = redwall_dst_client:coordinator_id(K),
+            Old = pick(R div 2, Members),
+            New = [case Id of Old -> NewId; _ -> Id end || Id <- Members],
+            {_Name, Node} = NewId,
+            ok = eta_net:place(Node, []),
+            true = ets:insert(Tab, [{coordinator_ids, started_coordinators(Tab) ++ [NewId]}, {{node, Node}, true}]),
+            S1 = start_coordinator(NewId, S),
+            bump(coordinator_change_starts),
+            admin(N, fun() -> redwall_dst_client:change_coordinators(Tab, New, Old, Mode) end, S1);
+        {true, [], 1} ->
+            %% A replacement: the node of a member that runs stops, and the
+            %% member starts again at the same address without its
+            %% data.
+            case pick(R div 2, Running) of
+                none ->
+                    S;
+                Id = {_Name, Node} ->
+                    ok = eta_net:kill_node(Node),
+                    true = ets:insert(Tab, {{coordinator_dir, Id}, filename:join(disk_dir(), "replacement_" ++ integer_to_list(N))}),
+                    S1 = start_coordinator(Id, S),
+                    bump(coordinator_replacement_starts),
+                    admin(N, fun() -> redwall_dst_client:replace_coordinator(Tab, Id, Mode) end, S1)
+            end
+    end;
+execute({kill_coordinator, R}, _N, S = #{tab := Tab, cstate := {peace, Tab, _Ids}}) ->
     %% A kill of the node of a coordinator that runs. The kill is also a
     %% crash of the simulated disk of the node: the node loses the data
     %% that the coordinator has not synced. Any number of coordinators can
@@ -1110,7 +1326,7 @@ execute({kill_coordinator, R}, _N, S = #{tab := Tab, cstate := {peace, Tab, Ids}
     %% cluster has formed.
     %% 1 operation in 4 kills every coordinator that runs, as a loss of
     %% power of every computer does.
-    Running = [Id || Id <- Ids, not ets:member(Tab, {coordinator_down, Id})],
+    Running = [Id || Id <- started_coordinators(Tab), not ets:member(Tab, {coordinator_down, Id})],
     Targets =
         case R rem 4 of
             0 -> Running;
@@ -1168,6 +1384,14 @@ execute(recover, N, S00 = #{tab := Tab, cstate := CState, mode := Mode, window :
             %% operation asks the ClusterController for a recovery.
             S1 = replace_workers(N * 10, S),
             spawn_op(clients, fun() -> redwall_dst_client:force_recovery(Tab) end, S1)
+    end;
+execute({b_transaction, R}, N, S = #{tab := Tab, mode := Mode}) ->
+    %% A transaction of the second cluster, on a worker node of that
+    %% cluster that runs.
+    [{second_cluster, TabB, _LocalB}] = ets:lookup(Tab, second_cluster),
+    case pick(R, second_nodes(TabB)) of
+        none -> S;
+        Node -> spawn_op(Node, fun() -> redwall_dst_client:b_transaction(Tab, TabB, N, R, Mode) end, S)
     end;
 execute({transaction, R1, R2}, N, S = #{tab := Tab}) ->
     Proxies = lists:keysort(2, [{Proxy, Epoch} || [Proxy, Epoch] <- ets:match(Tab, {{proxy, '_'}, '$1', '$2'}), is_process_alive(Proxy)]),
@@ -1356,8 +1580,41 @@ check(#{tab := Tab, cstate := CState}) ->
         fun() -> own_writes(Tab) end,
         fun() -> coordinators_agree(Tab) end,
         fun() -> watches(Tab) end,
-        fun() -> watch_rereads(Tab, CState) end
+        fun() -> watch_rereads(Tab, CState) end,
+        fun() -> second_cluster(Tab) end
     ]).
+
+%% The invariants of the second cluster, in a run with two clusters. See
+%% "Runs with two clusters".
+second_cluster(Tab) ->
+    case ets:lookup(Tab, second_cluster) of
+        [] ->
+            ok;
+        [{second_cluster, TabB, LocalB}] ->
+            first_violation([
+                fun() ->
+                    case ets:match(TabB, {{b_violation, '_'}, '$1'}) of
+                        [] -> ok;
+                        [[#{property := Property} = Detail] | _] -> violation(Property, Detail)
+                    end
+                end,
+                fun() -> b_serial(TabB, LocalB) end
+            ])
+    end.
+
+%% `b_serial': no two acknowledged increments of the counter of the second
+%% cluster read the same value. The invariant holds until a reset of the
+%% second cluster, which empties the database.
+b_serial(TabB, LocalB) ->
+    Read = lists:sort([Counter || [Counter] <- ets:match(TabB, {{b_ack, '_'}, '$1'})]),
+    case {second_generation(LocalB), Read -- lists:usort(Read)} of
+        {0, []} -> ok;
+        {0, Twice} -> violation(b_serial, #{read_twice => lists:usort(Twice)});
+        {_Reset, _} -> ok
+    end.
+
+second_generation(LocalB) ->
+    maps:get(generation, cstate({local, LocalB}), 0).
 
 %% `watch_change' and `watch_error'. A client with a watch records a
 %% violation in the table of the run. See "Runs with watches".
@@ -1646,7 +1903,7 @@ check_final(_Settled, State) ->
     final_checks(State).
 
 final_checks(State = #{controller := true, last_op := Last}) when is_integer(Last) ->
-    first_violation([fun() -> controller_final(State) end, fun() -> late_final(State) end]);
+    first_violation([fun() -> controller_final(State) end, fun() -> late_final(State) end, fun() -> coordinators_final(State) end, fun() -> second_final(State) end]);
 final_checks(#{tab := Tab, watches := live, watch_clears := true}) ->
     watch_fires(Tab, false);
 final_checks(#{tab := Tab, watches := live}) ->
@@ -1697,6 +1954,64 @@ controller_final(#{tab := Tab, cstate := CState}) ->
         _ ->
             violation(leader, #{term => Term, leaders => [T || {T, _, _} <- Leaders]})
     end.
+
+%% The checks of the second cluster at the end of a run with two
+%% clusters. See "Runs with two clusters".
+second_final(#{second_cluster := false}) ->
+    ok;
+second_final(#{tab := Tab}) ->
+    [{second_cluster, TabB, LocalB}] = ets:lookup(Tab, second_cluster),
+    case ets:lookup(TabB, b_final) of
+        [] ->
+            violation(b_live, #{acks => length(ets:match(TabB, {{b_ack, '_'}, '_'}))});
+        [{b_final, Final}] ->
+            Read = [Counter || [Counter] <- ets:match(TabB, {{b_ack, '_'}, '$1'})],
+            case second_generation(LocalB) =:= 0 andalso (Final < length(Read) orelse lists:max(Read) >= Final) of
+                true -> violation(b_counter, #{final => Final, acks => length(Read), highest_read => lists:max(Read)});
+                false -> ok
+            end
+    end.
+
+%% The checks of a run with changes of the coordinators, at the end of
+%% the run. See "Runs with changes of the coordinators".
+coordinators_final(#{coordinator_changes := false}) ->
+    ok;
+coordinators_final(#{tab := Tab, cstate := CState, ops := Ops}) ->
+    Busy = [N || [N, Pid] <- ets:match(Tab, {{coordinator_admin, '$1'}, '$2'}), lists:member(Pid, Ops), is_process_alive(Pid)],
+    [{members, Members}] = ets:lookup(Tab, members),
+    Expected = lists:sort(Members),
+    {Change, List} = maps:get(coordinators, cstate(CState), {0, []}),
+    Key = redwall_dst_client:term_key(),
+    Workers = [Node || [Node, Pid] <- lists:sort(ets:match(Tab, {{worker, '$1'}, '$2', '_'})), is_process_alive(Pid)],
+    Learned = [{Node, eta_net:with_node(Node, fun() -> eta_ns:pt_get(Key, none) end)} || Node <- Workers],
+    first_violation([
+        fun() ->
+            case Busy of
+                [] -> ok;
+                _ -> violation(coordinator_change_done, #{operations => Busy})
+            end
+        end,
+        fun() ->
+            %% A change whose client got no answer from a leader is not
+            %% checked here. `coordinator_list' checks every change.
+            case [C || [C] <- ets:match(Tab, {{coordinator_change, '_'}, '$1'}), not lists:member(maps:get(members, C), [unknown, lists:sort(maps:get(list, C))])] of
+                [] -> ok;
+                [Wrong | _] -> violation(coordinator_members, Wrong)
+            end
+        end,
+        fun() ->
+            case lists:sort(List) of
+                Expected -> ok;
+                _ -> violation(coordinator_list, #{members => Expected, list => List, change => Change})
+            end
+        end,
+        fun() ->
+            case [{Node, Term} || {Node, Term} <- Learned, Term =/= {Change, List}] of
+                [] -> ok;
+                Stale -> violation(coordinators_learned, #{change => Change, list => List, nodes => Stale})
+            end
+        end
+    ]).
 
 %% Ends a run with ClusterControllers when the checks of `check_final/2'
 %% hold. Such a run has a large number of settle steps, because a call
@@ -1789,8 +2104,10 @@ terminate(State = #{tab := Tab, cstate := CState, ops := Ops}) ->
     ok = kill_all(Started ++ Ops ++ Watchers),
     ok = kill_all([Pid || {_Id, Pid} <- log_pids(Tab)]),
     ok = kill_all([Pid || [Pid] <- ets:match(Tab, {{storage_started, '_'}, '$1'})] ++ [Pid || {local, Pid} <- [CState]]),
+    ok = terminate_second(Tab),
     ok = redwall_dst_machine:clear(),
     _ = [clear_dir(disk_dir()) || {peace, _Tab, _Ids} <- [CState]],
+    _ = [clear_terms(Tab) || {peace, _Tab, _Ids} <- [CState]],
     catch ets:delete(Tab),
     ok.
 
@@ -1870,6 +2187,19 @@ record_stats(Tab) ->
     bump(role_failures, length(ets:match(Tab, {{role_failed, '_'}, '_'}))),
     bump(superseded, length(ets:match(Tab, {{superseded, '_'}, '_'}))),
     bump(acks, length(ets:match(Tab, {{ack, '_'}, '_', '_'}))),
+    %% The changes and the replacements of the coordinators that ended.
+    bump(coordinator_changes, length(ets:match(Tab, {{coordinator_change, '_'}, '_'}))),
+    bump(coordinator_replacements, length(ets:match(Tab, {{coordinator_replaced, '_'}, '_'}))),
+    %% The acknowledged increments of the second cluster, and the runs in
+    %% which the second cluster was reset.
+    _ = [
+        begin
+            bump(b_acks, length(ets:match(TabB, {{b_ack, '_'}, '_'}))),
+            bump(b_failed, length(ets:match(TabB, {{b_failed, '_'}, '_'}))),
+            bump(b_resets, min(1, second_generation(LocalB)))
+        end
+     || {second_cluster, TabB, LocalB} <- ets:lookup(Tab, second_cluster)
+    ],
     bump(unknown, length(ets:match(Tab, {{unknown, '_'}, '_'}))),
     bump(not_committed, length(ets:match(Tab, {{rejected, '_'}, not_committed}))),
     bump(too_old, length(ets:match(Tab, {{rejected, '_'}, transaction_too_old}))),
@@ -2298,6 +2628,9 @@ wrong_value(Key, not_found, ReadVersion, _ByClient, Txns, OpenClears) ->
             {_Order, Last = #{clears := Clears}} = lists:last(Changers),
             [{missed, maps:with([client, epoch, version], Last)} || not lists:member(Key, Clears), not lists:member(Key, OpenClears)]
     end;
+wrong_value(_Key, {{b, Writer}, _Written}, _ReadVersion, _ByClient, _Txns, _OpenClears) ->
+    %% A value of the second cluster of a run with two clusters.
+    [{second_cluster_value, Writer}];
 wrong_value(Key, {{client, Writer}, unknown}, ReadVersion, {ByClient, Logged}, Txns, OpenClears) ->
     case {ByClient, Logged} of
         {#{Writer := #{version := Written}}, _} ->
@@ -2519,27 +2852,84 @@ pick(R, List) -> lists:nth(R rem length(List) + 1, List).
 conflict_r() -> 4625.
 
 %% Starts the coordinator `Id' on its node.
-start_coordinator(Id = {_Name, Node}, S = #{mode := Mode}) ->
-    Dir = disk_dir(),
+%% A coordinator that was replaced keeps its data in a directory of its
+%% own, so that it starts without the data of the server that it
+%% replaces.
+start_coordinator(Id = {_Name, Node}, S = #{tab := Tab, mode := Mode}) ->
+    Dir =
+        case ets:lookup(Tab, {coordinator_dir, Id}) of
+            [{_, Replaced}] -> Replaced;
+            [] -> disk_dir()
+        end,
     spawn_op(Node, fun() -> redwall_dst_client:coordinator(Id, Dir, Mode) end, S).
 
-%% Starts each killed coordinator again.
-restart_coordinators(S = #{tab := Tab, cstate := {peace, Tab, Ids}}) ->
+%% Starts each killed coordinator again. A coordinator that a change
+%% removed does not start again.
+restart_coordinators(S = #{tab := Tab, cstate := {peace, Tab, _Ids}}) ->
     lists:foldl(
         fun(Id, Acc) ->
-            case ets:take(Tab, {coordinator_down, Id}) of
-                [_Row] ->
-                    bump(restarts_coordinator),
-                    start_coordinator(Id, Acc);
-                [] ->
+            case ets:member(Tab, {retired, Id}) of
+                false ->
+                    case ets:take(Tab, {coordinator_down, Id}) of
+                        [_Row] ->
+                            bump(restarts_coordinator),
+                            start_coordinator(Id, Acc);
+                        [] ->
+                            Acc
+                    end;
+                true ->
                     Acc
             end
         end,
         S,
-        Ids
+        started_coordinators(Tab)
     );
 restart_coordinators(S) ->
     S.
+
+%% Every coordinator that the run has started, in the order of the
+%% start.
+started_coordinators(Tab) ->
+    case ets:lookup(Tab, coordinator_ids) of
+        [{coordinator_ids, Ids}] -> Ids;
+        [] -> []
+    end.
+
+%% Starts the process of a change or a replacement of the coordinators,
+%% on the node `clients'.
+admin(N, Fun, S0 = #{tab := Tab}) ->
+    S = #{ops := Ops} = spawn_op(clients, Fun, S0),
+    true = ets:insert(Tab, {{coordinator_admin, N}, lists:last(Ops)}),
+    S.
+
+%% Writes the list of the last change of the coordinators to the
+%% configuration of every node: the term of the VM, which a simulated node
+%% reads until it writes a term of its own. The operator does the same
+%% when it writes the new list to the configuration with which every node
+%% starts the cluster. A
+%% simulated node that starts after the change then starts with the new
+%% list, with 0 changes.
+update_environment(#{tab := Tab, coordinator_changes := true}) ->
+    [{environment, Known}] = ets:lookup(Tab, environment),
+    case ets:lookup(Tab, coordinator_changes) of
+        [{coordinator_changes, Latest}] when Latest > Known ->
+            [{_, #{list := List}}] = ets:lookup(Tab, {coordinator_change, Latest}),
+            ok = persistent_term:put(redwall_dst_client:term_key(), {0, List}),
+            true = ets:insert(Tab, {environment, Latest}),
+            ok;
+        _ ->
+            ok
+    end;
+update_environment(_S) ->
+    ok.
+
+%% Removes the terms of the list of the coordinators from the VM and from
+%% each simulated node of the run.
+clear_terms(Tab) ->
+    Key = redwall_dst_client:term_key(),
+    lists:foreach(fun([Node]) -> eta_net:with_node(Node, fun() -> eta_ns:pt_erase(Key) end) end, ets:match(Tab, {{node, '$1'}, '_'})),
+    _ = persistent_term:erase(Key),
+    ok.
 
 %% The directory of the data of the coordinators. Every run uses this one
 %% directory, so that the name of the directory is the same in every run.
@@ -2617,12 +3007,15 @@ records(#{records := Table}) ->
 %% killed LogServer. An epoch keeps a record on 2 of its 3 LogServers, so
 %% a second kill can remove an acknowledged record.
 kill_worker(Node, Role, S = #{tab := Tab}) ->
-    Epochs = lists:usort([Epoch || [{Epoch, _Index}, Pid] <- ets:match(Tab, {{log, '$1'}, '$2'}), [] =/= ets:match(Tab, {{at, Pid}, Node, log})]),
-    case lists:any(fun(Epoch) -> ets:member(Tab, {killed_log, Epoch}) end, Epochs) of
+    %% In a run with two clusters, the node also has roles of the second
+    %% cluster. The rule holds for the epochs of both clusters.
+    Tables = [Tab | [TabB || {second_cluster, TabB, _LocalB} <- ets:lookup(Tab, second_cluster)]],
+    Epochs = [{T, log_epochs(T, Node)} || T <- Tables],
+    case lists:any(fun({T, Es}) -> lists:any(fun(Epoch) -> ets:member(T, {killed_log, Epoch}) end, Es) end, Epochs) of
         true ->
             S;
         false ->
-            true = ets:insert(Tab, [{{killed_log, Epoch}, true} || Epoch <- Epochs]),
+            _ = [ets:insert(T, [{{killed_log, Epoch}, true} || Epoch <- Es]) || {T, Es} <- Epochs],
             Candidate =
                 case ets:lookup(Tab, {controller, Node}) of
                     [{_, Controller}] -> is_process_alive(Controller);
@@ -2635,11 +3028,41 @@ kill_worker(Node, Role, S = #{tab := Tab}) ->
             kill(Node, list_to_atom("kills_" ++ atom_to_list(Role)), S)
     end.
 
+%% The epochs with a LogServer on the node `Node'.
+log_epochs(Tab, Node) ->
+    lists:usort([Epoch || [{Epoch, _Index}, Pid] <- ets:match(Tab, {{log, '$1'}, '$2'}), [] =/= ets:match(Tab, {{at, Pid}, Node, log})]).
+
 %% Kills every process on a simulated node, between steps.
 kill(Node, Stat, S) ->
     ok = eta_net:kill_node(Node),
     bump(Stat),
     S.
+
+%% Kills the processes of the second cluster at the end of a run with two
+%% clusters, in the order of `terminate/1', and deletes the table of the
+%% second cluster.
+terminate_second(Tab) ->
+    case ets:lookup(Tab, second_cluster) of
+        [] ->
+            ok;
+        [{second_cluster, TabB, LocalB}] ->
+            Parents =
+                [Pid || [Pid] <- ets:match(TabB, {{controller, '_'}, '$1'})] ++
+                    [Pid || [Pid] <- ets:match(TabB, {{worker, '_'}, '$1', '_'})] ++
+                    [Pid || [Pid] <- ets:match(TabB, {{storage_started, '_'}, '$1'})],
+            Temporary = lists:usort([
+                Child
+             || Parent <- Parents, {monitors, Monitors} <- [erlang:process_info(Parent, monitors)], {process, Child} <- Monitors, is_pid(Child)
+            ]),
+            ok = kill_all([Pid || [Pid] <- ets:match(TabB, {{controller, '_'}, '$1'})]),
+            ok = kill_all([Pid || [Pid] <- ets:match(TabB, {{worker, '_'}, '$1', '_'})]),
+            ok = kill_all(Temporary),
+            ok = kill_all([Pid || [Pid] <- ets:match(TabB, {{sequencer, '_'}, '$1'})] ++ [Pid || [Pid, _] <- ets:match(TabB, {{proxy, '_'}, '$1', '$2'})]),
+            ok = kill_all([Pid || [Pid] <- ets:match(TabB, {{at, '$1'}, '_', '_'})]),
+            ok = kill_all([Pid || [Pid] <- ets:match(TabB, {{storage_started, '_'}, '$1'})] ++ [LocalB]),
+            true = ets:delete(TabB),
+            ok
+    end.
 
 %% Kills the processes at the end of a run and waits until each process is
 %% dead. The scheduler has released every process by then, so a watcher

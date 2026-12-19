@@ -11,7 +11,9 @@
 -export([recover/4, transaction/5, watch/3, late_watch/3, late_change/4, watch_key/1, join/2, start_log/3]).
 -export([worker/5, force_recovery/1, worker_node/1, register_storage/4]).
 -export([sequencer_node/1, log_node/1, storage_node/1, keys/0, canon/1]).
--export([coordinators/1, coordinator_ids/0, coordinator_node/1, coordinator/3, form_cluster/2]).
+-export([coordinators/1, coordinator_ids/0, coordinator_id/1, coordinator_node/1, coordinator/3, form_cluster/2]).
+-export([term_key/0, change_coordinators/4, replace_coordinator/3]).
+-export([b_transaction/5, b_final/3]).
 
 %% Starts the process of a new epoch and waits for the end of its
 %% recovery. This is the work of a ClusterController. The runs without the
@@ -73,40 +75,173 @@ worker(Tab, CState, Mode, Class, Candidate) ->
     ok = join(Tab, Mode),
     Node = node(),
     Roles = fun(Role, Options) -> start_role(Tab, Node, Mode, Role, Options) end,
-    Options0 = #{coordinators => coordinators(CState), class => Class, roles => Roles, poll_ms => 200, cstate_timeout_ms => 500},
-    Options =
-        case Candidate of
-            true ->
-                %% The worker starts the candidate, and the two processes
-                %% are linked.
-                Options0#{
-                    candidate => #{
-                        logs => 3,
-                        replication => 2,
-                        %% Each LogServer of an epoch is on a node of its
-                        %% own.
-                        min_workers => 3,
-                        proxy => #{lock_timeout_ms => 200},
-                        poll_ms => 200,
-                        retry_ms => 50,
-                        recovery_timeout_ms => 2000,
-                        cstate_timeout_ms => 500,
-                        notify => fun(Event) -> event(Tab, Node, Event) end,
-                        %% The planted defects of the ClusterController.
-                        monitor_roles => Mode =/= no_monitor_roles,
-                        step_down => Mode =/= no_step_down,
-                        pop_limit => Mode =/= pop_no_limit
-                    }
-                };
-            false ->
-                Options0
+    %% With the planted defect `fixed_coordinators', the worker and its
+    %% roles use the first list of the coordinators of the run, and never
+    %% learn a change.
+    Coordinators =
+        case {Mode, CState} of
+            {fixed_coordinators, {peace, _Tab, Ids}} -> Ids;
+            _ -> coordinators(CState)
         end,
-    {ok, Worker} = redwall_worker:start(Options),
+    Options0 = #{name => worker_name(), coordinators => Coordinators, class => Class, roles => Roles, poll_ms => 200, cstate_timeout_ms => 500},
+    {ok, Worker} = redwall_worker:start(with_candidate(Options0, Candidate, Tab, Node, Mode)),
     true = ets:insert(Tab, {{worker, Node}, Worker, Class}),
-    case redwall_worker:info() of
+    case redwall_worker:info(worker_name()) of
         #{candidate := Controller} when is_pid(Controller) -> true = ets:insert(Tab, {{controller, Node}, Controller});
         _ -> true
+    end,
+    case ets:lookup(Tab, second_cluster) of
+        [{second_cluster, TabB, LocalB}] -> second_worker(TabB, LocalB, Node, Class, Candidate);
+        [] -> true
     end.
+
+%% The registered name of the worker of the first cluster of a run. The
+%% name is that of the cluster `a' of the application.
+worker_name() ->
+    redwall_cluster:worker(a).
+
+%% The options of a worker with a candidate for the ClusterController, if
+%% `Candidate' is `true'. The worker starts the candidate, and the two
+%% processes are linked.
+with_candidate(Options, false, _Tab, _Node, _Mode) ->
+    Options;
+with_candidate(Options, true, Tab, Node, Mode) ->
+    Options#{
+        candidate => #{
+            logs => 3,
+            replication => 2,
+            %% Each LogServer of an epoch is on a node of its own.
+            min_workers => 3,
+            proxy => #{lock_timeout_ms => 200},
+            poll_ms => 200,
+            retry_ms => 50,
+            recovery_timeout_ms => 2000,
+            cstate_timeout_ms => 500,
+            notify => fun(Event) -> event(Tab, Node, Event) end,
+            %% The planted defects of the ClusterController.
+            monitor_roles => Mode =/= no_monitor_roles,
+            step_down => Mode =/= no_step_down,
+            pop_limit => Mode =/= pop_no_limit
+        }
+    }.
+
+%% Starts the worker of the second cluster `b' on the node of the caller,
+%% with the class and the candidate of the worker of the first cluster.
+%% A worker of the class `stateless' also has a StorageServer of the
+%% second cluster, with the storage engine `redwall_storage_test_engine'.
+%% The processes of the second cluster have the registered names of
+%% `redwall_cluster' for the cluster `b', and record their rows in the
+%% table `TabB'. See "Runs with two clusters" in `redwall_dst'.
+second_worker(TabB, LocalB, Node, Class, Candidate) ->
+    Name = redwall_cluster:worker(b),
+    Roles = fun(Role, Options) -> start_role(TabB, Node, correct, Role, Options) end,
+    Options0 = #{name => Name, coordinators => {local, LocalB}, class => Class, roles => Roles, poll_ms => 200, cstate_timeout_ms => 500},
+    {ok, Worker} = redwall_worker:start(with_candidate(Options0, Candidate, TabB, Node, correct)),
+    true = ets:insert(TabB, {{worker, Node}, Worker, Class}),
+    _ =
+        case redwall_worker:info(Name) of
+            #{candidate := Controller} when is_pid(Controller) -> ets:insert(TabB, {{controller, Node}, Controller});
+            _ -> true
+        end,
+    case Class of
+        stateless ->
+            {ok, Storage} = redwall_storage:start(#{
+                name => redwall_cluster:storage(b),
+                coordinators => {local, LocalB},
+                worker => Name,
+                engine => redwall_storage_test_engine,
+                poll_ms => 100
+            }),
+            true = ets:insert(TabB, {{storage_started, Node}, Storage});
+        log ->
+            true
+    end.
+
+%% A transaction of the second cluster, on a worker node. The client
+%% opens the database with `redwall:open(#{cluster => b})'. The
+%% transaction reads the key `counter' and writes the value plus 1. It
+%% also reads one key of the first cluster's workload and writes the
+%% value `{b, C}' to it. A value of the first cluster in that key is a
+%% violation of `isolation'. The client records the value of the counter
+%% that its transaction read in the row `{b_ack, C}' of `TabB'.
+%%
+%% With the planted defect `wrong_cluster', the client opens the database
+%% of the first cluster: the Proxy of the worker of the first cluster on
+%% its node, and the StorageServers of the first cluster.
+b_transaction(Tab, TabB, C, R, Mode) ->
+    ?ETA_LABEL({b_transaction, C}),
+    ok = join(Tab, Mode),
+    true = ets:insert(TabB, {{b_client, C}, self()}),
+    Key = lists:nth(R rem 4 + 1, keys()),
+    try
+        Db =
+            case Mode of
+                wrong_cluster ->
+                    redwall:open(#{
+                        proxy => fun() -> hd(maps:get(proxies, redwall_worker:db_info(worker_name()))) end,
+                        storage => fun() -> [Pid || Pid <- storages(Tab), is_process_alive(Pid)] end
+                    });
+                _ ->
+                    redwall:open(#{cluster => b})
+            end,
+        {Counter, Found} = redwall:transactional(Db, fun(Tx) -> increment(Tx, Key, {b, C}) end),
+        _ = isolated(TabB, C, Key, Found),
+        true = ets:insert(TabB, {{b_ack, C}, Counter})
+    catch
+        Class:Reason ->
+            true = ets:insert(TabB, {{b_failed, C}, {Class, reason(Reason)}})
+    end.
+
+%% The transaction of the second cluster after the last operation of the
+%% run, on a worker node. The client waits until every other client of the
+%% second cluster has ended, because a client can commit long after its
+%% operation. It then tries until the increment commits, and reads the
+%% counter in a second transaction. It records the row `b_final'. The
+%% worker of the node can start after the client.
+b_final(Tab, TabB, C) ->
+    ?ETA_LABEL(b_final),
+    ok = join(Tab, correct),
+    case [Pid || [Pid] <- ets:match(TabB, {{b_client, '_'}, '$1'}), is_process_alive(Pid)] of
+        [] ->
+            b_final_transaction(TabB, C);
+        _Running ->
+            ok = timer:sleep(100),
+            b_final(Tab, TabB, C)
+    end.
+
+b_final_transaction(TabB, C) ->
+    try
+        Db = redwall:open(#{cluster => b}),
+        {Counter, Found} = redwall:transactional(Db, fun(Tx) -> increment(Tx, hd(keys()), {b, C}) end),
+        _ = isolated(TabB, C, hd(keys()), Found),
+        Final = redwall:transactional(Db, fun(Tx) -> redwall:get(Tx, counter) end),
+        true = ets:insert(TabB, [{{b_ack, C}, Counter}, {b_final, Final}]),
+        ok
+    catch
+        _:_ ->
+            ok = timer:sleep(100),
+            b_final_transaction(TabB, C)
+    end.
+
+increment(Tx, Key, Value) ->
+    Counter =
+        case redwall:get(Tx, counter) of
+            not_found -> 0;
+            Number -> Number
+        end,
+    Found = redwall:get(Tx, Key),
+    ok = redwall:set(Tx, counter, Counter + 1),
+    ok = redwall:set(Tx, Key, Value),
+    {Counter, Found}.
+
+%% Records a violation of `isolation' if the second cluster returned a
+%% value of the first cluster.
+isolated(_TabB, _C, _Key, not_found) ->
+    true;
+isolated(_TabB, _C, _Key, {b, _}) ->
+    true;
+isolated(TabB, C, Key, Found) ->
+    ets:insert(TabB, {{b_violation, C}, #{property => isolation, key => Key, found => Found}}).
 
 %% Records the StorageServer `Storage' of the place `Slot' in the list of
 %% the coordinated state, under the name of the place. A run with the pop
@@ -855,12 +990,24 @@ range_options(Tab, {redwall_database, Servers}, ReadVersion, {Begin, End}, Found
 %% The coordinators for the options of a process. `CState' is the
 %% coordinated state of the run: `{local, Pid}' for a
 %% `redwall_cstate_local' process, or `{peace, Tab, Ids}' for a peace
-%% cluster with the servers `Ids'.
+%% cluster with the servers `Ids'. A process of a run with a peace
+%% cluster reads the list of the coordinators from the `persistent_term'
+%% `term_key()' of its simulated node, as a process of the application
+%% does. The harness writes the first list to the term of the VM, which
+%% each simulated node reads until the node writes a term of its own. See
+%% "Runs with changes of the coordinators" in `redwall_dst'.
 coordinators({local, Pid}) -> {local, Pid};
-coordinators({peace, _Tab, Ids}) -> Ids.
+coordinators({peace, _Tab, _Ids}) -> {persistent_term, term_key()}.
+
+%% The key of the `persistent_term' of the list of the coordinators.
+term_key() -> {redwall_dst, coordinators}.
 
 %% The servers of the peace cluster of a run, each on a node of its own.
-coordinator_ids() -> [{list_to_atom("redwall_coordinator_" ++ integer_to_list(I)), coordinator_node(I)} || I <- [1, 2, 3]].
+coordinator_ids() -> [coordinator_id(I) || I <- [1, 2, 3]].
+
+%% The coordinator `I'. The coordinators 4 and higher are the coordinators
+%% that a change of the coordinators adds.
+coordinator_id(I) -> {list_to_atom("redwall_coordinator_" ++ integer_to_list(I)), coordinator_node(I)}.
 
 coordinator_node(I) -> list_to_atom("coordinator_" ++ integer_to_list(I)).
 
@@ -905,13 +1052,109 @@ coordinator(Id, Dir, Mode) ->
 %% of the cluster before that, because `peace:form_cluster/3' needs an
 %% answer from every server.
 form_cluster(Tab, Ids) ->
-    case peace:form_cluster(Ids, majority, 500) of
-        {ok, _Formed, []} ->
+    case redwall_coordinator:form(Ids, 500) of
+        ok ->
             true = ets:insert(Tab, {cluster_formed, true}),
             ok;
-        _NotRunningOrNotFormed ->
+        {error, _NotRunningOrNotFormed} ->
             ok = timer:sleep(20),
             form_cluster(Tab, Ids)
+    end.
+
+%% Changes the coordinators to the list `New', on the node `clients'. The
+%% function tries again until the change succeeds, because a coordinator
+%% can be down or cut off. It then records the rows that the checks of
+%% `redwall_dst' read:
+%%
+%% <ul>
+%% <li>`{coordinator_change, N}' - the list `New' and the members that a
+%%   server of `New' reports after the change.</li>
+%% <li>`{retired, Id}' for the coordinator `Old' that the change
+%%   removed.</li>
+%% <li>`members' - the list `New'.</li>
+%% </ul>
+%%
+%% With the planted defect `no_list_write', the function changes the
+%% members of the peace cluster and does not write the list to the
+%% coordinated state.
+change_coordinators(Tab, New, Old, Mode) ->
+    ?ETA_LABEL(coordinator_change),
+    ok = join(Tab, Mode),
+    Servers = coordinators({peace, Tab, []}),
+    Result =
+        case Mode of
+            no_list_write ->
+                case peace:change_members(redwall_cstate:server_list(Servers), New, majority, 500) of
+                    {ok, ok, _ChangeLeader} -> ok;
+                    Error -> Error
+                end;
+            _ ->
+                redwall_coordinator:change(Servers, New, 500)
+        end,
+    case Result of
+        ok ->
+            Members = leader_members(New, 20),
+            N = ets:update_counter(Tab, coordinator_changes, 1, {coordinator_changes, 0}),
+            true = ets:insert(Tab, [{{coordinator_change, N}, #{list => New, members => Members}}, {{retired, Old}, true}, {members, New}]),
+            ok;
+        _ ->
+            ok = timer:sleep(50),
+            change_coordinators(Tab, New, Old, Mode)
+    end.
+
+%% The members of the peace cluster that the leader reports, or
+%% `unknown' after `Attempts' questions without such an answer. Another
+%% server can report the members of an older configuration.
+leader_members(_Servers, 0) ->
+    unknown;
+leader_members(Servers, Attempts) ->
+    Server = lists:nth(Attempts rem length(Servers) + 1, Servers),
+    case peace:members(Server, 200) of
+        {ok, Found, Server} ->
+            lists:sort(Found);
+        {ok, _Found, Leader} when Leader =/= undefined ->
+            case peace:members(Leader, 200) of
+                {ok, Found, Leader} -> lists:sort(Found);
+                _ -> retry_members(Servers, Attempts)
+            end;
+        _ ->
+            retry_members(Servers, Attempts)
+    end.
+
+retry_members(Servers, Attempts) ->
+    ok = timer:sleep(20),
+    leader_members(Servers, Attempts - 1).
+
+%% Puts the coordinator `Id', which has started again without its data,
+%% in the place of its member of the peace cluster. The function tries
+%% again until the replacement succeeds, and then records the row
+%% `{coordinator_replaced, N}'.
+%%
+%% With the planted defect `no_apply_wait', the function calls
+%% `peace:replace_member/3' and does not wait until every coordinator has
+%% applied the configuration.
+replace_coordinator(Tab, Id, Mode) ->
+    ?ETA_LABEL(coordinator_replacement),
+    ok = join(Tab, Mode),
+    Servers = coordinators({peace, Tab, []}),
+    Result =
+        case Mode of
+            no_apply_wait ->
+                case peace:replace_member(redwall_cstate:server_list(Servers), Id, 500) of
+                    {ok, ok, _ReplaceLeader} -> ok;
+                    Error -> Error
+                end;
+            _ ->
+                redwall_coordinator:replace(Servers, Id, 500)
+        end,
+    case Result of
+        ok ->
+            N = ets:update_counter(Tab, coordinator_replacements, 1, {coordinator_replacements, 0}),
+            true = ets:insert(Tab, {{coordinator_replaced, N}, Id}),
+            ok;
+        _ ->
+            ok = timer:sleep(50),
+            replace_coordinator(Tab, Id, Mode)
     end.
 
 %% Waits until a read of the peace cluster succeeds, for at most
@@ -926,8 +1169,8 @@ await_cluster(_Tab, {local, _Pid}, _Attempts) ->
     ok;
 await_cluster(_Tab, _CState, 0) ->
     ok;
-await_cluster(Tab, CState = {peace, _Tab, Ids}, Attempts) ->
-    case redwall_cstate:read(Ids, 200) of
+await_cluster(Tab, CState = {peace, _Tab, _Ids}, Attempts) ->
+    case redwall_cstate:read(coordinators(CState), 200) of
         {ok, _State} ->
             true = ets:insert(Tab, {cluster_ready, true}),
             ok;

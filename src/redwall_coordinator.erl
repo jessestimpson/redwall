@@ -35,26 +35,121 @@
 %%
 %% <ol>
 %% <li>Start each coordinator: `start_link/1', or the key `coordinator' of
-%%   the application environment (see "Start" in `docs/cluster.md').</li>
+%%   the configuration of `redwall:start_cluster/2' (see "Start" in
+%%   `docs/cluster.md').</li>
 %% <li>Call `form/1' once with every coordinator. peace stores the
-%%   configuration of the cluster on the disk of each coordinator.</li>
+%%   configuration of the cluster on the disk of each coordinator, and
+%%   `form/1' writes the list of the coordinators to the coordinated
+%%   state.</li>
 %% </ol>
 %%
 %% A coordinator that starts again needs no second step.
 %%
+%% == Change of the coordinators ==
+%%
+%% `change/2' replaces the list of the coordinators with another list. The
+%% new coordinators must run. The function performs these steps:
+%%
+%% <ol>
+%% <li>Read the list of the coordinators from the coordinated state.</li>
+%% <li>Refuse a new list that has no coordinator of the present list,
+%%   with `{error, no_common_coordinator}'. See below.</li>
+%% <li>Change the members of the peace cluster to the new list, with
+%%   `peace:change_members/4' and majority quorums.</li>
+%% <li>Write the new list to the coordinated state, with the value
+%%   `coordinators' of `redwall_cstate'.</li>
+%% <li>Wait until every coordinator of the new list has applied the new
+%%   configuration of the peace cluster. See below.</li>
+%% </ol>
+%%
+%% Each process names the coordinators with the `persistent_term' of its
+%% node (see "Servers" in `redwall_cstate'). A read of the coordinated
+%% state writes the new list to the term. A worker reads the coordinated
+%% state every `poll_ms', so every node with a worker uses the new list
+%% after that time.
+%%
+%% Until a node learns the new list, its processes call the coordinators
+%% of the present list. A coordinator that is in both lists remains a
+%% member of the peace cluster, so these calls still reach the leader.
+%% peace passes over a server on a node that it cannot connect to. For
+%% that reason the new list must have a coordinator of the present
+%% list. To replace every coordinator, call `change/2' several times, and
+%% wait between two calls until every node has learned the list.
+%%
+%% A removed coordinator can be stopped after every node has learned the
+%% new list. Remove it from the configuration with which its node starts
+%% the cluster.
+%%
+%% The result `{error, no_list}' means that the coordinated state has no
+%% list of the coordinators: `form/1' has not written it.
+%%
+%% A step can fail. `change/2' can then be called again with the same
+%% list: peace accepts a change to the members that the cluster already
+%% has, and the coordinated state accepts the value a second time.
+%%
+%% == Application of the configuration ==
+%%
+%% peace answers a change of the members when the leader has decided the
+%% final configuration. Another server can still have the joint
+%% configuration. A candidate that has not applied the final
+%% configuration needs a quorum of the old configuration. If the leader
+%% then loses its data, and the old configuration has lost a second
+%% member, no candidate can win an election. The simulation found this
+%% case for two replacements in a row (seed 11 of the runs with changes of
+%% the coordinators).
+%%
+%% `change/2' and `replace/2' therefore return `ok' only after every
+%% coordinator of the list has applied the configuration:
+%%
+%% <ol>
+%% <li>The functions read the commit index of the leader that answered,
+%%   with `peace:overview/1'. That index is at least the index of the
+%%   final configuration.</li>
+%% <li>The functions wait until `peace:overview/1' of every coordinator of
+%%   the list reports a commit index of at least that index.</li>
+%% </ol>
+%%
+%% A coordinator that does not run blocks the wait. The result is then
+%% `{error, {not_applied, Coordinators}}', which names the coordinators
+%% that have not applied the configuration. Call the function again with
+%% the same arguments when they run.
+%%
+%% Do not change or replace a coordinator again, and do not stop a removed
+%% coordinator, before the function has returned `ok'.
+%%
+%% == Replacement of a coordinator ==
+%%
+%% A coordinator whose directory is lost is a new server at the same
+%% address. It does not become a member of the cluster by its start.
+%% `replace/2' puts it in the place of the earlier server, with
+%% `peace:replace_member/3'. The list of the coordinators does not
+%% change. `replace/2' then waits until every coordinator of the list has
+%% applied the configuration, as `change/2' does.
+%%
 %% == Limitations ==
 %%
 %% <ul>
-%% <li>A coordinator whose directory is lost is a new server. It does not
-%%   become a member of the cluster by its start. peace replaces a member
-%%   with `peace:replace_member/3'. This module has no function for
-%%   it.</li>
-%% <li>The module has no function that changes the coordinators of a
-%%   cluster.</li>
+%% <li>A node learns the new list only from a read of the coordinated
+%%   state. A node that does not run the cluster during a change starts it
+%%   with the list of its configuration. The coordinator of the node, if
+%%   it has one, is the first server of that list. A node without a
+%%   coordinator reaches the cluster after its start only if its list has
+%%   a member, or a server that names the leader.</li>
+%% <li>The configuration with which a node starts the cluster does not
+%%   change. On a node without a coordinator, keep a coordinator that
+%%   stays a member in the configuration after a change.</li>
+%% <li>`peace:overview/1' has a time limit of 5 s that the caller cannot
+%%   set. A call of `change/3' or `replace/3' can therefore last up to 5 s
+%%   longer than its `Timeout'.</li>
+%% <li>peace documents `peace:overview/1' as a function for people and
+%%   for tests. The wait depends on its key `commit_index'.</li>
 %% </ul>
 -module(redwall_coordinator).
 
+-include("redwall_eta.hrl").
+
 -export([start_link/1, config/1, form/1, form/2]).
+-export([change/2, change/3, replace/2, replace/3]).
 -export_type([options/0]).
 
 -type options() :: #{
@@ -104,16 +199,171 @@ form(Coordinators) ->
     form(Coordinators, 5000).
 
 %% @doc Forms the peace cluster of the coordinators, with majority
-%% quorums. Every coordinator must run. The function returns `ok' when
-%% every coordinator has stored the configuration. It can be called again
-%% after an error.
+%% quorums, and writes the list of the coordinators to the coordinated
+%% state. Every coordinator must run. The function returns `ok' when every
+%% coordinator has stored the configuration and the coordinated state has
+%% the list. It can be called again after an error.
 -spec form([peace:server_id()], timeout()) -> ok | {error, term()}.
 form(Coordinators, Timeout) ->
+    Deadline = deadline(Timeout),
     case peace:form_cluster(Coordinators, majority, Timeout) of
         {ok, _Formed, []} ->
-            ok;
+            write_list(Coordinators, 0, Coordinators, Deadline);
         {ok, _Formed, NotFormed} ->
             {error, {not_formed, NotFormed}};
         {error, Reason} ->
             {error, Reason}
     end.
+
+%% @equiv change(Servers, Coordinators, 5000)
+-spec change(redwall_cstate:servers(), [peace:server_id()]) -> ok | {error, term()}.
+change(Servers, Coordinators) ->
+    change(Servers, Coordinators, 5000).
+
+%% @doc Makes `Coordinators' the coordinators of the cluster of `Servers'.
+%% See "Change of the coordinators". The result is `ok' when the peace
+%% cluster has the new members and the coordinated state has the new
+%% list. With `Servers' of the form `{persistent_term, Key}', the function
+%% also writes the new list to the term of this node.
+-spec change(redwall_cstate:servers(), [peace:server_id()], timeout()) -> ok | {error, term()}.
+change(_Servers, [], _Timeout) ->
+    {error, no_coordinators};
+change(Servers, Coordinators, Timeout) when is_list(Coordinators) ->
+    Deadline = deadline(Timeout),
+    maybe
+        {ok, #{coordinators := {Change, Present}}} ?= redwall_cstate:read(Servers, Timeout),
+        ok ?= check_common(Present, Coordinators),
+        {ok, Leader} ?= change_members(Present, Coordinators, remaining(Deadline)),
+        {ok, Changes} ?= write_new_list(Present, Change, Coordinators, Deadline),
+        ok ?= redwall_cstate:learn(Servers, {Changes, Coordinators}),
+        await_applied(Coordinators, Leader, Deadline)
+    end.
+
+%% @equiv replace(Servers, Coordinator, 5000)
+-spec replace(redwall_cstate:servers(), peace:server_id()) -> ok | {error, term()}.
+replace(Servers, Coordinator) ->
+    replace(Servers, Coordinator, 5000).
+
+%% @doc Puts the coordinator that runs at the address `Coordinator' in the
+%% place of the member of the peace cluster with that address. See
+%% "Replacement of a coordinator".
+-spec replace(redwall_cstate:servers(), peace:server_id(), timeout()) -> ok | {error, term()}.
+replace(Servers, Coordinator, Timeout) ->
+    Deadline = deadline(Timeout),
+    List = redwall_cstate:server_list(Servers),
+    maybe
+        {ok, Leader} ?= replace_member(List, Coordinator, Timeout),
+        await_applied(List, Leader, Deadline)
+    end.
+
+replace_member(List, Coordinator, Timeout) ->
+    case peace:replace_member(List, Coordinator, Timeout) of
+        {ok, ok, Leader} ->
+            {ok, Leader};
+        {ok, Other, _Leader} ->
+            {error, Other};
+        {timeout, Server} ->
+            {error, {timeout, Server}};
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+%% Writes the list to the coordinated state, unless the coordinated state
+%% already has it. The result is the number of changes of the list.
+write_new_list(Coordinators, Change, Coordinators, _Deadline) ->
+    {ok, Change};
+write_new_list(_Present, Change, Coordinators, Deadline) ->
+    case write_list(Coordinators, Change, Coordinators, Deadline) of
+        ok -> {ok, Change + 1};
+        Error -> Error
+    end.
+
+%% Waits until every server of `Servers' has a commit index of at least
+%% the commit index of `Leader'. `Leader' is the server that answered the
+%% change or the replacement, so its commit index is at least the index of
+%% the final configuration. A server applies a configuration when the
+%% entry of the configuration is at or below its commit index. See
+%% "Change of the coordinators".
+await_applied(Servers, Leader, Deadline) ->
+    case peace:overview(Leader) of
+        #{commit_index := Index} -> await_index(Servers, Index, Deadline);
+        {timeout, Server} -> {error, {timeout, Server}};
+        {error, Reason} -> {error, Reason}
+    end.
+
+await_index(Servers, Index, Deadline) ->
+    case [Server || Server <- Servers, not has_index(Server, Index)] of
+        [] ->
+            ok;
+        Behind ->
+            case remaining(Deadline) > 50 of
+                true ->
+                    timer:sleep(50),
+                    await_index(Servers, Index, Deadline);
+                false ->
+                    {error, {not_applied, Behind}}
+            end
+    end.
+
+has_index(Server, Index) ->
+    case peace:overview(Server) of
+        #{commit_index := Committed} -> Committed >= Index;
+        _ -> false
+    end.
+
+check_common([], _Coordinators) ->
+    {error, no_list};
+check_common(Present, Coordinators) ->
+    case [Coordinator || Coordinator <- Coordinators, lists:member(Coordinator, Present)] of
+        [] -> {error, no_common_coordinator};
+        _Common -> ok
+    end.
+
+change_members(Present, Coordinators, Timeout) ->
+    case peace:change_members(Present, Coordinators, majority, Timeout) of
+        {ok, ok, Leader} ->
+            {ok, Leader};
+        {ok, Other, _Leader} ->
+            {error, Other};
+        {timeout, Server} ->
+            {error, {timeout, Server}};
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+%% Writes the list to the coordinated state. A cluster that has just been
+%% formed or changed can have no leader yet, so the function proposes the
+%% value again until the deadline. A reply with the number of changes
+%% `Change + 1' and the same list is the reply to an earlier proposal.
+write_list(Servers, Change, Coordinators, Deadline) ->
+    case redwall_cstate:coordinators(Servers, Change, Coordinators, remaining(Deadline)) of
+        {ok, _Changes} ->
+            ok;
+        {error, {change, Actual, Coordinators}} when Actual =:= Change + 1 ->
+            ok;
+        {error, Reason} when Reason =:= no_leader; Reason =:= leadership_lost ->
+            retry_write_list(Servers, Change, Coordinators, Deadline, Reason);
+        {error, {timeout, _Server} = Reason} ->
+            retry_write_list(Servers, Change, Coordinators, Deadline, Reason);
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+retry_write_list(Servers, Change, Coordinators, Deadline, Reason) ->
+    case remaining(Deadline) > 50 of
+        true ->
+            timer:sleep(50),
+            write_list(Servers, Change, Coordinators, Deadline);
+        false ->
+            {error, Reason}
+    end.
+
+deadline(infinity) ->
+    infinity;
+deadline(Timeout) ->
+    erlang:monotonic_time(millisecond) + Timeout.
+
+remaining(infinity) ->
+    infinity;
+remaining(Deadline) ->
+    max(0, Deadline - erlang:monotonic_time(millisecond)).

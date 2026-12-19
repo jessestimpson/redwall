@@ -21,7 +21,7 @@ set -e
 cd "$(dirname "$0")/.."
 build=_build/dst+test
 logs=_build/dst-logs
-paths="-pa $PWD/$build/lib/redwall/ebin -pa $PWD/$build/lib/redwall/dst"
+paths="-pa $PWD/$build/lib/redwall/ebin -pa $PWD/$build/lib/redwall/dst -pa $PWD/$build/lib/redwall/test"
 for dep in eta peace; do
     if [ -d "$build/checkouts/$dep" ]; then
         paths="$paths -pa $PWD/$build/checkouts/$dep/ebin"

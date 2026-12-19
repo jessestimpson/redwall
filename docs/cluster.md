@@ -50,7 +50,7 @@ Recruitment:
 4. The leader starts the process of the epoch on its worker. The process
    performs the recovery, and starts the LogServers on their workers.
 5. The leader sends the epoch and the process of the epoch to every
-   worker. `redwall_worker:db_info/0` returns them on each node with a
+   worker. `redwall_worker:db_info/1` returns them on each node with a
    worker.
 
 The leader monitors the process of the epoch and the LogServers. When
@@ -68,30 +68,120 @@ answers its requests while a read waits.
 
 ## Start
 
-A node runs redwall from the environment of the application. The
-application starts a worker and a StorageServer if the environment has
-their options.
+The redwall application starts without a cluster, and reads no
+application environment. `redwall:start_cluster(Name, Config)` starts
+the processes of the cluster `Name` on the node, with the configuration
+`Config`. `redwall:stop_cluster(Name)` stops them. A node can run the
+processes of several clusters. Two clusters share no process and no
+data. See [redwall_cluster](../src/redwall_cluster.erl).
 
-| Key of the environment | Value | Process |
+| Result of `start_cluster/2` | Meaning |
+|---|---|
+| `{ok, Pid}` | The cluster runs. `Pid` is the supervisor of the cluster |
+| `{error, {already_started, Pid}}` | The cluster runs already |
+| `{error, Reason}` | A process of the cluster did not start, for example `{missing_option, dir}` of a coordinator |
+
+`start_cluster/2` raises `{badarg, {cluster, Name}}` if `Name` is not an
+atom or `Config` is not a map. `stop_cluster/1` returns `ok`, or
+`{error, not_found}` if the cluster does not run. The stop of the
+application stops every cluster, and the application starts again
+without a cluster. An application that embeds redwall calls
+`start_cluster/2` at each start, with a configuration from its own
+settings.
+
+The configuration of one cluster has these keys. Each key is optional.
+
+| Key of the configuration | Value | Process |
 |---|---|---|
-| `worker` | The options of `redwall_worker:start_link/1`: `coordinators`, `class`, `candidate` for a candidate for the ClusterController on the node, and `name` for a node that runs the workers of several clusters | The worker of the node. With `candidate`, the worker starts the candidate, and the two processes stop together |
-| `storage` | The options of `redwall_storage:start_link/1`: `coordinators` | The StorageServer of the node |
-| `storage_engine` | `ets` (the default), or a module with the behaviour `redwall_storage_engine`. Every node of a cluster has the same value. See [The storage engine](storage-server.md#the-storage-engine) | None. The supervisor gives the value to the StorageServer of the node |
-| `coordinator` | The options of `redwall_coordinator:start_link/1`: `id` and `dir`, both required | The coordinator of the node: one server of the peace cluster with the coordinated state. The supervisor starts it before the worker and the StorageServer |
+| `coordinators` | The list of the coordinators: the servers of a peace cluster that runs `redwall_cstate:machine/0`. Required with `worker` or `storage`. See [Servers of the coordinated state](#servers-of-the-coordinated-state) | None. The supervisor gives the worker and the StorageServer the option `coordinators` |
+| `worker` | The options of `redwall_worker:start_link/1`: `class`, and `candidate` for a candidate for the ClusterController on the node. The supervisor sets the options `name` and `coordinators` | The worker of the cluster on the node. With `candidate`, the worker starts the candidate, and the two processes stop together |
+| `storage` | The options of `redwall_storage:start_link/1` | The StorageServer of the cluster on the node |
+| `storage_engine` | `ets` (the default), or a module with the behaviour `redwall_storage_engine`. Every node of a cluster has the same value. Two clusters can have two engines. See [The storage engine](storage-server.md#the-storage-engine) | None. The supervisor gives the value to the StorageServer of the cluster |
+| `coordinator` | The options of `redwall_coordinator:start_link/1`: `id` and `dir`, both required | The coordinator of the cluster on the node: one server of the peace cluster with the coordinated state. The supervisor starts it before the worker and the StorageServer |
 
-Example, in `sys.config`, for a node that runs every role:
+The application has one supervisor for each cluster that runs. The
+processes of a cluster have names that `redwall_cluster` derives from the name of the
+cluster:
+
+| Item | Name for the cluster `main` |
+|---|---|
+| Worker | `redwall_worker_main` (`redwall_cluster:worker(main)`) |
+| StorageServer | `redwall_storage_main` (`redwall_cluster:storage(main)`) |
+| Term of the coordinators | `{redwall, coordinators, main}` (`redwall_cluster:term_key(main)`) |
+| Servers of the coordinated state | `redwall_cluster:servers(main)` |
+
+The coordinators of two clusters need two ids.
+
+Example, for a node that runs every role of the cluster `main`:
 
 ```erlang
-[
-    {redwall, [
-        {worker, #{coordinators => [{c1, 'a@host'}, {c2, 'b@host'}, {c3, 'c@host'}], candidate => #{}}},
-        {storage, #{coordinators => [{c1, 'a@host'}, {c2, 'b@host'}, {c3, 'c@host'}]}}
-    ]}
-].
+{ok, _} = application:ensure_all_started(redwall),
+{ok, _} = redwall:start_cluster(main, #{
+    coordinators => [{c1, 'a@host'}, {c2, 'b@host'}, {c3, 'c@host'}],
+    worker => #{candidate => #{}},
+    storage => #{}
+}).
 ```
 
-`coordinators` are the servers of a peace cluster that runs
-`redwall_cstate:machine/0`.
+### Servers of the coordinated state
+
+A process names the coordinated state with the option `coordinators`
+(`redwall_cstate:servers()`). The option has one of three forms:
+
+| Form | Meaning |
+|---|---|
+| A list of servers of peace | The process uses this list at each call |
+| `{persistent_term, Key}` | The process reads the list from a `persistent_term` of its node at each call |
+| `{local, Server}` | A `redwall_cstate_local` process, for the simulation and the unit tests |
+
+`start_cluster/2` writes the list of the key `coordinators` to the
+`persistent_term` `redwall_cluster:term_key(Name)`, and `stop_cluster/1`
+erases the term. With the key `coordinator`, the `id` of the coordinator
+of the node is the first server of that list, also when the key
+`coordinators` does not have it. The worker and the StorageServer of the
+cluster get the form `redwall_cluster:servers(Name)` of that term. The ClusterController gives
+the same term to the processes that it recruits on other nodes, and each
+node reads the term of its own application.
+
+The coordinated state also has the list of the coordinators. A read of
+the coordinated state through a `persistent_term` writes the list of the
+coordinated state to the term when the coordinated state has a higher
+number of changes. A worker reads the coordinated state every `poll_ms`,
+so every node with a worker learns a change of the coordinators within
+that time. The term is written once for each change, because a write of a
+`persistent_term` starts a global garbage collection.
+
+A value of `coordinators` that is not a list, for example
+`{local, Server}`, is given to the worker and the StorageServer
+unchanged.
+
+peace sends a request to the servers of a list in order:
+
+| Answer of a server | Next step of peace |
+|---|---|
+| The name of the leader | peace sends the request to the leader |
+| No leader known, for example a coordinator that is not a member | peace sends the request to the next server |
+| No process with the name on a node that runs | peace sends the request to the next server |
+| This node cannot connect to the node of the server | peace does not send the request, and sends it to the next server. The attempt to connect can last up to the `net_setuptime` of `kernel` (default 7 s) |
+| The connection is lost after the request was sent | peace returns `{error, {server_down, Reason}}`. The read or the write fails |
+| No answer within the time limit | peace returns `{timeout, Server}`. The read or the write fails |
+
+A list therefore reaches the coordinated state when it has a server that
+is a member, or a server that names the leader, and no server before it
+fails with a timeout or a lost connection. The coordinated state and the configuration of
+the peace cluster are on the disk of each coordinator, so a node does
+not keep the list itself. The list of the configuration only has to lead
+the node to a member:
+
+- On a node with a coordinator, the coordinator of the node is the first
+  server. It runs before the worker and the StorageServer start, and a
+  call to it needs no connection. If it is a member, it answers or names
+  the leader.
+- On a node without a coordinator, the list of the configuration must
+  have a member, or a server that names the leader. A coordinator that
+  runs, and was removed after it applied the change, names the leader. A
+  server on a node that does not run delays each read by the attempt to
+  connect.
 
 ### Coordinators
 
@@ -101,16 +191,18 @@ starts a server of peace with the write-ahead log of peace
 (`peace_storage_wal`), and the option `dir` is required:
 
 ```erlang
-{redwall, [
-    {coordinator, #{id => {c1, 'a@host'}, dir => "/var/lib/redwall/coordinator"}},
-    {worker, #{coordinators => [{c1, 'a@host'}, {c2, 'b@host'}, {c3, 'c@host'}], candidate => #{}}}
-]}
+{ok, _} = redwall:start_cluster(main, #{
+    coordinator => #{id => {c1, 'a@host'}, dir => "/var/lib/redwall/coordinator"},
+    coordinators => [{c1, 'a@host'}, {c2, 'b@host'}, {c3, 'c@host'}],
+    worker => #{candidate => #{}}
+}).
 ```
 
-1. Start the application on each node with a coordinator.
+1. Start the cluster on each node with a coordinator.
 2. Call `redwall_coordinator:form([{c1, 'a@host'}, {c2, 'b@host'}, {c3, 'c@host'}])`
    once. peace stores the configuration of the cluster on the disk of
-   each coordinator.
+   each coordinator, and the function writes the list of the
+   coordinators to the coordinated state.
 
 - A coordinator that starts again reads its data from `dir`, and is the
   same member of the cluster as before. The second step is not repeated.
@@ -119,7 +211,70 @@ starts a server of peace with the write-ahead log of peace
   allowed.
 - A peace cluster that a caller starts with `peace:start_cluster/3` can
   still be named in `coordinators`. The tests of redwall do this with
-  the storage in memory.
+  the storage in memory. Such a cluster has no list of the coordinators
+  in the coordinated state, and `redwall_coordinator:change/2` returns
+  `{error, no_list}`.
+
+### Change of the coordinators
+
+`redwall_coordinator:change/2` replaces the list of the coordinators.
+Example: replace `c1` on `a@host` with `c4` on `d@host`.
+
+1. Start the cluster on `d@host` with the coordinator `c4` and the new
+   list in `coordinators`. The coordinator starts without a
+   configuration and waits.
+2. On a node of the cluster, call
+   `redwall_coordinator:change(redwall_cluster:servers(main), [{c2, 'b@host'}, {c3, 'c@host'}, {c4, 'd@host'}])`.
+   The function changes the members of the peace cluster with
+   `peace:change_members/4`, and writes the new list to the coordinated
+   state. It then waits until every coordinator of the new list has
+   applied the new configuration of the peace cluster.
+3. Wait for `poll_ms` of the workers. Every node with a worker then uses
+   the new list.
+4. Stop `c1`: on `a@host`, call `redwall:stop_cluster(main)`, and start
+   the cluster again with a configuration without the key
+   `coordinator`. The worker and the StorageServer of `a@host` stop and
+   start with the cluster.
+5. On a node without a coordinator, keep a coordinator that stays a
+   member in the key `coordinators` of the configuration with which the
+   node starts the cluster. The configuration need not have the whole
+   new list. The first read of the coordinated state replaces the list
+   with the list of the coordinated state.
+
+Rules of a change:
+
+- The new list must have a coordinator of the present list. Otherwise
+  the result is `{error, no_common_coordinator}`. A node that has not
+  learned the new list calls the coordinators of the present list, and a
+  coordinator that is in both lists is still a member of the peace
+  cluster. To replace every coordinator, make several changes, and wait
+  for `poll_ms` between two of them.
+- A change that fails can be made again with the same list. A change to
+  the present list changes nothing, and waits as step 2 does.
+- `change/2` returns `ok` only after every coordinator of the new list
+  has applied the new configuration. A coordinator that does not run
+  gives `{error, {not_applied, Coordinators}}`. Make no other change or
+  replacement, and do not stop a removed coordinator, before `change/2`
+  has returned `ok`. Without this wait, a loss of data of the leader
+  could leave the peace cluster without a quorum for a candidate. The
+  simulation found that case. See
+  [redwall_coordinator](../src/redwall_coordinator.erl).
+- A node that does not run the cluster during a change starts the
+  cluster with the list of its configuration. After its start, it
+  reaches the cluster only if that list leads to a member, as the table
+  in [Servers of the coordinated state](#servers-of-the-coordinated-state)
+  states. Step 5 is therefore required on a node without a coordinator.
+
+### Replacement of a coordinator
+
+A coordinator whose directory is lost starts as a new server at the same
+address. It is not a member of the peace cluster.
+`redwall_coordinator:replace(redwall_cluster:servers(main), {c1, 'a@host'})`
+puts it in the place of the earlier server, with
+`peace:replace_member/3`. The list of the coordinators does not change.
+The other coordinators must have a majority without the replaced one.
+`replace/2` returns `ok` only after every coordinator of the list has
+applied the configuration, as `change/2` does.
 
 ### Start time
 
@@ -141,20 +296,23 @@ took about 3 s.
   read of a client waits: a StorageServer follows the epoch after a
   recovery within some 10 ms. Before, it followed at its poll interval.
 
-On such a node, `redwall:open/0` returns a database:
+On such a node, `redwall:open/1` returns a database of a cluster:
 
 ```erlang
-Db = redwall:open(),
+Db = redwall:open(#{cluster => main}),
 ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, key, value) end).
 ```
 
 - The Proxy of the database is the process of the current epoch, from
-  the information that the worker of the node has.
-- The StorageServer of the database is the StorageServer of the node. A
-  read uses its ETS tables in the process of the caller.
+  the information that the worker of the cluster on the node has.
+- The StorageServers of the database are the StorageServers of the
+  cluster. A read uses the ETS tables of the StorageServer of the node
+  in the process of the caller.
+- `redwall:open/0` opens the only cluster of the node. With several
+  clusters it raises `{several_clusters, Names}`.
 - `redwall:open/1` takes the same options as before, and each option
-  replaces a default. For example, `redwall:open(#{profile => ets})`
-  uses the profile for the ETS StorageServer.
+  replaces a default. For example, `redwall:open(#{cluster => main,
+  profile => ets})` uses the profile for the ETS StorageServer.
 
 ## Status
 
@@ -164,11 +322,13 @@ FoundationDB reports the same two numbers for zones in the
 `fault_tolerance` section of its status.
 
 ```erlang
-redwall_status:status(#{
-    coordinators => [{c1, 'a@host'}, {c2, 'b@host'}, {c3, 'c@host'}],
-    min_workers => 2
-}).
+redwall_status:status(#{cluster => main, min_workers => 2}).
 ```
+
+The option `cluster` names the cluster. The default is the only cluster
+of the node. The option `coordinators` names the coordinated state in
+the place of the cluster. The status examines the coordinators of the
+list of the coordinated state.
 
 | Key of the result | Meaning |
 |---|---|

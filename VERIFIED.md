@@ -78,7 +78,7 @@ Dependencies with a `VERIFIED.md`:
 
 | Dependency | Version | Entries relied on | Used for | Treatment |
 |---|---|---|---|---|
-| [peace](https://github.com/jessestimpson/peace/blob/main/VERIFIED.md) | The commit that `rebar.lock` records. The `dst` profile of `rebar.config` fixes the same commit, for the `SIM`, `TRACE` and `PORC` runs. | `C1`, `C2`, `C3`, `K1`, `K2`, `K4`, `K5`, `D1`, `D2`, `L1`, `L2`, `L3` | The coordinated state, which is assumption `A1`. The coordinators are a peace cluster with majority quorums, the write-ahead log backend, no read leases, no sessions and no membership change. A value is proposed with `peace:propose/3` and read with `peace:consistent_query/3`. | `TLC`: assumed. `Recovery.tla` has one register with the atomic operations `LockCState` and `WriteCState`. `SIM`: replaced by one `redwall_cstate_local` process in 43 tests, and included in the 9 tests with the name `peace_`. `UNIT`: included in the tests of the coordinated state, the coordinator and the recovery, and replaced in others. |
+| [peace](https://github.com/jessestimpson/peace/blob/main/VERIFIED.md) | The commit that `rebar.lock` records. The `dst` profile of `rebar.config` fixes the same commit, for the `SIM`, `TRACE` and `PORC` runs. | `C1`, `C2`, `C3`, `K1`, `K2`, `K4`, `K5`, `D1`, `D2`, `L1`, `L2`, `L3`, `M1`, `M3`, `M4`, `I1`, `I2` | The coordinated state, which is assumption `A1`. The coordinators are a peace cluster with majority quorums, the write-ahead log backend, no read leases and no sessions. A value is proposed with `peace:propose/3` and read with `peace:consistent_query/3`. `redwall_coordinator:change/2` changes the members with `peace:change_members/4`, and `redwall_coordinator:replace/2` replaces a member with `peace:replace_member/3`. Both then wait until every coordinator has a commit index at or above the commit index of the leader, which they read with `peace:overview/1`. | `TLC`: assumed. `Recovery.tla` has one register with the atomic operations `LockCState` and `WriteCState`. `SIM`: replaced by one `redwall_cstate_local` process in 44 tests, and included in the 11 tests with the name `peace_` and in the 3 tests of the planted defects `no_list_write`, `fixed_coordinators` and `no_apply_wait`. `UNIT`: included in the tests of the coordinated state, the coordinator and the recovery, and replaced in others. |
 
 Comparison of the use with the bounds of the entries relied on:
 
@@ -90,13 +90,38 @@ Comparison of the use with the bounds of the entries relied on:
   coordinated state is a compare-and-set, and a value that is applied a
   second time for the same owner gives the same reply and does not change
   the state. No check of redwall plants a second application of a value.
-- redwall has no function that replaces a coordinator or changes the
-  coordinators. The entries of peace about membership change and member
-  identity are not relied on.
+- `redwall_coordinator:change/2` changes the members of the peace
+  cluster with majority quorums. `M1` covers 1 change between 2
+  configurations of 3 acceptors in a model. `M3` and `M4` cover changes
+  in the code.
+- `redwall_coordinator:replace/2` asks for a replacement as an operator,
+  with `peace:replace_member/3`. The `VERIFIED.md` of peace lists this
+  form of replacement under "Not verified": the model `Replace.tla` does
+  not contain a replacement without a challenge. `I1` and `I2` cover the
+  replacement that a server asks for itself. `P4` and `P5` test this form
+  in the simulation of redwall.
+- peace answers a change of the members when the leader has decided the
+  final configuration. The other servers can still have the joint
+  configuration. The simulation of redwall found that a second loss of
+  data at that time leaves the cluster without a quorum for a candidate.
+  `change/2` and `replace/2` therefore wait until every coordinator has
+  applied the configuration. The wait uses the key `commit_index` of
+  `peace:overview/1`, which peace documents as a function for people and
+  for tests. No entry of peace covers `peace:overview/1`.
 - peace states that its assumption about stored state does not hold for
   a loss of power on macOS: Erlang/OTP 25 and later sync a file there
   with a call that does not wait for the disk. The coordinated state of
   redwall on a peace cluster has the same limit on macOS.
+- peace sends a request to the servers of a list in order. peace sends
+  the request to the next server after `{not_leader, undefined}`, after
+  `noproc`, and when the caller cannot connect to the node of a server.
+  Versions of peace before commit `2cdddf0` returned
+  `{error, {server_down, {nodedown, Node}}}` for a server on a node that
+  does not run, and every read and write through a list with that server
+  first failed. redwall relies on this behaviour: the coordinators of a
+  list stay reachable when the node of the first coordinator does not
+  run. No entry of peace covers it. `U8` tests a read through such a
+  list, on one Erlang node without distribution.
 - No check supports the statement that the entries relied on provide
   assumption `A1`. The 9 `SIM` tests with a peace cluster test redwall and
   peace together. See `P1` to `P3`.
@@ -107,7 +132,7 @@ behaviour assumed.
 | Dependency | Version | Used for | Behaviour assumed |
 |---|---|---|---|
 | Erlang/OTP: the emulator, `kernel` and `stdlib`, with ETS | 28.3 in GitHub Actions | Processes, distribution, ETS tables and timers | A message between two processes is not altered. An ETS table returns the objects that were written to it. |
-| [eta](https://github.com/jessestimpson/eta) | The commit that the `dst` profile of `rebar.config` fixes. `rebar.lock` does not hold the dependencies of a profile. | `SIM` | A run is determined by its seed. The simulated network, clock and disk produce only faults that a real system can produce. |
+| [eta](https://github.com/jessestimpson/eta) | The commit that the `dst` profile of `rebar.config` fixes. `rebar.lock` does not hold the dependencies of a profile. | `SIM` | A run is determined by its seed. The simulated network, clock and disk produce only faults that a real system can produce. One difference is known: eta answers a call to a node that the simulation killed with `noproc`, and real distribution answers with `{nodedown, Node}`. See "Not verified". |
 | TLC | The jar in `formal/vendor` | `TLC` | TLC visits every reachable state of a model and reports every violation, except for a state that a fingerprint collision hides. |
 | EUnit | The version in Erlang/OTP | `UNIT`, and the runner of `SIM` | A test that fails is reported as failed. |
 | [Porcupine](https://github.com/anishathalye/porcupine), with Go | 1.3.1, in `dst/porcupine/go.mod`. Go 1.19 in the last recorded run. | `PORC` | Porcupine reports a history as legal only if the model of [dst/porcupine/main.go](dst/porcupine/main.go) has an order of the operations that explains the history. |
@@ -229,26 +254,39 @@ The model is `Watch.tla`. The config has 1 key, 1 watch, 1 StorageServer,
 | `P2` | `coordinators_agree`. No two servers have two states of the coordinated state for one index of the log of peace. | `SIM` | The same. The invariant has not failed in a run, also not with a planted defect. |
 | `P3` | `E1` to `E3` hold on a peace cluster. | `SIM` | The 200 runs with ClusterControllers of `P1`. |
 
+| `P4` | In runs with changes and replacements of the coordinators, the invariants of `P1` and `P2` hold, and `E1` to `E3` hold at the end of each run. | `SIM` | 150 runs: the 100 runs of `peace_coordinator_changes_test_` and the 50 runs of `peace_second_cluster_test_`, 80 operations each, with kills, partitions, lost and delayed messages. A peace cluster of 3 servers, with one change or replacement at a time. |
+| `P5` | At the end of each run with changes of the coordinators: no change or replacement still runs (`coordinator_change_done`). After each change, the leader of the peace cluster reported the new list as its members (`coordinator_members`). The coordinated state has the list of the last change (`coordinator_list`). The `persistent_term` of each worker node that runs has the list and the number of changes of the coordinated state (`coordinators_learned`). | `SIM` | The runs of `P4`, for at most 20,000 steps after the last operation. |
+
+### Two clusters on the same nodes: the code
+
+| Id | Property | Method | Bound |
+|---|---|---|---|
+| `B1` | When a second cluster runs on the worker nodes of the first cluster, the invariants of every run and `E1` hold for the first cluster. A read of the second cluster returns no value of the first cluster (`isolation`), and a read of the first cluster returns no value of the second cluster (`read_value`). No two acknowledged increments of the second cluster read the same value of its counter (`b_serial`). | `SIM` | 150 runs: the 100 runs of `second_cluster_test_` with the `redwall_cstate_local` process, and the 50 runs of `peace_second_cluster_test_`, in which the first cluster has a peace cluster and changes of the coordinators. 80 operations each, with kills of worker nodes, partitions, lost and delayed messages. The second cluster has the engine `redwall_storage_test_engine`. |
+| `B2` | At the end of each run with two clusters, `E2` and `E3` hold for the first cluster. A final transaction of the second cluster commits (`b_live`), and its counter is at least the number of acknowledged increments and above every value that one of them read (`b_counter`). | `SIM` | The runs of `B1`, for at most 20,000 steps after the last operation. |
+
 ### Simulation harness
 
 | Id | Property | Method | Bound |
 |---|---|---|---|
-| `N1` | The same seed gives the same trace, the trace replays, and the audit of eta reports nothing. | `SIM` | 94 seeds in 7 tests, 3 runs each: 20 seeds of the basic runs, 18 with ClusterControllers, 12 with a peace cluster, 12 with the pop, 12 with watches, 12 with mixed keys and 8 with clears of the keys of the watches and with late watches. |
+| `N1` | The same seed gives the same trace, the trace replays, and the audit of eta reports nothing. | `SIM` | 106 seeds in 7 tests, 3 runs each: 20 seeds of the basic runs, 24 with ClusterControllers, of which 6 with two clusters, 18 with a peace cluster, of which 6 with changes of the coordinators, 12 with the pop, 12 with watches, 12 with mixed keys and 8 with clears of the keys of the watches and with late watches. |
 
 ### Other unit tests
 
 | Id | Property | Method | Bound |
 |---|---|---|---|
-| `U1` | The application starts, and `redwall:open/0` returns a database, on two Erlang nodes. | `UNIT` | Two tests in `test/redwall_nodes_tests.erl`. No test cuts the connection between the two nodes. |
+| `U1` | On one Erlang node, the application starts without a cluster, and `redwall:open/0` raises `no_cluster`. `redwall:start_cluster/2` starts a cluster, a second call returns `{error, {already_started, Pid}}`, and `redwall:open/0` returns a database of that cluster. The database writes and reads before and after the stop of the process of an epoch. `redwall:stop_cluster/1` stops the worker, the candidate and the StorageServer of the cluster, and a second call returns `{error, not_found}`. The cluster starts again after the stop, and the stop of the application stops it. A coordinator that `start_cluster/2` starts keeps the coordinated state over a stop of the cluster and a stop of the application. On two Erlang nodes, a database with the Proxy of one node and the StorageServers of both nodes writes and reads on both nodes, and the worker of each node receives the same information about the database from the ClusterController. | `UNIT` | `application_test_` in `test/redwall_cluster_controller_tests.erl` and `application_test_` in `test/redwall_coordinator_tests.erl` on one node. `two_nodes_test_` and `controller_test_` in `test/redwall_nodes_tests.erl` on two nodes: these tests start the application without a cluster and start the roles with their own functions. No test cuts the connection between the two nodes. |
 | `U2` | One LogServer keeps the order of the LSNs, the Known Committed Version, repeated records and the lock. | `UNIT` | |
 | `U3` | The Proxy handles commits in sequence, 50 commits at the same time, a recovery after commits, a LogServer down and the Sequencer down. | `UNIT` | |
 | `U4` | `redwall_status:status/1` reports the epoch, the ClusterController, the storage engine, the counts of coordinators, LogServers, workers and StorageServers, and these problems: no coordinated state, a coordinator down, no epoch, no ClusterController, too few workers, a StorageServer down and a LogServer down. With 2 nodes, the fault tolerance in nodes follows from the replication degree, the StorageServers and `min_workers`. | `UNIT` | Two tests in `test/redwall_status_tests.erl`: one Erlang node, and two Erlang nodes on one computer. No test has the problems `epoch_not_recruited`, `storage_copying` or `storage_behind`, and no test has more than 2 nodes. The test `engine` of `test/redwall_storage_tests.erl` has the problem `storage_engines_differ`. |
-| `U5` | The second application of a value of the coordinated state gives the same reply. It does not change the state for the values `lock`, `write`, `elect`, `storage` and `forget_storage`. For the value `reset`, it raises the generation again and changes nothing else. | `UNIT` | `values_are_idempotent_test`, `elect_is_compare_and_set_test` and `second_application_test` in `test/redwall_cstate_tests.erl`, on the function `redwall_cstate:apply/3`. |
+| `U5` | The second application of a value of the coordinated state gives the same reply. It does not change the state for the values `lock`, `write`, `elect`, `storage`, `forget_storage` and `coordinators`. For the value `reset`, it raises the generation again and changes nothing else. | `UNIT` | `values_are_idempotent_test`, `elect_is_compare_and_set_test`, `coordinators_is_compare_and_set_test` and `second_application_test` in `test/redwall_cstate_tests.erl`, on the function `redwall_cstate:apply/3`. |
+| `U6` | `redwall_coordinator:change/2` changes the coordinators from c1, c2 and c3 to c2, c3 and c4. After the change, the peace cluster has the new members, the coordinated state has the new list, and the `persistent_term` of the caller has the new list. The term of another process learns the list with its next read, and a lower number of changes does not replace a higher one. A process that names c1, c2 and c3 reads the coordinated state while c1 runs and after c1 stops. A list without a coordinator of the present list is refused. A second call with the same list changes nothing. A call after a change that stopped between the change of the members of peace and the write of the list completes the change. `redwall_coordinator:replace/2` makes a coordinator that lost its directory a member again. | `UNIT` | `change_test_` in `test/redwall_coordinator_tests.erl` and `learn_test` in `test/redwall_cstate_tests.erl`: two changes, 3 to 3 coordinators and 3 to 2 coordinators, on a peace cluster of 3 servers on one Erlang node, without faults. The reads of the test are repeated until they succeed. |
+| `U7` | The application starts two clusters on one node, `a` with the engine `ets` and `b` with `redwall_storage_test_engine`. Each cluster has its worker and StorageServer under the names of `redwall_cluster`. A write to one cluster is not visible in the other. `redwall_status:status/1` reports the engine and the durability of each cluster. A recovery of one cluster does not change the epoch of the other. `redwall:open/0` raises `{several_clusters, [a, b]}`. After `redwall:stop_cluster(a)`, cluster `b` keeps its epoch and its data, and `redwall:open/0` opens cluster `b`. | `UNIT` | `two_clusters_test_` in `test/redwall_cluster_controller_tests.erl`: one Erlang node, each cluster with a `redwall_cstate_local` process as its coordinated state. |
+| `U8` | `redwall:start_cluster/2` puts the `id` of the key `coordinator` first in the list of the coordinators, also when the key `coordinators` does not have it. With the list `[Down]`, where `Down` is a server on a node that does not run, the list of the node is `[Id, Down]`, and a read of the coordinated state succeeds and replaces the list with the list of the coordinated state. A read through `[Down, Id]` succeeds, and a read through `[Down]` returns `{error, nodedown}`. | `UNIT` | `local_coordinator_test_` in `test/redwall_coordinator_tests.erl`: one Erlang node, a peace cluster of 1 server. The test fails when `start_cluster/2` does not add the coordinator of the node. |
 
 ## Simulation runs
 
 The entries with the method `SIM` and the bound "every run" refer to the
-43 tests of [dst/redwall_dst_tests.erl](dst/redwall_dst_tests.erl) without
+46 tests of [dst/redwall_dst_tests.erl](dst/redwall_dst_tests.erl) without
 a planted defect.
 
 | Runs | Seeds |
@@ -264,8 +302,10 @@ a planted defect.
 | Mixed keys: no faults, and faults | 40 and 70 |
 | Mixed keys: ClusterControllers with faults, the pop with kills of StorageServers, and a peace cluster with faults | 40, 30 and 30 |
 | A peace cluster: no faults, faults, and ClusterControllers | 50, 200 and 200 |
+| A peace cluster, ClusterControllers and changes of the coordinators | 100 |
+| ClusterControllers and two clusters: with the `redwall_cstate_local` process, and with a peace cluster and changes of the coordinators | 100 and 50 |
 | Preemption points (`G4`): ClusterControllers with faults, and the pop with kills of StorageServers | 80 and 80 |
-| Determinism | 97 |
+| Determinism | 109 |
 
 A sweep of 24,900 further seeds on 2026-12-14 found no violation after
 the change of `recovered/3`. The sweep is a single run, and the entries
@@ -289,7 +329,7 @@ Every run has:
 |---|---|---|
 | `TLC` | Configs with a planted bug. Each config produces a counterexample. | 13: 7 of Recovery, 3 of Resolver, 3 of Watch |
 | `TLC` | Reachability configs. Each config reaches a state that the properties depend on. | 16 |
-| `SIM` | Planted defects in the code or in the harness. Each one is found by an invariant or by a check at the end of a run. `watch_no_trigger` and `watch_no_verify` are also found in the runs with clears, and `watch_no_trigger` in the runs of `H6`. `row_before_history` is found only in a run with preemption points: at seed 25 of the runs with the pop of `G4`, and in none of the 60 runs of seeds 1 to 60 without the option. | 28 |
+| `SIM` | Planted defects in the code or in the harness. Each one is found by an invariant or by a check at the end of a run. `watch_no_trigger` and `watch_no_verify` are also found in the runs with clears, and `watch_no_trigger` in the runs of `H6`. `row_before_history` is found only in a run with preemption points: at seed 25 of the runs with the pop of `G4`, and in none of the 60 runs of seeds 1 to 60 without the option. | 32 |
 | `SIM` | Defects that were planted in the source on 2026-11-23 and are not in the repository | 6 |
 | `PORC` | Planted defects of the simulation whose history Porcupine rejects: `no_check`, `no_range_check`, `no_batch_check`, `no_write_range`, `no_equal_keys`, `no_confirm`, `no_report`, `no_clear` and `no_copy_rows`. For each one, Porcupine accepts the history of the same seed without the defect. Porcupine rejects `no_copy_rows` at seed 10, where no invariant of the simulation is violated. | 9 |
 | `TRACE` | Planted defects of the simulation whose trace TLC rejects: `ack_replicas`, `no_cas`, `no_report`, `no_push_order`, `no_copy`, `no_confirm` and `no_rollback`. For each one, TLC accepts the trace of the same seed without the defect. TLC rejects `ack_replicas` and `no_confirm` at seed 1, where no invariant of the simulation is violated. | 7 |
@@ -297,6 +337,14 @@ Every run has:
 Entries without a planted defect that is specific to them:
 
 - `P2`. No planted defect violates `coordinators_agree`.
+- `P5`. The planted defects `no_list_write` and `fixed_coordinators` are
+  found by `coordinator_list` and `coordinators_learned`. No planted
+  defect is recorded for `coordinator_change_done` or
+  `coordinator_members`. The planted defect `no_apply_wait` is found by
+  `epoch` of `E3`.
+- `B1` and `B2`. The planted defect `wrong_cluster` is found by
+  `isolation`. No planted defect is recorded for `b_serial`, `b_live` or
+  `b_counter`.
 - `K2`, `K3`, `K4` and `K8`. No planted defect is recorded as found by
   `unique_versions`, `no_loss`, `body_available` or `popped_stored`.
 - `C2`, `C3`, `X4` and `H2`. The planted defects of `mapped_range_agrees`
@@ -374,8 +422,29 @@ Entries without a planted defect that is specific to them:
   `test/redwall_storage_tests.erl`, runs a StorageServer with an engine
   of the test. No simulation test and no model has another engine, and
   no check covers an engine that keeps data after a stop.
-- **The replacement of a coordinator whose data is lost, and a change of
-  the coordinators.** redwall has no function for them.
+- **A change or a replacement of the coordinators outside the bounds of
+  `U6`, `P4` and `P5`.** The simulation changes or replaces one
+  coordinator at a time, in a peace cluster of 3 servers. No check
+  covers a change of the number of coordinators under faults, a change
+  in which no coordinator of the present list remains a member, two
+  changes at the same time, or two processes that learn two changes at
+  the same time. In the simulation, a worker node that starts after a
+  change reads the new list from the configuration that the harness
+  writes.
+- **The coordinated state when a coordinator is on a node that does not
+  run, in real distribution.** peace connects to the node of a server
+  before a request, and eta answers that attempt for a
+  node that the simulation killed with `false`, as real distribution
+  does. No check runs redwall on real Erlang nodes of which one does not
+  run, and no check covers a connection that is lost after a request was
+  sent.
+- **Two clusters outside the bounds of `U7`, `B1` and `B2`.** The
+  simulation runs a second cluster only with ClusterControllers, with a
+  `redwall_cstate_local` process as its coordinated state, and with the
+  engine `redwall_storage_test_engine`, which calls the engine `ets`. No
+  check covers two clusters that both have a peace cluster, two clusters
+  on real Erlang nodes, or a storage engine that keeps its data on a
+  disk.
 - **A value of the coordinated state that is applied twice, in the
   simulation or on a peace cluster.** `U5` covers the function
   `redwall_cstate:apply/3`. No simulation run and no test with a peace
@@ -439,9 +508,9 @@ Entries without a planted defect that is specific to them:
 | Method | Command | Time | Runs in GitHub Actions | Last recorded run |
 |---|---|---|---|---|
 | `UNIT` | `make test` | 40 seconds | Yes, on each push | |
-| `SIM` | `make dst` | about 6 minutes | Yes, on each push | |
-| `TRACE` | `make trace`. The command needs Java. | 6 minutes | No | 2026-11-27: 11 tests passed in 6 min 1 s, with eta at the commit of the preemption points. 2026-12-12: 11 tests passed in 10 min 44 s, after the rewrite of `src/` for readability, with eta at commit `bb5d06f`. 2026-12-13: 11 tests passed in 5 min 58 s, with eta at commit `0639c52` and peace at commit `88f1d18`. 2026-12-14: 11 tests passed in 6 min 3 s, after the change of `recovered/3` of the ClusterController. |
-| `PORC` | `make porcupine`. The command needs Go. | 3 to 7 minutes | No | 2026-11-26: 17 tests passed in 6 min 26 s, at the same time as `make dst`. 14 of them passed in 2 min 36 s alone on the same day. 17 tests passed in 3 min 35 s after the change of the published state of `redwall_epoch` and `redwall_storage`. 2026-11-27: 17 tests passed in 3 min 37 s, with eta at the commit of the preemption points. 2026-12-12: 17 tests passed in 4 min 8 s, after the rewrite of `src/` for readability, with eta at commit `bb5d06f`. 2026-12-13: 17 tests passed in 3 min 36 s, with eta at commit `0639c52` and peace at commit `88f1d18`. 2026-12-14: 17 tests passed in 3 min 45 s, after the change of `recovered/3` of the ClusterController. |
+| `SIM` | `make dst` | about 8 minutes | Yes, on each push | |
+| `TRACE` | `make trace`. The command needs Java. | 6 minutes | No | 2026-12-18: 11 tests passed in 6 min 3 s, with peace at commit `2cdddf0`. |
+| `PORC` | `make porcupine`. The command needs Go. | 3 to 7 minutes | No | 2026-12-18: 17 tests passed in 3 min 40 s, with peace at commit `2cdddf0`. |
 | `TLC`, quick configs | `make tlc` | about 6 minutes | Yes, on each change in `formal/` | 2026-11-22 for Recovery and Resolver, 2026-11-24 for Watch |
 | `TLC`, Recovery with 3 epochs | `make tlc-long` | about 4 hours | On a manual start | Commit `1b56582` of 2026-11-22. `Recovery.tla` has changed only in comments since that commit. |
 

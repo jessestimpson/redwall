@@ -109,12 +109,11 @@
   the database. They read the process of each LogServer from the
   coordinated state.
 - The client does not find the Proxy from the coordinators.
-  `redwall:open/0` works on a node with a worker and a StorageServer of
-  the application. On another node, a caller names the Proxy and the
-  StorageServers.
-- `redwall:open/0` reads the StorageServer of the node once. A database
-  from before a new start of the StorageServer has the process of the
-  earlier one.
+  `redwall:open/1` with the option `cluster` works on a node with a
+  worker of that cluster. On another node, a caller names the Proxy and
+  the StorageServers.
+- `redwall:open/0` works only on a node with one cluster. With several
+  clusters it raises `{several_clusters, Names}`.
 - The worker and the candidate for the ClusterController of a node are
   two linked processes. They are not one process, because each of them
   is simpler alone: a worker lives as long as its node, and a candidate
@@ -124,8 +123,42 @@
 - The application starts the coordinator of a node, and does not form
   the peace cluster. A caller forms it once with
   `redwall_coordinator:form/1`.
-- redwall has no function that replaces a coordinator whose directory
-  is lost, and none that changes the coordinators of a cluster.
+- A change of the coordinators needs a new list with a coordinator of
+  the present list. To replace every coordinator, an operator makes
+  several changes.
+- A node learns a new list of the coordinators only from a read of the
+  coordinated state. A node that does not run the cluster during a
+  change starts it with the list of its configuration. On a node without
+  a coordinator, that list must have a member, or a server that names
+  the leader. An operator keeps a coordinator that stays a member in
+  that list.
+- peace connects to the node of each server of a list before it sends a
+  request. A server on a node that does not run delays a read or a write
+  of the coordinated state by up to the `net_setuptime` of `kernel`
+  (default 7 s), and the time limit of the read or the write does not
+  limit that delay. This needs peace at commit `2cdddf0` or later.
+- No function stops only the coordinator of a cluster on a node. An
+  operator who removes a coordinator stops the cluster on its node and
+  starts it again without the key `coordinator`, and the worker and the
+  StorageServer of the node stop and start with it.
+- The application starts without a cluster. An application that embeds
+  redwall calls `redwall:start_cluster/2` after each start of redwall.
+- `redwall_coordinator:change/2` and `redwall_coordinator:replace/2`
+  wait until every coordinator of the list has applied the
+  configuration. A coordinator that does not run blocks the wait, and
+  the result is then `{error, {not_applied, Coordinators}}`.
+- The wait of `change/2` and `replace/2` reads the commit index from
+  `peace:overview/1`, which peace documents as a function for people
+  and for tests. Its time limit is 5 s and cannot be set.
+- The simulation changes and replaces coordinators one at a time, in a
+  peace cluster of 3 servers. No simulation test changes the number of
+  coordinators.
+- The coordinators of two clusters on one node are two servers of peace
+  with two ids. The clusters share no coordinator.
+- The simulation runs two clusters on the same nodes only with
+  ClusterControllers, and with a `redwall_cstate_local` process as the
+  coordinated state of the second cluster. The second engine of the
+  simulation, `redwall_storage_test_engine`, calls the engine `ets`.
 - The recovery waits up to `lock_timeout_ms` (default 1,000 ms) for an old
   LogServer that does not answer.
 - The tests of the recovery stop LogServers between steps. No test stops a

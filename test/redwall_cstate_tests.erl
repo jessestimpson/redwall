@@ -18,10 +18,10 @@ apply_all(Values) ->
 %% system of epoch 1.
 first_epoch_test() ->
     S0 = redwall_cstate:init([]),
-    ?assertEqual(#{count => 0, owner => undefined, current => undefined, old => [], controller => {0, undefined}, storages => #{}, generation => 0}, S0),
+    ?assertEqual(#{count => 0, owner => undefined, current => undefined, old => [], controller => {0, undefined}, storages => #{}, generation => 0, coordinators => {0, []}}, S0),
     {S1, {ok, 1, S1}} = redwall_cstate:apply(?META, {lock, 0, a}, S0),
     {S2, ok} = redwall_cstate:apply(?META, {write, 1, a, logs(1), undefined}, S1),
-    ?assertEqual(#{count => 1, owner => a, current => logs(1), old => [], controller => {0, undefined}, storages => #{}, generation => 0}, S2).
+    ?assertEqual(#{count => 1, owner => a, current => logs(1), old => [], controller => {0, undefined}, storages => #{}, generation => 0, coordinators => {0, []}}, S2).
 
 %% A recovery ends the previous epoch at the Recovery Version.
 recovery_test() ->
@@ -32,7 +32,7 @@ recovery_test() ->
         {write, 2, b, logs(2), 7}
     ]),
     ?assertEqual(
-        #{count => 2, owner => b, current => logs(2), old => [(logs(1))#{end_version => 7}], controller => {0, undefined}, storages => #{}, generation => 0},
+        #{count => 2, owner => b, current => logs(2), old => [(logs(1))#{end_version => 7}], controller => {0, undefined}, storages => #{}, generation => 0, coordinators => {0, []}},
         S
     ).
 
@@ -69,9 +69,9 @@ values_are_idempotent_test() ->
     ?assertEqual({S2, ok}, redwall_cstate:apply(?META, {write, 2, b, logs(2), 7}, S2)).
 
 %% The second application of every value, in a state with a log system, a
-%% ClusterController and a StorageServer. The values `lock', `write',
-%% `elect', `storage' and `forget_storage' give the same reply and do not
-%% change the state. The value `reset' gives the same reply and raises the
+%% ClusterController, a StorageServer and a list of the coordinators. The
+%% values `lock', `write', `elect', `storage', `forget_storage' and
+%% `coordinators' give the same reply and do not change the state. The value `reset' gives the same reply and raises the
 %% generation again, and changes nothing else.
 second_application_test() ->
     Controller = self(),
@@ -80,6 +80,7 @@ second_application_test() ->
         {write, 1, a, logs(1), undefined},
         {elect, 0, Controller},
         {storage, node(), Controller},
+        {coordinators, 0, [{c1, node()}]},
         {lock, 1, b},
         {write, 2, b, logs(2), 7}
     ],
@@ -134,7 +135,7 @@ cluster_test_() ->
                 ?assertEqual({error, {count, 3}}, redwall_cstate:write(Ids, 2, b, logs(2), 7)),
                 ok = redwall_cstate:write(Ids, 3, c, logs(3), 5),
                 ?assertEqual(
-                    {ok, #{count => 3, owner => c, current => logs(3), old => [(logs(1))#{end_version => 5}], controller => {0, undefined}, storages => #{}, generation => 0}},
+                    {ok, #{count => 3, owner => c, current => logs(3), old => [(logs(1))#{end_version => 5}], controller => {0, undefined}, storages => #{}, generation => 0, coordinators => {0, []}}},
                     redwall_cstate:read(Ids)
                 )
             end}
@@ -165,3 +166,40 @@ elect_is_compare_and_set_test() ->
     ?assertEqual({S1, {ok, 1}}, redwall_cstate:apply(?META, {elect, 0, A}, S1)),
     {S2, {ok, 2}} = redwall_cstate:apply(?META, {elect, 1, B}, S1),
     ?assertMatch(#{controller := {2, B}}, S2).
+
+%% The value `coordinators' is a compare-and-set on the number of changes,
+%% and does not change the recovery count.
+coordinators_is_compare_and_set_test() ->
+    Old = [{c1, n1}, {c2, n2}, {c3, n3}],
+    New = [{c2, n2}, {c3, n3}, {c4, n4}],
+    S0 = redwall_cstate:init([]),
+    ?assertMatch(#{coordinators := {0, []}}, S0),
+    {S1, {ok, 1}} = redwall_cstate:apply(?META, {coordinators, 0, Old}, S0),
+    ?assertMatch(#{coordinators := {1, Old}, count := 0}, S1),
+    %% A second proposal with the same number and another list.
+    ?assertEqual({S1, {error, {change, 1, Old}}}, redwall_cstate:apply(?META, {coordinators, 0, New}, S1)),
+    ?assertEqual({S1, {error, {change, 1, Old}}}, redwall_cstate:apply(?META, {coordinators, 2, New}, S1)),
+    {S2, {ok, 2}} = redwall_cstate:apply(?META, {coordinators, 1, New}, S1),
+    ?assertMatch(#{coordinators := {2, New}}, S2),
+    %% An empty list is not a list of coordinators.
+    ?assertEqual({S2, {error, badarg}}, redwall_cstate:apply(?META, {coordinators, 2, []}, S2)).
+
+%% A read through a `persistent_term' writes a list of the coordinated state
+%% with a higher number of changes to the term, and no other list.
+learn_test() ->
+    Key = {?MODULE, erlang:unique_integer()},
+    Servers = {persistent_term, Key},
+    Old = [{c1, n1}],
+    New = [{c2, n2}],
+    ok = redwall_cstate:put_servers(Key, Old),
+    ?assertEqual(Old, redwall_cstate:server_list(Servers)),
+    ok = redwall_cstate:learn(Servers, {0, New}),
+    ?assertEqual({0, Old}, persistent_term:get(Key)),
+    ok = redwall_cstate:learn(Servers, {2, New}),
+    ?assertEqual({2, New}, persistent_term:get(Key)),
+    ok = redwall_cstate:learn(Servers, {1, Old}),
+    ?assertEqual({2, New}, persistent_term:get(Key)),
+    %% The empty list of a coordinated state that has no list.
+    ok = redwall_cstate:learn(Servers, {3, []}),
+    ?assertEqual({2, New}, persistent_term:get(Key)),
+    true = persistent_term:erase(Key).

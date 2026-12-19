@@ -338,6 +338,7 @@
 %% `get/1' of this module is `erlfdb:get/1', the result of a future.
 -compile({no_auto_import, [get/1]}).
 
+-export([start_cluster/2, stop_cluster/1]).
 -export([open/0, open/1, profile/1, create_transaction/1, transactional/2, snapshot/1]).
 -export([get/2, get_range/3, get_range/4, get_key/2, select/4, select/5]).
 -export([set/3, clear/2, clear_range/3]).
@@ -379,6 +380,9 @@
     | fun(() -> gen_server:server_ref() | [gen_server:server_ref()] | undefined).
 
 -type servers() :: #{
+    %% The name of a cluster of the application on this node, in the
+    %% place of `proxy' and `storage'. See `redwall_cluster'.
+    cluster => redwall_cluster:name(),
     proxy => server(),
     storage => storage(),
     direct => boolean(),
@@ -414,14 +418,41 @@
 
 -define(UNSUPPORTED_OPERATION, 2108).
 
+%% @doc Starts the processes of the cluster `Name' on this node, with the
+%% configuration `Config' (`redwall_cluster:config()'). The redwall
+%% application must run. The keys of `Config' are in "Start" in
+%% `docs/cluster.md'. A list in the key `coordinators' is written to the
+%% `persistent_term' of `redwall_cluster:term_key(Name)'.
+%%
+%% The result is `{ok, Pid}' with the supervisor of the cluster,
+%% `{error, {already_started, Pid}}' if the cluster runs, or
+%% `{error, Reason}' if a process of the cluster does not start. The call
+%% raises `{badarg, {cluster, Name}}' if `Name' is not an atom or `Config'
+%% is not a map.
+-spec start_cluster(redwall_cluster:name(), redwall_cluster:config()) ->
+    {ok, pid()} | {error, term()}.
+start_cluster(Name, Config) ->
+    redwall_sup:start_cluster(Name, Config).
+
+%% @doc Stops the processes of the cluster `Name' on this node, and erases
+%% the `persistent_term' of its coordinators. The roles that the worker of
+%% the cluster started on this node for an epoch do not stop. The result
+%% is `{error, not_found}' if the cluster does not run.
+-spec stop_cluster(redwall_cluster:name()) -> ok | {error, not_found}.
+stop_cluster(Name) ->
+    redwall_sup:stop_cluster(Name).
+
 %% @doc Returns a database. Without the options `proxy' and `storage', the
-%% database uses the worker and the StorageServer that the redwall
-%% application started on this node (see "Start" in `docs/cluster.md'): the
-%% Proxy is the process of the current epoch, and the StorageServers are
-%% the StorageServers of the cluster, from the information of the
-%% ClusterController that the worker of this node has. A node without a
-%% StorageServer reads from the StorageServers of other nodes by message.
-%% The call raises `no_worker' if the node has no worker.
+%% database uses the worker and the StorageServer of the cluster `cluster'
+%% that `start_cluster/2' started on this node (see "Start" in
+%% `docs/cluster.md'): the Proxy is the process of the current epoch, and
+%% the StorageServers are the StorageServers of the cluster, from the
+%% information of the ClusterController that the worker of this node has.
+%% A node without a StorageServer of the cluster reads from the
+%% StorageServers of other nodes by message. Without the option `cluster',
+%% the cluster is the one cluster that runs on this node
+%% (`redwall_cluster:default/0'). The call raises `{no_worker, Cluster}'
+%% if the node has no worker of the cluster.
 %%
 %% With the options, the function returns a database for a Proxy and for
 %% one StorageServer or several. The Proxy is a process, or a function that
@@ -464,24 +495,28 @@ open(Servers = #{proxy := _, storage := _}) ->
     WatchCount = atomics:new(1, [{signed, true}]),
     Profile = profile(maps:get(profile, Servers, default)),
     {redwall_database, maps:merge(Profile, Options#{watch_count => WatchCount})};
+open(Servers = #{cluster := Cluster}) ->
+    open(maps:merge(local(Cluster), maps:remove(cluster, Servers)));
 open(Servers) when is_map(Servers) ->
-    open(maps:merge(local(), Servers)).
+    open(Servers#{cluster => redwall_cluster:default()}).
 
 %% @equiv open(#{})
 -spec open() -> database().
 open() ->
     open(#{}).
 
-%% The Proxy and the StorageServers for a node that runs the redwall
-%% application with a worker. The worker of this node has the information
-%% of the ClusterController about the database: the process of the
-%% current epoch, and the StorageServers of the cluster.
-local() ->
-    _ = whereis(redwall_worker) =:= undefined andalso error(no_worker),
-    #{proxy => fun local_proxy/0, storage => fun local_storages/0}.
+%% The Proxy and the StorageServers of the cluster `Cluster' for a node
+%% that runs the redwall application with a worker of that cluster. The
+%% worker has the information of the ClusterController about the
+%% database: the process of the current epoch, and the StorageServers of
+%% the cluster.
+local(Cluster) ->
+    Worker = redwall_cluster:worker(Cluster),
+    _ = whereis(Worker) =:= undefined andalso error({no_worker, Cluster}),
+    #{proxy => fun() -> local_proxy(Worker) end, storage => fun() -> local_storages(Worker) end}.
 
-local_proxy() ->
-    case redwall_worker:db_info() of
+local_proxy(Worker) ->
+    case redwall_worker:db_info(Worker) of
         #{proxies := [Process | _]} ->
             Process;
         _ ->
@@ -490,8 +525,8 @@ local_proxy() ->
 
 %% The StorageServers of this node are the first ones, so a read uses the
 %% ETS tables of this node if the node has a StorageServer.
-local_storages() ->
-    case redwall_worker:storages(redwall_worker) of
+local_storages(Worker) ->
+    case redwall_worker:storages(Worker) of
         undefined ->
             undefined;
         Storages ->

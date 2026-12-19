@@ -134,8 +134,8 @@ cluster of FoundationDB is configured with one storage engine
 |---|---|---|---|
 | `ets` (default) | [redwall_storage_ets](../src/redwall_storage_ets.erl) | ETS tables in memory | Lost |
 
-- The key `storage_engine` of the environment of the application sets
-  the engine of a node. Every node of a cluster has the same value. See
+- The key `storage_engine` of the configuration of
+  `redwall:start_cluster/2` sets the engine of the cluster on a node. Every node of a cluster has the same value. See
   [Start](cluster.md#start).
 - [redwall_storage_engine](../src/redwall_storage_engine.erl) is the
   behaviour of an engine. Its functions are: write the mutations of a

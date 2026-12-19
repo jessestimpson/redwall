@@ -59,7 +59,7 @@ documents state where redwall departs from the two sources.
 | [test/redwall_coordinator_tests.erl](../test/redwall_coordinator_tests.erl) | Tests for `redwall_coordinator`: the options, and the coordinated state after the stop of one coordinator and of every coordinator |
 | [bench/redwall_bench.erl](../bench/redwall_bench.erl), [bench/run.sh](../bench/run.sh) | The benchmark of a cluster on one computer |
 | [dst/run.sh](../dst/run.sh) | Runs each test of the simulation suite in a node of its own |
-| [src/redwall_app.erl](../src/redwall_app.erl), [src/redwall_sup.erl](../src/redwall_sup.erl) | The application and its supervisor. The children of the supervisor are the coordinator, the worker and the StorageServer of the node, if the application environment has the options `coordinator`, `worker` and `storage` |
+| [src/redwall_app.erl](../src/redwall_app.erl), [src/redwall_sup.erl](../src/redwall_sup.erl) | The application and its supervisors. `redwall:start_cluster/2` adds a supervisor for a cluster, whose children are the coordinator, the worker and the StorageServer of the cluster on the node, if the configuration has the keys `coordinator`, `worker` and `storage` |
 | [test/redwall_cstate_tests.erl](../test/redwall_cstate_tests.erl) | Tests for `redwall_cstate` |
 | [test/redwall_cluster_controller_tests.erl](../test/redwall_cluster_controller_tests.erl) | Tests for `redwall_cluster_controller` and `redwall_worker` |
 | [test/redwall_log_tests.erl](../test/redwall_log_tests.erl) | Tests for `redwall_log` |

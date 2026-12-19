@@ -8,8 +8,8 @@
 %% engine.
 %%
 %% <ul>
-%% <li>The key `storage_engine' of the environment of the application is
-%%   the engine of the node. Every node of a cluster has the same value,
+%% <li>The key `storage_engine' of the configuration of
+%%   `redwall:start_cluster/2' is the engine of the cluster on the node. Every node of a cluster has the same value,
 %%   as for `coordinators'. The default is `ets'.</li>
 %% <li>The supervisor gives the value to the StorageServer of the node as
 %%   the option `engine' of `redwall_storage:start_link/1'.</li>

@@ -18,7 +18,7 @@ State on 2026-11-25.
 | ClusterController and workers | Done: election, recruitment, one LogServer for each worker |
 | Client with the function names of erlfdb | The basic functions, `select`, `get_mapped_range`, the tuple layer, idempotency ids, list keys and binary keys, range options, key selectors and watches |
 | Status | Done: the health of a cluster and its fault tolerance in Erlang nodes (`redwall_status`) |
-| Simulation with eta | 52 tests: kills, partitions, lost and delayed messages, a peace cluster with coordinators on the simulated disk |
+| Simulation with eta | 82 tests: kills, partitions, lost and delayed messages, a peace cluster with coordinators on the simulated disk, changes and replacements of the coordinators, and two clusters on the same nodes |
 | Benchmark | Done for one computer with 7 nodes |
 | etx | A separate application with the interface of `ets` on redwall, with its own unit tests and simulation |
 
@@ -53,11 +53,30 @@ before the commit path is complete.
 - [x] Require a disk for a coordinator (`redwall_coordinator`), give the
       coordinators a disk in the simulation, and start a killed
       coordinator again.
-- [ ] Replace a coordinator whose data is lost, and change the
-      coordinators of a cluster.
+- [x] Replace a coordinator whose data is lost, and change the
+      coordinators of a cluster: `redwall_coordinator:replace/2` and
+      `redwall_coordinator:change/2`. Each process reads the list of the
+      coordinators from a `persistent_term` of its node, and a read of
+      the coordinated state writes a new list to the term.
+- [x] Change and replace coordinators in the simulation, with faults,
+      on the peace cluster of the simulation. The simulation found that
+      a change must wait until every coordinator has applied the new
+      configuration of peace (`redwall_coordinator`).
+- [x] Run several clusters on one node: `redwall:start_cluster/2` and
+      `redwall:stop_cluster/1`, a supervisor and derived names for each
+      cluster (`redwall_cluster`), `redwall:open(#{cluster => Name})`,
+      and a storage engine for each cluster. The simulation runs a
+      second cluster on the worker nodes.
+- [ ] Simulate two clusters that both have a peace cluster as the
+      coordinated state, and change the coordinators of the second
+      cluster.
+- [ ] Decide whether a node keeps the list of the coordinators that it
+      learned over its stop, as FoundationDB keeps the cluster file, so
+      that the configuration of a node need not change after a change of
+      the coordinators.
 - [ ] Form the peace cluster of the coordinators without a call of the
-      operator, for example from a list of coordinators in the
-      application environment. etx does this for its clusters. redwall
+      operator, for example from the list of the coordinators in the
+      configuration of `redwall:start_cluster/2`. etx does this for its clusters. redwall
       has `redwall_coordinator:form/1` for the operator.
 
 Done when: the simulation kills Sequencers, Proxies and LogServers during
@@ -250,9 +269,10 @@ has the basic functions. The remaining parts, in the planned order:
       checks at the end of a run.
 - [ ] Stop the Sequencer, the Resolver and the Proxy of an ended epoch.
 - [x] Start the worker, with its candidate, and the StorageServer of a
-      node in the application, from the environment.
+      node in the application. `redwall:start_cluster/2` starts them
+      from the configuration of a cluster.
 - [x] Start the coordinator of a node in the application, from the
-      environment.
+      configuration of a cluster.
 - [x] Place each LogServer of an epoch on a worker of its own, when the
       ClusterController has several workers.
 - [x] Report the health of a cluster and its fault tolerance in Erlang

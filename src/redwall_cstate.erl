@@ -30,6 +30,10 @@
 %% <li>`controller' is `{Term, Pid}': the number of elections of a
 %%   ClusterController, and the process that won the last election. See
 %%   {@link redwall_cluster_controller}.</li>
+%% <li>`coordinators' is `{Change, Servers}': the number of changes of the
+%%   list of the coordinators, and the list. The list is `[]' and the
+%%   number is 0 until `redwall_coordinator:form/1' writes the list. See
+%%   "Servers" below.</li>
 %% </ul>
 %%
 %% == Values ==
@@ -50,6 +54,11 @@
 %%   and the state does not change. This value does not change the
 %%   recovery count. FoundationDB does not store the ClusterController in
 %%   the coordinated state. This part is not in the paper.</li>
+%% <li>`{coordinators, Change, Servers}' makes `Servers' the list of the
+%%   coordinators and raises the number of changes from `Change' to
+%%   `Change + 1'. The reply is `{ok, Change + 1}'. If the number is not
+%%   `Change', the reply is `{error, {change, Actual, Current}}' and the
+%%   state does not change. `redwall_coordinator' proposes this value.</li>
 %% </ul>
 %%
 %% The values `lock' and `write' are compare-and-set operations on the recovery count. Two
@@ -63,6 +72,37 @@
 %% applied a second time for the same owner gives the same reply. The
 %% second application does not change the state, with one exception: the
 %% value `reset' raises `generation' again and changes nothing else.
+%%
+%% == Servers ==
+%%
+%% Each function of the client takes the servers of the coordinated state
+%% (`servers()') in one of three forms:
+%%
+%% <ul>
+%% <li>A server of peace, or a list of servers of peace.</li>
+%% <li>`{persistent_term, Key}': the key of a `persistent_term' on the
+%%   node of the caller. The term is `{Change, Servers}'. The function
+%%   reads the list of servers from the term at each call.</li>
+%% <li>`{local, Server}': a `redwall_cstate_local' process, for the
+%%   simulation and the unit tests.</li>
+%% </ul>
+%%
+%% With `{persistent_term, Key}', a read of the coordinated state compares
+%% the value `coordinators' of the state with the term. If the state has a
+%% higher number of changes, the read writes the list of the state to the
+%% term. Every process of the node then uses the new list at its next
+%% call. A worker reads the coordinated state every `poll_ms', so every
+%% node with a worker learns a change of the coordinators within that
+%% time. See "Change of the coordinators" in `redwall_coordinator'.
+%%
+%% A write of a `persistent_term' starts a global garbage collection. A
+%% read writes the term only when the number of changes is higher, so the
+%% term is written once for each change. Two processes that learn two
+%% changes at the same time can write the lower one last. The next read
+%% of the coordinated state then writes the higher one.
+%%
+%% The application keeps the servers of each cluster under the key of
+%% `redwall_cluster:servers/1'. See "Start" in `docs/cluster.md'.
 -module(redwall_cstate).
 
 -behaviour(peace_machine).
@@ -71,7 +111,8 @@
 
 -export([machine/0]).
 -export([read/1, read/2, lock/3, lock/4, write/5, write/6, elect/3, elect/4]).
--export([storage/4, forget_storage/3, reset/4]).
+-export([storage/4, forget_storage/3, reset/4, coordinators/4]).
+-export([put_servers/2, server_list/1, learn/2]).
 -export([init/1, apply/3]).
 
 -export_type([state/0, log_system/0, old_log_system/0, epoch/0, version/0, owner/0]).
@@ -119,14 +160,24 @@
     %% The number of resets of the database. A reset removes every log
     %% system, after the loss of the LogServers of an epoch. A
     %% StorageServer removes its data when this number changes.
-    generation := non_neg_integer()
+    generation := non_neg_integer(),
+    %% The number of changes of the list of the coordinators, and the
+    %% list. See "Servers".
+    coordinators := coordinators()
 }.
 
-%% The servers of a peace cluster, or `{local, Server}' for a
-%% `redwall_cstate_local' process.
--type servers() :: peace:server_id() | [peace:server_id()] | {local, gen_server:server_ref()}.
+-type coordinators() :: {Change :: non_neg_integer(), [peace:server_id()]}.
 
--export_type([servers/0]).
+%% The servers of the coordinated state. See "Servers".
+-type servers() ::
+    peace:server_id()
+    | [peace:server_id()]
+    | {persistent_term, term()}
+    | {local, gen_server:server_ref()}.
+
+-export_type([servers/0, coordinators/0]).
+
+
 
 -define(TIMEOUT_MS, 5000).
 
@@ -144,6 +195,14 @@ read(Servers) ->
 -spec read(servers(), timeout()) -> {ok, state()} | {error, term()}.
 read({local, Server}, Timeout) ->
     redwall_cstate_local:read(Server, Timeout);
+read(Servers = {persistent_term, _Key}, Timeout) ->
+    case read(server_list(Servers), Timeout) of
+        {ok, State = #{coordinators := Coordinators}} ->
+            ok = learn(Servers, Coordinators),
+            {ok, State};
+        Other ->
+            Other
+    end;
 read(Servers, Timeout) ->
     case peace:consistent_query(Servers, fun(State) -> State end, Timeout) of
         {ok, State, _Leader} ->
@@ -220,8 +279,66 @@ storage(Servers, Node, Pid, Timeout) ->
 forget_storage(Servers, Node, Timeout) ->
     propose(Servers, {forget_storage, Node}, Timeout).
 
+%% @doc Makes `Coordinators' the list of the coordinators, and raises the
+%% number of changes from `Change' to `Change + 1'. The function does not
+%% change the members of the peace cluster: `redwall_coordinator:change/3'
+%% does both. The result `{error, {change, Actual, Current}}' means that
+%% the number is not `Change'.
+-spec coordinators(servers(), non_neg_integer(), [peace:server_id()], timeout()) ->
+    {ok, pos_integer()}
+    | {error, {change, non_neg_integer(), [peace:server_id()]}}
+    | {error, term()}.
+coordinators(Servers, Change, Coordinators, Timeout) ->
+    propose(Servers, {coordinators, Change, Coordinators}, Timeout).
+
+%% @doc Writes the list `Coordinators' to the `persistent_term' `Key',
+%% with 0 changes. A later read of the coordinated state replaces it with
+%% the list of the state. The function does not write a term that is
+%% equal to the present one.
+-spec put_servers(term(), [peace:server_id()]) -> ok.
+put_servers(Key, Coordinators) when is_list(Coordinators) ->
+    put_if_changed(Key, {0, Coordinators}).
+
+%% @doc The list of the servers of peace that `Servers' names. A
+%% `persistent_term' that does not exist raises `badarg'.
+-spec server_list(servers()) -> [peace:server_id()] | {local, gen_server:server_ref()}.
+server_list({persistent_term, Key}) ->
+    {_Change, Coordinators} = persistent_term:get(Key),
+    Coordinators;
+server_list(Local = {local, _Server}) ->
+    Local;
+server_list(Servers) when is_list(Servers) ->
+    Servers;
+server_list(Server) ->
+    [Server].
+
+%% @doc Writes the list of the coordinators of the coordinated state to
+%% the `persistent_term' of `Servers', if the coordinated state has a
+%% higher number of changes than the term. For other servers the function
+%% does nothing.
+-spec learn(servers(), coordinators()) -> ok.
+learn({persistent_term, Key}, Coordinators = {Change, [_ | _]}) ->
+    case persistent_term:get(Key, {0, []}) of
+        {Known, _} when Known < Change ->
+            put_if_changed(Key, Coordinators);
+        _ ->
+            ok
+    end;
+learn(_Servers, _Coordinators) ->
+    ok.
+
+put_if_changed(Key, Term) ->
+    case persistent_term:get(Key, undefined) of
+        Term ->
+            ok;
+        _ ->
+            persistent_term:put(Key, Term)
+    end.
+
 propose({local, Server}, Value, Timeout) ->
     redwall_cstate_local:propose(Server, Value, Timeout);
+propose(Servers = {persistent_term, _Key}, Value, Timeout) ->
+    propose(server_list(Servers), Value, Timeout);
 propose(Servers, Value, Timeout) ->
     case peace:propose(Servers, Value, Timeout) of
         {ok, Reply, _Leader} ->
@@ -242,7 +359,8 @@ init(_Args) ->
         old => [],
         controller => {0, undefined},
         storages => #{},
-        generation => 0
+        generation => 0,
+        coordinators => {0, []}
     }.
 
 %% @private
@@ -287,6 +405,15 @@ apply(_Meta, {storage, Node, Pid}, State = #{storages := Storages})
     {State#{storages := Storages#{Node => Pid}}, ok};
 apply(_Meta, {forget_storage, Node}, State = #{storages := Storages}) ->
     {State#{storages := maps:remove(Node, Storages)}, ok};
+apply(_Meta, {coordinators, Change, Servers}, State = #{coordinators := {Actual, _Current}})
+        when Actual =:= Change, is_list(Servers), Servers =/= [] ->
+    {State#{coordinators := {Change + 1, Servers}}, {ok, Change + 1}};
+apply(_Meta, {coordinators, Change, Servers}, State = #{coordinators := {Actual, Current}})
+        when Actual =:= Change + 1, Current =:= Servers ->
+    {State, {ok, Actual}};
+apply(_Meta, {coordinators, _Change, Servers}, State = #{coordinators := {Actual, Current}})
+        when is_list(Servers), Servers =/= [] ->
+    {State, {error, {change, Actual, Current}}};
 apply(_Meta, _Other, State) ->
     {State, {error, badarg}}.
 

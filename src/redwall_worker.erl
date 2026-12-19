@@ -1,8 +1,8 @@
 %% @doc The worker.
 %%
 %% An Erlang node that can run roles of the transaction system has one
-%% worker process. The worker registers with the ClusterController, and
-%% starts a role on its node when the ClusterController or a Sequencer
+%% worker process for each cluster. The worker registers with the
+%% ClusterController, and starts a role on its node when the ClusterController or a Sequencer
 %% asks for one. In FoundationDB, each `fdbserver' process is a worker
 %% (`fdbserver/worker.actor.cpp'). The paper does not describe the worker.
 %%
@@ -15,7 +15,7 @@
 %% <li>The worker monitors the ClusterController and sends a registration
 %%   with its own process, its node, its class and the term.</li>
 %% <li>The ClusterController answers with the information about the
-%%   database (see `db_info/0').</li>
+%%   database (see `db_info/1').</li>
 %% <li>The worker reads the coordinated state again every `poll_ms'
 %%   (default 1000 ms), and at once when the ClusterController stops or
 %%   the connection to its node ends. While no ClusterController has
@@ -53,7 +53,7 @@
 %%
 %% The ClusterController sends the information about the database to each
 %% registered worker when the information changes. The worker keeps it in
-%% an ETS table, and `db_info/0' reads the table without a message. The
+%% an ETS table, and `db_info/1' reads the table without a message. The
 %% information is a map:
 %%
 %% <ul>
@@ -85,8 +85,8 @@
 -include("redwall_eta.hrl").
 -eta_observe({state, [controller, registered, db_info]}).
 
--export([start/1, start_link/1, stop/0, stop/1]).
--export([start_role/3, db_info/0, db_info/1, info/0, info/1]).
+-export([start/1, start_link/1, stop/1]).
+-export([start_role/3, db_info/1, info/1]).
 -export([register_storage/2, storages/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
@@ -107,9 +107,9 @@
 -type options() :: #{
     coordinators := redwall_cstate:servers(),
     %% The registered name of the worker and the name of its ETS table.
-    %% The default is `redwall_worker'. A node that runs the workers of
-    %% several clusters gives each worker a name.
-    name => atom(),
+    %% The application names the worker of the cluster `Cluster' with
+    %% `redwall_cluster:worker(Cluster)'.
+    name := atom(),
     class => class(),
     %% Further options of a candidate for the ClusterController on this
     %% node. Without the option, the node has no candidate.
@@ -169,21 +169,19 @@
     storage_monitor :: reference() | undefined
 }).
 
-%% @doc Starts the worker of this node without a link to the caller.
+%% @doc Starts a worker with the name of the option `name' on this node,
+%% without a link to the caller.
 -spec start(options()) -> {ok, pid()} | {error, term()}.
-start(Options) ->
-    gen_server:start({local, maps:get(name, Options, ?MODULE)}, ?MODULE, Options, []).
+start(Options = #{name := Name}) when is_atom(Name) ->
+    gen_server:start({local, Name}, ?MODULE, Options, []).
 
+%% @doc Starts a worker with the name of the option `name' on this node.
 -spec start_link(options()) -> {ok, pid()} | {error, term()}.
-start_link(Options) ->
-    gen_server:start_link({local, maps:get(name, Options, ?MODULE)}, ?MODULE, Options, []).
+start_link(Options = #{name := Name}) when is_atom(Name) ->
+    gen_server:start_link({local, Name}, ?MODULE, Options, []).
 
-%% @doc Stops the worker of this node. The roles of the node continue.
--spec stop() -> ok.
-stop() ->
-    stop(?MODULE).
-
-%% @doc Stops the worker with the name `Name' of this node.
+%% @doc Stops the worker with the name `Name' of this node. The roles of
+%% the node continue.
 -spec stop(atom()) -> ok.
 stop(Name) ->
     gen_server:stop(Name).
@@ -201,14 +199,9 @@ start_role(Worker, Role, Options) ->
             {error, {worker, Reason}}
     end.
 
-%% @doc Returns the information about the database that the worker of this
-%% node received last, or `undefined'. The function sends no message.
--spec db_info() -> db_info() | undefined.
-db_info() ->
-    db_info(?MODULE).
-
-%% @doc Returns the information about the database of the worker with the
-%% name `Name' of this node.
+%% @doc Returns the information about the database that the worker with
+%% the name `Name' of this node received last, or `undefined'. The
+%% function sends no message.
 -spec db_info(atom()) -> db_info() | undefined.
 db_info(Name) ->
     try ets:lookup(Name, db_info) of
@@ -245,13 +238,9 @@ storages(Name) ->
     end.
 
 %% @doc Returns the term and the process of the ClusterController that the
-%% worker of this node knows, whether that ClusterController has answered
-%% the registration, and the candidate that the worker started.
--spec info() -> info().
-info() ->
-    info(?MODULE).
-
-%% @doc `info/0' for the worker with the name `Name' of this node.
+%% worker with the name `Name' of this node knows, whether that
+%% ClusterController has answered the registration, and the candidate that
+%% the worker started.
 -spec info(atom()) -> info().
 info(Name) ->
     gen_server:call(Name, info).
@@ -259,8 +248,7 @@ info(Name) ->
 %% @private
 %% The worker traps exits. The worker handles the stop of the candidate,
 %% and stops the candidate in `terminate/2'.
-init(Options = #{coordinators := _Coordinators}) ->
-    Name = maps:get(name, Options, ?MODULE),
+init(Options = #{name := Name, coordinators := _Coordinators}) ->
     Name = ets:new(Name, [named_table, protected, {read_concurrency, true}]),
     process_flag(trap_exit, true),
     Candidate = start_candidate(Options),
@@ -318,7 +306,7 @@ handle_cast({storage, Storage}, State = #state{storage_monitor = Old}) ->
     Monitor = erlang:monitor(process, Storage),
     {noreply, send_registration(State#state{storage = Storage, storage_monitor = Monitor})};
 handle_cast({db_info, Info = #{term := Term}}, State = #state{controller = {Term, _Pid}}) ->
-    true = ets:insert(maps:get(name, State#state.options, ?MODULE), {db_info, Info}),
+    true = ets:insert(maps:get(name, State#state.options), {db_info, Info}),
     {noreply, State#state{registered = true, db_info = Info}};
 handle_cast(_Message, State) ->
     {noreply, State}.

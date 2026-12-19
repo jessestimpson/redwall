@@ -2,6 +2,9 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
+%% The registered name of the worker of the tests.
+-define(WORKER, redwall_worker_test).
+
 %% The tests of `redwall_status:status/1'. The first test uses one Erlang
 %% node. The second test uses two Erlang nodes on this computer, as
 %% `redwall_nodes_tests' does, for the fault tolerance in nodes.
@@ -44,13 +47,13 @@ one_node() ->
     Formed = redwall_status:status(#{coordinators => Ids}),
     ?assertMatch(#{healthy := false, epoch := undefined, generation := 0, controller := undefined, coordinators := #{up := 3}}, Formed),
     ?assertEqual([no_epoch, no_cluster_controller], maps:get(problems, Formed)),
-    {ok, Worker} = redwall_worker:start(#{coordinators => Ids, poll_ms => 20}),
+    {ok, Worker} = redwall_worker:start(#{name => ?WORKER, coordinators => Ids, poll_ms => 20}),
     {ok, Controller} = redwall_cluster_controller:start(#{coordinators => Ids, poll_ms => 20, retry_ms => 10, proxy => #{lock_timeout_ms => 200, versions_per_second => 0}}),
     {ok, Storage} = redwall_storage:start(#{coordinators => Ids, poll_ms => 5}),
     try
-        ok = await(fun() -> epoch(redwall_worker:db_info()) =:= 1 end, 300),
+        ok = await(fun() -> epoch(redwall_worker:db_info(?WORKER)) =:= 1 end, 300),
         Options = #{coordinators => Ids, storages => [Storage]},
-        Db = redwall:open(#{proxy => fun() -> hd(maps:get(proxies, redwall_worker:db_info())) end, storage => Storage}),
+        Db = redwall:open(#{proxy => fun() -> hd(maps:get(proxies, redwall_worker:db_info(?WORKER))) end, storage => Storage}),
         ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, a, 1) end),
         ?assertEqual(1, redwall:transactional(Db, fun(Tx) -> redwall:get(Tx, a) end)),
         %% The cluster is healthy. One worker has the 3 LogServers of the
@@ -132,15 +135,15 @@ two_nodes() ->
     {ok, Peer, Second} = peer:start_link(#{name => peer:random_name(), connection => standard_io, args => Args}),
     true = net_kernel:connect_node(Second),
     First = node(),
-    {ok, Worker} = redwall_worker:start(#{coordinators => Ids, class => stateless, poll_ms => 50}),
+    {ok, Worker} = redwall_worker:start(#{name => ?WORKER, coordinators => Ids, class => stateless, poll_ms => 50}),
     {ok, Controller} = redwall_cluster_controller:start(#{coordinators => Ids, poll_ms => 50, retry_ms => 20, min_workers => 2, proxy => #{lock_timeout_ms => 200, versions_per_second => 0}}),
     try
         {ok, _} = peer:call(Peer, application, ensure_all_started, [redwall]),
-        {ok, _} = peer:call(Peer, redwall_worker, start, [#{coordinators => Ids, class => log, poll_ms => 50}]),
-        ok = await(fun() -> epoch(redwall_worker:db_info()) =:= 1 end, 300),
+        {ok, _} = peer:call(Peer, redwall_worker, start, [#{name => ?WORKER, coordinators => Ids, class => log, poll_ms => 50}]),
+        ok = await(fun() -> epoch(redwall_worker:db_info(?WORKER)) =:= 1 end, 300),
         {ok, Storage1} = redwall_storage:start(#{coordinators => Ids, poll_ms => 5}),
         {ok, Storage2} = peer:call(Peer, redwall_storage, start, [#{coordinators => Ids, poll_ms => 5}]),
-        Db = redwall:open(#{proxy => fun() -> hd(maps:get(proxies, redwall_worker:db_info())) end, storage => [Storage1, Storage2]}),
+        Db = redwall:open(#{proxy => fun() -> hd(maps:get(proxies, redwall_worker:db_info(?WORKER))) end, storage => [Storage1, Storage2]}),
         ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, a, 1) end),
         Options = #{coordinators => Ids, storages => [Storage1, Storage2], min_workers => 2},
         ok = await(fun() -> maps:get(healthy, redwall_status:status(Options)) end, 100),

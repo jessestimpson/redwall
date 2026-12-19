@@ -103,7 +103,8 @@ controller_determinism_test_() ->
         Kinds = [
             fun(Seed) -> (opts(Seed, #{faults => false, controller => true, last_op => 80}))#{net => true, settle_steps => 20000} end,
             fun(Seed) -> (opts(Seed, #{controller => true, last_op => 80}))#{settle_steps => 20000} end,
-            fun(Seed) -> controller_partitions(Seed, correct) end
+            fun(Seed) -> controller_partitions(Seed, correct) end,
+            fun(Seed) -> second_cluster(Seed, correct) end
         ],
         lists:foreach(
             fun({Kind, Seed}) ->
@@ -909,7 +910,8 @@ peace_determinism_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         Kinds = [
             fun(Seed) -> peace(opts(Seed, #{})) end,
-            fun(Seed) -> peace((opts(Seed, #{controller => true, last_op => 80}))#{settle_steps => 20000}) end
+            fun(Seed) -> peace((opts(Seed, #{controller => true, last_op => 80}))#{settle_steps => 20000}) end,
+            fun(Seed) -> coordinator_changes(Seed, correct) end
         ],
         lists:foreach(
             fun({Kind, Seed}) ->
@@ -957,6 +959,102 @@ peace_unsynced_coordinators_is_found_test_() ->
         ?debugFmt("peace unsynced_coordinators: seed ~p, ~p", [Seed, Violation]),
         ?assert(lists:member(maps:get(property, Violation), [epoch, leader, coordinators_agree]), Violation),
         ?assertEqual(ok, maps:get(outcome, run(Opts(Seed, correct))), {seed, Seed})
+    end}.
+
+%% The options of a run with ClusterControllers, a peace cluster and
+%% changes of the coordinators. See "Runs with changes of the
+%% coordinators" in `redwall_dst'.
+coordinator_changes(Seed, Mode) ->
+    peace((opts(Seed, #{controller => true, last_op => 80, coordinator_changes => true, mode => Mode}))#{settle_steps => 20000}).
+
+%% Runs with changes and replacements of the coordinators, with the
+%% faults of the runs with ClusterControllers and kills of the
+%% coordinators. 100 seeds.
+peace_coordinator_changes_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        ok = redwall_dst:reset_stats(),
+        sweep(lists:seq(1, 100), fun(Seed) -> coordinator_changes(Seed, correct) end),
+        Stats = redwall_dst:stats(),
+        ?debugFmt("peace coordinator changes: ~p", [Stats]),
+        ok = write_stats({peace_coordinator_changes, 1}, Stats),
+        ?assert(maps:get(acks, Stats, 0) > 150, Stats),
+        ?assert(maps:get(coordinator_changes, Stats, 0) > 40, Stats),
+        ?assert(maps:get(coordinator_replacements, Stats, 0) > 40, Stats),
+        ?assert(maps:get(kills_coordinator, Stats, 0) > 50, Stats)
+    end}.
+
+%% The planted defect `no_list_write': a change of the members of the
+%% peace cluster does not write the list to the coordinated state.
+no_list_write_is_found_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        {Seed, Violation} = first_violation(lists:seq(1, 100), fun(Seed) -> coordinator_changes(Seed, no_list_write) end),
+        ?debugFmt("no_list_write: seed ~p, ~p", [Seed, Violation]),
+        ?assertMatch(#{property := coordinator_list}, Violation)
+    end}.
+
+%% The planted defect `fixed_coordinators': the workers use the first
+%% list of the coordinators, and never learn a change.
+fixed_coordinators_is_found_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        {Seed, Violation} = first_violation(lists:seq(1, 100), fun(Seed) -> coordinator_changes(Seed, fixed_coordinators) end),
+        ?debugFmt("fixed_coordinators: seed ~p, ~p", [Seed, Violation]),
+        ?assertMatch(#{property := coordinators_learned}, Violation)
+    end}.
+
+%% The planted defect `no_apply_wait': a replacement ends when the leader
+%% has decided the final configuration, and does not wait until every
+%% coordinator has applied it. A later replacement can then leave the
+%% peace cluster without a quorum for a candidate, and the run ends
+%% without an epoch or without a leader. The same seed passes without the
+%% defect.
+no_apply_wait_is_found_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        {Seed, Violation} = first_violation(lists:seq(1, 100), fun(Seed) -> coordinator_changes(Seed, no_apply_wait) end),
+        ?debugFmt("no_apply_wait: seed ~p, ~p", [Seed, Violation]),
+        ?assert(lists:member(maps:get(property, Violation), [epoch, leader, coordinator_change_done]), Violation),
+        ?assertEqual(ok, maps:get(outcome, run(coordinator_changes(Seed, correct))), {seed, Seed})
+    end}.
+
+%% The options of a run with ClusterControllers and a second cluster on
+%% the worker nodes. See "Runs with two clusters" in `redwall_dst'.
+second_cluster(Seed, Mode) ->
+    (opts(Seed, #{controller => true, last_op => 80, second_cluster => true, mode => Mode}))#{settle_steps => 20000}.
+
+%% Runs with two clusters, with the faults of the runs with
+%% ClusterControllers. A kill of a worker node stops the roles of both
+%% clusters on the node. 100 seeds.
+second_cluster_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        ok = redwall_dst:reset_stats(),
+        sweep(lists:seq(1, 100), fun(Seed) -> second_cluster(Seed, correct) end),
+        Stats = redwall_dst:stats(),
+        ?debugFmt("second cluster: ~p", [Stats]),
+        ok = write_stats({second_cluster, 1}, Stats),
+        ?assert(maps:get(acks, Stats, 0) > 150, Stats),
+        ?assert(maps:get(b_acks, Stats, 0) > 300, Stats),
+        ?assert(maps:get(kills_worker, Stats, 0) > 100, Stats)
+    end}.
+
+%% Runs with two clusters, a peace cluster as the coordinated state of the
+%% first cluster, and changes of its coordinators. 50 seeds.
+peace_second_cluster_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        ok = redwall_dst:reset_stats(),
+        sweep(lists:seq(1, 50), fun(Seed) -> peace((second_cluster(Seed, correct))#{config := #{controller => true, last_op => 80, second_cluster => true, coordinator_changes => true}}) end),
+        Stats = redwall_dst:stats(),
+        ?debugFmt("peace second cluster: ~p", [Stats]),
+        ok = write_stats({peace_second_cluster, 1}, Stats),
+        ?assert(maps:get(b_acks, Stats, 0) > 150, Stats),
+        ?assert(maps:get(coordinator_changes, Stats, 0) + maps:get(coordinator_replacements, Stats, 0) > 30, Stats)
+    end}.
+
+%% The planted defect `wrong_cluster': the clients of the second cluster
+%% open the database of the first cluster.
+wrong_cluster_is_found_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        {Seed, Violation} = first_violation(lists:seq(1, 100), fun(Seed) -> second_cluster(Seed, wrong_cluster) end),
+        ?debugFmt("wrong_cluster: seed ~p, ~p", [Seed, Violation]),
+        ?assert(lists:member(maps:get(property, Violation), [isolation, read_value, b_serial, b_counter]), Violation)
     end}.
 
 shard_seeds(Shard, Size) ->
