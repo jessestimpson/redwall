@@ -120,6 +120,9 @@ range(_Other) ->
     error(badarg).
 
 %% The improper list with the elements of the list and the tail `<<>>'.
+%% The improper list is the end of the range, so Dialyzer does not warn
+%% about it.
+-dialyzer({no_improper_lists, list_range_end/1}).
 list_range_end([]) ->
     <<>>;
 list_range_end([Head | Tail]) when is_list(Tail) ->

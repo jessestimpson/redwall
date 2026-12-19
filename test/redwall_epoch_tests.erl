@@ -12,6 +12,7 @@ epoch_test_() ->
         fun(Ids) -> {timeout, 30, fun() -> conflict_in_batch(Ids) end} end,
         fun(Ids) -> {timeout, 30, fun() -> recovery_keeps_commits(Ids) end} end,
         fun(Ids) -> {timeout, 30, fun() -> log_down(Ids) end} end,
+        fun(Ids) -> {timeout, 30, fun() -> log_silent(Ids) end} end,
         fun(Ids) -> {timeout, 30, fun() -> transactions(Ids) end} end,
         fun(Ids) -> {timeout, 30, fun() -> versions(Ids) end} end,
         fun(Ids) -> {timeout, 30, fun() -> read_version_of_ended_epoch(Ids) end} end,
@@ -266,6 +267,24 @@ log_down(Ids) ->
     ?assertEqual({error, commit_unknown_result}, redwall_epoch:commit(Proxy, b)),
     ?assertEqual({shutdown, {log, 3, noproc}}, await_down(Monitor)),
     ?assertEqual({error, commit_unknown_result}, redwall_epoch:commit(Proxy, c)).
+
+%% One LogServer runs and does not answer. The Proxy stops when the
+%% record has waited `push_timeout_ms', and does not wait for the time
+%% limit of the client.
+log_silent(Ids) ->
+    {_Sequencer, Proxy, [L1 | _]} = epoch(Ids, #{push_timeout_ms => 100}),
+    {ok, 2} = redwall_epoch:commit(Proxy, a),
+    Log = redwall_log:ref(L1),
+    ok = sys:suspend(Log),
+    Monitor = erlang:monitor(process, Proxy),
+    try
+        {Micros, Result} = timer:tc(redwall_epoch, commit, [Proxy, b, 5000]),
+        ?assertEqual({error, commit_unknown_result}, Result),
+        ?assert(Micros < 2000000),
+        ?assertEqual({shutdown, {log, 3, push_timeout}}, await_down(Monitor))
+    after
+        ok = sys:resume(Log)
+    end.
 
 %% Transactions with read keys. The Resolver rejects a transaction that
 %% read a key below a later write.

@@ -63,6 +63,25 @@ not alive, the Proxy answers `{error, commit_unknown_result}` to every
 client that waits, and stops. The Proxy of an ended epoch stops in this
 way at its next commit.
 
+The Proxy also stops in this way when a LogServer has not answered a
+record `push_timeout_ms` after the Proxy sent it. The default is
+1,000 ms. The reason is `{shutdown, {log, LSN, push_timeout}}`.
+
+- A LogServer stores a record only after the record with the previous
+  LSN. A LogServer that did not receive one record therefore stops
+  every later commit of the epoch.
+- Erlang distribution loses a message only together with its
+  connection. The monitor of the request then stops the Proxy. The time
+  limit covers a LogServer that runs and does not answer, and a message
+  that the simulation drops without a signal.
+- FoundationDB ends a generation in the same way when its failure
+  monitor finds that a TLog does not answer. The ClusterController then
+  recruits a new epoch.
+
+The simulation found the case on 2026-12-19: a dropped record left a
+LogServer of the second cluster at the Recovery Version, and no commit
+of that epoch finished (`b_live`).
+
 ## Read versions
 
 A Proxy gives a read version in three steps. The rule is from

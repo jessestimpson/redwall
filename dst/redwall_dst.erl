@@ -94,6 +94,13 @@
 %%   `redwall_coordinator:replace/3'.</li>
 %% </ul>
 %%
+%% A change does nothing while the term of a worker node that runs has
+%% another list than the list of the last change, as an operator waits
+%% until every node has learned the list. The statistic
+%% `coordinator_change_waits' counts these operations. A worker node that
+%% is cut off delays the next change until the node has read the
+%% coordinated state again.
+%%
 %% The process tries again every 50 ms until the call returns `ok'. The
 %% harness then writes the new list to the term of the VM, as an operator
 %% writes it to the configuration with which every node starts the
@@ -1284,10 +1291,16 @@ execute({change_coordinators, R}, N, S = #{tab := Tab, ops := Ops, mode := Mode}
     Busy = [Pid || [Pid] <- ets:match(Tab, {{coordinator_admin, '_'}, '$1'}), lists:member(Pid, Ops), is_process_alive(Pid)],
     [{members, Members}] = ets:lookup(Tab, members),
     Running = [Id || Id <- Members, not ets:member(Tab, {coordinator_down, Id})],
+    %% A change waits until every worker node that runs has the list of the
+    %% last change, as an operator waits before the next change.
+    Learned = R rem 2 =:= 1 orelse workers_learned(Tab, Members),
     case {ets:member(Tab, cluster_formed), Busy, R rem 2} of
         {false, _, _} ->
             S;
         {true, [_ | _], _} ->
+            S;
+        {true, [], 0} when not Learned ->
+            bump(coordinator_change_waits),
             S;
         {true, [], 0} ->
             %% A change: a new coordinator, on a new node, in the place of
@@ -1390,8 +1403,14 @@ execute({b_transaction, R}, N, S = #{tab := Tab, mode := Mode}) ->
     %% cluster that runs.
     [{second_cluster, TabB, _LocalB}] = ets:lookup(Tab, second_cluster),
     case pick(R, second_nodes(TabB)) of
-        none -> S;
-        Node -> spawn_op(Node, fun() -> redwall_dst_client:b_transaction(Tab, TabB, N, R, Mode) end, S)
+        none ->
+            S;
+        Node ->
+            S1 = #{ops := Ops} = spawn_op(Node, fun() -> redwall_dst_client:b_transaction(Tab, TabB, N, R, Mode) end, S),
+            %% The harness records the client before the client runs, so
+            %% that the final client of the second cluster waits for it.
+            true = ets:insert(TabB, {{b_client, N}, lists:last(Ops)}),
+            S1
     end;
 execute({transaction, R1, R2}, N, S = #{tab := Tab}) ->
     Proxies = lists:keysort(2, [{Proxy, Epoch} || [Proxy, Epoch] <- ets:match(Tab, {{proxy, '_'}, '$1', '$2'}), is_process_alive(Proxy)]),
@@ -1971,6 +1990,23 @@ second_final(#{tab := Tab}) ->
                 false -> ok
             end
     end.
+
+%% Whether the term of each worker node that runs has the list `Members'.
+%% See "Change of the coordinators" in `redwall_coordinator': an operator
+%% waits until every node has learned the list before the next change.
+workers_learned(Tab, Members) ->
+    Key = redwall_dst_client:term_key(),
+    Expected = lists:sort(Members),
+    Workers = [Node || [Node, Pid] <- ets:match(Tab, {{worker, '$1'}, '$2', '_'}), is_process_alive(Pid)],
+    lists:all(
+        fun(Node) ->
+            case eta_net:with_node(Node, fun() -> eta_ns:pt_get(Key, none) end) of
+                {_Change, List} -> lists:sort(List) =:= Expected;
+                none -> true
+            end
+        end,
+        Workers
+    ).
 
 %% The checks of a run with changes of the coordinators, at the end of
 %% the run. See "Runs with changes of the coordinators".

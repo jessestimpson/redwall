@@ -710,6 +710,41 @@ application_test_() ->
         end
     end}.
 
+%% Without the option `min_workers', `redwall_status:status/1' takes the
+%% `min_workers' of the candidate in the configuration of the cluster. One
+%% worker is fewer than 3, so the ClusterController does not recruit.
+status_min_workers_test_() ->
+    {timeout, 60, fun() ->
+        {ok, CState} = redwall_cstate_local:start(#{}),
+        Coordinators = {local, CState},
+        Candidate = maps:remove(coordinators, options(Coordinators)),
+        Config = #{
+            coordinators => Coordinators,
+            worker => #{poll_ms => 20, candidate => Candidate#{min_workers => 3}},
+            storage => #{poll_ms => 5}
+        },
+        try
+            {ok, _} = application:ensure_all_started(redwall),
+            {ok, _} = redwall:start_cluster(main, Config),
+            Registered = fun() ->
+                maps:get(workers, redwall_status:status(#{cluster => main})) =:= #{registered => 1, min => 3}
+            end,
+            ok = await(Registered, 100),
+            Status = redwall_status:status(#{}),
+            ?assertMatch(#{healthy := false, epoch := undefined, workers := #{registered := 1, min := 3}}, Status),
+            ?assert(lists:member({workers, 1, 3}, maps:get(problems, Status))),
+            %% The option replaces the value of the configuration.
+            ?assertMatch(#{workers := #{min := 1}}, redwall_status:status(#{cluster => main, min_workers => 1})),
+            %% A candidate without `min_workers' gives 1.
+            ok = redwall:stop_cluster(main),
+            {ok, _} = redwall:start_cluster(main, Config#{worker := #{poll_ms => 20, candidate => Candidate}}),
+            ?assertMatch(#{workers := #{min := 1}}, redwall_status:status(#{cluster => main}))
+        after
+            _ = application:stop(redwall),
+            exit(CState, kill)
+        end
+    end}.
+
 %% Two clusters of the application on one node, with two storage engines.
 %% The clusters share no data: a write in one cluster is not in the other.
 %% The process of an epoch of one cluster stops, and the other cluster

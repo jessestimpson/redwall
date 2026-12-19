@@ -183,6 +183,20 @@
 %% later epoch has locked it, so the process of an ended epoch stops at
 %% its next commit.
 %%
+%% If a LogServer has not answered a record `push_timeout_ms'
+%% milliseconds after the process sent it, the process stops in the same
+%% way, with the reason `{shutdown, {log, LSN, push_timeout}}'. The default
+%% is 1,000 ms. A LogServer stores a record only after the record with the
+%% previous LSN. A LogServer that did not receive one record, or that
+%% does not answer, therefore stops every later commit of the epoch. The
+%% ClusterController then recruits a new epoch, and the recovery decides
+%% which records the database keeps. FoundationDB ends a generation in
+%% the same way when its failure monitor finds that a TLog does not
+%% answer. Erlang distribution loses a message only with its connection,
+%% and the monitor of the request then ends the epoch. The time limit
+%% also ends the epoch when the LogServer runs and does not answer, and
+%% when the simulation drops a message without a signal.
+%%
 %% `commit/2' also returns `{error, commit_unknown_result}' when the
 %% process does not answer in time or is not alive.
 %%
@@ -251,7 +265,11 @@
     batch_depth => pos_integer(),
     %% Whether the requests for a read version that arrive during a
     %% confirmation share the next confirmation. The default is `true'.
-    read_version_share => boolean()
+    read_version_share => boolean(),
+    %% The time in milliseconds that the process waits for every
+    %% LogServer to answer a record before it stops. The default is
+    %% 1,000. See "Failure".
+    push_timeout_ms => pos_integer()
 }.
 
 %% A transaction. `reads' are the keys that the transaction read at
@@ -345,6 +363,7 @@
     commits = #{} :: #{version() => #commit{}},
     batch_ms = 1 :: non_neg_integer(),
     batch_max = 1000 :: pos_integer(),
+    push_timeout_ms = 1000 :: pos_integer(),
     %% The open batch: the client, the part for the Resolver and the entry
     %% of each transaction, with the last transaction first.
     batch = [] :: [{gen_server:from(), redwall_resolver:transaction(), term()}],
@@ -511,6 +530,7 @@ init(Options) ->
         confirm = maps:get(confirm, Options, true),
         batch_ms = maps:get(batch_ms, Options, 1),
         batch_max = maps:get(batch_max, Options, 1000),
+        push_timeout_ms = maps:get(push_timeout_ms, Options, 1000),
         batch_idle = maps:get(batch_idle, Options, true),
         batch_depth = maps:get(batch_depth, Options, 1),
         read_version_share = maps:get(read_version_share, Options, true),
@@ -649,6 +669,13 @@ handle_info(close_batch, State = #state{batch = []}) ->
     {noreply, State};
 handle_info(close_batch, State) ->
     close_batch(State);
+handle_info({push_timeout, LSN}, State = #state{commits = Commits}) ->
+    case Commits of
+        #{LSN := #commit{left = Left}} when Left > 0 ->
+            fail({shutdown, {log, LSN, push_timeout}}, State);
+        _Committed ->
+            {noreply, State}
+    end;
 handle_info(Message, State = #state{requests = Requests}) ->
     case gen_server:check_response(Message, Requests, true) of
         {{reply, Reply}, Label, Waiting} ->
@@ -825,6 +852,7 @@ push(LSN, State = #state{logs = Logs, replication = Replication, commits = Commi
         false ->
             Replicas = redwall_log:replicas(Logs, Replication, LSN),
             Requests = send_pushes(Pids, Replicas, LSN, State, State#state.requests),
+            _ = erlang:send_after(State#state.push_timeout_ms, self(), {push_timeout, LSN}),
             Pushed = Commits#{LSN := Commit#commit{left = acks_needed(State)}},
             {noreply, State#state{requests = Requests, commits = Pushed}}
     end.

@@ -203,11 +203,17 @@ form(Coordinators) ->
 %% state. Every coordinator must run. The function returns `ok' when every
 %% coordinator has stored the configuration and the coordinated state has
 %% the list. It can be called again after an error.
+%%
+%% When the coordinator of this node, or else the first coordinator of the
+%% list, knows no leader, the function asks that coordinator to campaign
+%% at once with `peace:trigger_election/1'. The function then does not
+%% wait for an election timeout before it writes the list.
 -spec form([peace:server_id()], timeout()) -> ok | {error, term()}.
 form(Coordinators, Timeout) ->
     Deadline = deadline(Timeout),
     case peace:form_cluster(Coordinators, majority, Timeout) of
         {ok, _Formed, []} ->
+            ok = start_election(Coordinators),
             write_list(Coordinators, 0, Coordinators, Deadline);
         {ok, _Formed, NotFormed} ->
             {error, {not_formed, NotFormed}};
@@ -356,6 +362,24 @@ retry_write_list(Servers, Change, Coordinators, Deadline, Reason) ->
             write_list(Servers, Change, Coordinators, Deadline);
         false ->
             {error, Reason}
+    end.
+
+%% A new peace cluster has no leader until the election timer of a server
+%% expires, after between `election_timeout_ms' and twice that time. The
+%% function asks one coordinator to campaign at once: the coordinator of
+%% this node if the list has one, or else the first of the list. A
+%% campaign that peace starts this way has no pre-vote, so it can depose a
+%% leader. The function therefore starts it only when the coordinator
+%% knows no leader, as after the first `form/1'.
+start_election(Coordinators) ->
+    Server =
+        case lists:keyfind(node(), 2, Coordinators) of
+            false -> hd(Coordinators);
+            Local -> Local
+        end,
+    case peace:overview(Server) of
+        #{leader := undefined} -> peace:trigger_election(Server);
+        _Overview -> ok
     end.
 
 deadline(infinity) ->

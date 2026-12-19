@@ -26,9 +26,12 @@ ids(Count) ->
 
 %% Starts a coordinator without a link to the test process.
 start(Id, Dir) ->
+    start(Id, Dir, 100).
+
+start(Id, Dir, ElectionMs) ->
     Parent = self(),
     Starter = spawn(fun() ->
-        Parent ! {self(), redwall_coordinator:start_link(#{id => Id, dir => Dir, election_timeout_ms => 100})},
+        Parent ! {self(), redwall_coordinator:start_link(#{id => Id, dir => Dir, election_timeout_ms => ElectionMs})},
         receive
             stop -> ok
         end
@@ -80,6 +83,25 @@ config_test() ->
         }},
         redwall_coordinator:config(#{id => Id, dir => "/tmp/x", election_timeout_ms => 100, wal => #{checkpoint_chunk_bytes => 64}})
     ).
+
+%% `form/1' does not wait for an election timeout. The coordinators have
+%% an election timeout of 60 s, longer than the 5 s time limit of
+%% `form/1', so the call returns `ok' only if it starts an election.
+form_election_test_() ->
+    {timeout, 60, fun() ->
+        {ok, _} = application:ensure_all_started(peace),
+        Dir = dir(),
+        Ids = ids(),
+        Coordinators = [start(Id, Dir, 60000) || Id <- Ids],
+        try
+            {Micros, Result} = timer:tc(redwall_coordinator, form, [Ids]),
+            ?assertEqual(ok, Result),
+            ?assert(Micros < 5000000),
+            ?assertMatch({ok, #{coordinators := {1, Ids}}}, redwall_cstate:read(Ids, 1000))
+        after
+            [kill(Coordinator) || Coordinator <- Coordinators]
+        end
+    end}.
 
 %% The coordinated state is on the disk: it is the same after the stop of
 %% one coordinator and after the stop of every coordinator.

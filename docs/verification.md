@@ -439,6 +439,15 @@ with changes of the coordinators", describes the workload:
   in an empty directory, then calls `redwall_coordinator:replace/3`.
 - After a change, the harness writes the new list to the configuration
   of every node, which a new worker node reads.
+- A change waits until every worker node that runs has the list of the
+  last change, as the operator rule in `redwall_coordinator` requires.
+  The statistic `coordinator_change_waits` counts the operations that
+  waited. Before 2026-12-19 the harness did not wait. Seed 8 of
+  `peace_second_cluster_test_` then made three changes before four
+  worker nodes read the coordinated state, and the list of those nodes
+  had no member left (`coordinators_learned`). This is the limitation
+  of a change without a common coordinator, not a defect of the
+  change.
 
 The checks at the end of a run are `coordinator_change_done`,
 `coordinator_members`, `coordinator_list` and `coordinators_learned`,
@@ -459,17 +468,21 @@ The first version of the workload found a defect in
 `change/2` and `replace/2` now wait until every coordinator of the list
 has a commit index at or above the commit index of the leader that
 answered. The planted defect `no_apply_wait` removes the wait from a
-replacement, and seed 11 finds it.
+replacement. Seed 11 found it on 2026-12-18. After the forced election
+of `form/1` on 2026-12-19, seed 67 finds it with `stale_leader`: at the
+end of the run, the three coordinators run and each is a follower, and
+the ClusterController of term 1 cannot read term 2 of the coordinated
+state.
 
-Results of `make dst` on 2026-12-18, with peace at commit `2cdddf0`. The 82 tests pass in 438 s.
+Results of `make dst` on 2026-12-19, with peace at commit `2cdddf0`. The 82 tests pass in 494 s.
 
 | Test | Runs | Result |
 |---|---|---|
-| `peace_coordinator_changes_test_` | 100 seeds, 80 operations each | No violation, and each run ends with a leader and an epoch. 233 acknowledged transactions, 66 changes and 64 replacements of a coordinator, 86 kills of a coordinator, of which 16 times every coordinator, 151 kills of a worker node, 57 partitions, 313 recoveries, 136 elections |
-| `peace_second_cluster_test_` | 50 seeds, with a second cluster | No violation. 120 acknowledged transactions of the first cluster, 30 changes and 30 replacements of a coordinator, 37 kills of a coordinator |
-| Planted defect `no_list_write`: a change does not write the list to the coordinated state | Seeds from 1 | Found at seed 4, `coordinator_list` |
+| `peace_coordinator_changes_test_` | 100 seeds, 80 operations each | No violation, and each run ends with a leader and an epoch. 382 acknowledged transactions, 68 changes and 83 replacements of a coordinator, 6 changes that waited for the worker nodes, 98 kills of a coordinator, of which 16 times every coordinator, 181 kills of a worker node, 63 partitions, 424 recoveries, 145 elections |
+| `peace_second_cluster_test_` | 50 seeds, with a second cluster | No violation. 140 acknowledged transactions of the first cluster, 32 changes and 46 replacements of a coordinator, 3 changes that waited for the worker nodes, 36 kills of a coordinator |
+| Planted defect `no_list_write`: a change does not write the list to the coordinated state | Seeds from 1 | Found at seed 2, `coordinator_list` |
 | Planted defect `fixed_coordinators`: the workers keep the first list of the coordinators | Seeds from 1 | Found at seed 1, `coordinators_learned` |
-| Planted defect `no_apply_wait`: a replacement does not wait for the application of the configuration | Seeds from 1 | Found at seed 11, `epoch`: the run ends without an epoch |
+| Planted defect `no_apply_wait`: a replacement does not wait for the application of the configuration | Seeds from 1 | Found at seed 67, `stale_leader`: the coordinators have no leader at the end of the run |
 
 
 ### Runs with two clusters
@@ -501,12 +514,19 @@ retried through the faults and committed later. The history of cluster
 `b` in its LogServers was serializable. The final client now waits until
 every other client of cluster `b` has ended.
 
-Results of `make dst` on 2026-12-18:
+On 2026-12-19 two more failures came from new schedules:
+
+| Seed | Check | Cause | Change |
+|---|---|---|---|
+| 50 | `b_counter` | A client recorded itself only when it first ran. The final client ran before the client of the last operation, and did not wait for it | The harness records each client of cluster `b` when it starts the client |
+| 30, 40 | `b_live` | At seed 30, the simulation dropped the first record of epoch 2 to one LogServer. That LogServer stayed at the Recovery Version, and the Proxy waited for it without a time limit. Seed 40 had the same symptom and was not traced | The Proxy stops when a LogServer has not answered a record in `push_timeout_ms`. See [transactions.md](transactions.md) |
+
+Results of `make dst` on 2026-12-19:
 
 | Test | Runs | Result |
 |---|---|---|
-| `second_cluster_test_` | 100 seeds, 80 operations each | No violation, and each run ends with a leader and an epoch of the first cluster and a final transaction of the second cluster. 357 acknowledged transactions of the first cluster, 511 acknowledged increments of the second cluster, 0 failed final transactions, 234 kills of a worker node, 127 kills of a ClusterController, 60 partitions |
-| `peace_second_cluster_test_` | 50 seeds, with a peace cluster and changes of the coordinators of the first cluster | No violation. 296 acknowledged increments of the second cluster, 64 kills of a worker node |
+| `second_cluster_test_` | 100 seeds, 80 operations each | No violation, and each run ends with a leader and an epoch of the first cluster and a final transaction of the second cluster. 357 acknowledged transactions of the first cluster, 513 acknowledged increments of the second cluster, 0 failed final transactions, 234 kills of a worker node, 127 kills of a ClusterController, 60 partitions |
+| `peace_second_cluster_test_` | 50 seeds, with a peace cluster and changes of the coordinators of the first cluster | No violation. 287 acknowledged increments of the second cluster, 95 kills of a worker node |
 | Planted defect `wrong_cluster`: the clients of the second cluster open the Proxy and the StorageServers of the first cluster | Seeds from 1 | Found at seed 5, `isolation` |
 
 

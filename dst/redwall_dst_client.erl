@@ -171,7 +171,6 @@ second_worker(TabB, LocalB, Node, Class, Candidate) ->
 b_transaction(Tab, TabB, C, R, Mode) ->
     ?ETA_LABEL({b_transaction, C}),
     ok = join(Tab, Mode),
-    true = ets:insert(TabB, {{b_client, C}, self()}),
     Key = lists:nth(R rem 4 + 1, keys()),
     try
         Db =
@@ -195,7 +194,8 @@ b_transaction(Tab, TabB, C, R, Mode) ->
 %% The transaction of the second cluster after the last operation of the
 %% run, on a worker node. The client waits until every other client of the
 %% second cluster has ended, because a client can commit long after its
-%% operation. It then tries until the increment commits, and reads the
+%% operation. The harness records the row `{b_client, C}' of a client when
+%% it starts the client, before the client runs. It then tries until the increment commits, and reads the
 %% counter in a second transaction. It records the row `b_final'. The
 %% worker of the node can start after the client.
 b_final(Tab, TabB, C) ->

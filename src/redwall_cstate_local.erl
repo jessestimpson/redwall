@@ -78,7 +78,8 @@ init(Options) ->
 handle_call(read, _From, State = {CState, _Cas}) ->
     {reply, {ok, CState}, State};
 handle_call({propose, Value}, _From, {CState, Cas}) ->
-    {Applied, Reply} = redwall_cstate:apply(#{}, Value, without_cas(Value, CState, Cas)),
+    %% `redwall_cstate:apply/3' does not read the metadata of peace.
+    {Applied, Reply} = redwall_cstate:apply(#{index => 1}, Value, without_cas(Value, CState, Cas)),
     {reply, Reply, {Applied, Cas}}.
 
 %% @private

@@ -1005,13 +1005,14 @@ fixed_coordinators_is_found_test_() ->
 %% has decided the final configuration, and does not wait until every
 %% coordinator has applied it. A later replacement can then leave the
 %% peace cluster without a quorum for a candidate, and the run ends
-%% without an epoch or without a leader. The same seed passes without the
-%% defect.
+%% without an epoch or without a leader. A ClusterController of an older
+%% term then cannot read the term of the coordinated state, and stays a
+%% leader (`stale_leader'). The same seed passes without the defect.
 no_apply_wait_is_found_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         {Seed, Violation} = first_violation(lists:seq(1, 100), fun(Seed) -> coordinator_changes(Seed, no_apply_wait) end),
         ?debugFmt("no_apply_wait: seed ~p, ~p", [Seed, Violation]),
-        ?assert(lists:member(maps:get(property, Violation), [epoch, leader, coordinator_change_done]), Violation),
+        ?assert(lists:member(maps:get(property, Violation), [epoch, leader, stale_leader, coordinator_change_done]), Violation),
         ?assertEqual(ok, maps:get(outcome, run(coordinator_changes(Seed, correct))), {seed, Seed})
     end}.
 

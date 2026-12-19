@@ -288,10 +288,17 @@ took about 3 s.
   with each read up to their poll interval. Before, each of them waited
   for its poll interval, which is 1,000 ms for the worker and 500 ms for
   the StorageServer.
-- A peace cluster has no leader until an election timeout has passed.
-  `peace:trigger_election/1` starts an election at once. A caller that
-  starts a peace cluster for redwall calls it after
-  `peace:start_cluster/3`.
+- A peace cluster has no leader until the election timer of a server
+  expires, after between `election_timeout_ms` (default 1,000 ms) and
+  twice that time. `peace:trigger_election/1` starts an election at
+  once. `redwall_coordinator:form/1` calls it after
+  `peace:form_cluster/3` on the coordinator of the node, or else on the
+  first coordinator of the list, when that coordinator knows no leader.
+  A forced campaign has no pre-vote and can depose a leader, so `form/1`
+  does not call it when a leader is known. On 2026-12-19, on three
+  Erlang nodes of one computer, `form/1` took 1,075 ms to 1,481 ms in 3
+  runs without the call, and 2 ms with it, after a `peace:form_cluster/3`
+  of 3 ms.
 - The same early reads shorten the time after a recovery in which a
   read of a client waits: a StorageServer follows the epoch after a
   recovery within some 10 ms. Before, it followed at its poll interval.
@@ -322,13 +329,18 @@ FoundationDB reports the same two numbers for zones in the
 `fault_tolerance` section of its status.
 
 ```erlang
-redwall_status:status(#{cluster => main, min_workers => 2}).
+redwall_status:status(#{cluster => main}).
 ```
 
-The option `cluster` names the cluster. The default is the only cluster
-of the node. The option `coordinators` names the coordinated state in
-the place of the cluster. The status examines the coordinators of the
-list of the coordinated state.
+The options of `status/1`:
+
+| Option | Meaning | Default |
+|---|---|---|
+| `cluster` | The name of the cluster | The only cluster of the node |
+| `coordinators` | The coordinated state, in the place of the cluster. The status examines the coordinators of the list of the coordinated state | The servers of the cluster |
+| `min_workers` | The number of workers that a ClusterController needs to recruit | The `min_workers` of the candidate in the configuration of the cluster on this node. 1 if that configuration has no candidate or no `min_workers`, and with the option `coordinators` |
+| `storages` | The StorageServers to examine | The StorageServers of the coordinated state |
+| `timeout` | The time limit of each request, in milliseconds | 1,000 |
 
 | Key of the result | Meaning |
 |---|---|
@@ -349,8 +361,6 @@ list of the coordinated state.
 - An operator who restarts the nodes one after another stops a node only
   if it is in `safe_to_stop`, and waits for `healthy` before the next
   node.
-- Without the option `storages`, the StorageServers are the
-  StorageServers of the coordinated state.
 - Limitations: the function asks the processes one after another, and
   does not examine partitions.
 

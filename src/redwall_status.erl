@@ -101,6 +101,12 @@
 %% Without `cluster', the cluster is `redwall_cluster:default()'. When the
 %% coordinated state has a list of the coordinators, the function
 %% examines the coordinators of that list.
+%%
+%% `min_workers' is the number of workers that a ClusterController needs
+%% to recruit. Without the option, the value is the `min_workers' of the
+%% candidate in the configuration of the cluster on this node
+%% (`redwall_cluster:config/1'). The value is 1 if that configuration has
+%% no candidate or no `min_workers', and with the option `coordinators'.
 -type options() :: #{
     cluster => redwall_cluster:name(),
     coordinators => redwall_cstate:servers(),
@@ -236,7 +242,7 @@ read_cluster(Options) ->
         controller = Controller,
         workers = Workers,
         given_epoch = GivenEpoch,
-        min_workers = maps:get(min_workers, Options, 1),
+        min_workers = min_workers(Options),
         storages = mark_current_storages(Storages)
     }.
 
@@ -256,6 +262,23 @@ is_registered_on(Node, Name, Timeout) ->
 %% A process with the registered name runs on this node.
 registered(Name) ->
     is_pid(whereis(Name)).
+
+%% The option `min_workers', or else the `min_workers' of the candidate in
+%% the configuration of the cluster on this node, or else 1.
+min_workers(#{min_workers := MinWorkers}) ->
+    MinWorkers;
+min_workers(#{coordinators := _Servers}) ->
+    1;
+min_workers(#{cluster := Cluster}) ->
+    cluster_min_workers(Cluster);
+min_workers(#{}) ->
+    cluster_min_workers(redwall_cluster:default()).
+
+cluster_min_workers(Cluster) ->
+    case redwall_cluster:config(Cluster) of
+        {ok, #{worker := #{candidate := #{min_workers := MinWorkers}}}} -> MinWorkers;
+        _Config -> 1
+    end.
 
 servers(#{coordinators := Servers}) ->
     Servers;
