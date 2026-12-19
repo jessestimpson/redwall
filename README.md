@@ -37,7 +37,8 @@ redwall within the bound that the entry states.
 
 ## Status
 
-redwall is experimental. It is not ready for data that must not be lost.
+redwall is experimental. Notably, there exists only one storage engine,
+which is in-memory. A durable storage engine is on the roadmap.
 
 | Part | Status |
 |---|---|
@@ -55,9 +56,14 @@ redwall is experimental. It is not ready for data that must not be lost.
 
 ## Example
 
-`sys.config` for the node `a@host` of a cluster of three nodes. Each
-node runs every role. The other two nodes have the ids `{c2, 'b@host'}`
-and `{c3, 'c@host'}`:
+Below is an excerpt of a `sys.config` for a single node called `a@host`
+in a cluster of three nodes. Under `redwall`, the env vars `coordinator`,
+`worker`, and `storage` each define a separate role of a process in redwall,
+and the value is the configuration for that role.
+
+In this example, the nodes `b@host` and `c@host` would also specify a
+`coordinator`, `worker`, and `storage` in the same manner, but with the
+ids `{c2, 'b@host'}` and `{c3, 'c@host'}`:
 
 ```erlang
 [
@@ -218,24 +224,9 @@ in memory, and a message between two nodes has no network delay.
 
 The most important limitations are:
 
-- redwall has one storage engine, `ets`. The following holds for a
-  cluster with this engine:
-  - The LogServers and the StorageServers keep their data in memory.
-    After the stop of every node, the cluster starts without data.
-  - When the LogServers of an epoch are lost, the recovery resets the
-    database, and the cluster continues without data. The log and the
-    status report a reset.
-- A storage engine that keeps the data over the stop of every node does
-  not exist. It also needs LogServers on disk, or a recovery from the
-  StorageServers.
+- redwall has one storage engine, `ets`, which stores data in memory only.
 - Each StorageServer has every key. The key space has no shards.
-- One process performs the conflict checks of an epoch. redwall cannot
-  add Proxies or Resolvers.
-- The client has a part of the functions of erlfdb. It has no atomic
-  operations, no versionstamps, no transaction options and no tenants.
-- redwall does not send a message again. A lost message to a LogServer
-  stops the commits of the epoch until the next recovery.
-- The coordinators of a cluster cannot change.
+- We do not yet support the complete FDB API surface.
 
 [docs/limitations.md](docs/limitations.md) has the complete list.
 
@@ -256,20 +247,8 @@ The most important limitations are:
 ## Requirements
 
 - Erlang/OTP 28 and rebar3.
-- peace. `rebar.config` declares it as a git dependency, and `rebar.lock`
-  records its commit. `rebar3 upgrade peace` moves the lock to the newest
-  commit of the branch `main`. The `dst` profile of `rebar.config` also
-  declares peace, with the commit in `rebar.lock`, so that `make dst`,
-  `make trace` and `make porcupine` use a copy of peace compiled with
-  `DST`. A change of the commit of peace changes both files. For local
-  development, link a checkout at `_checkouts/peace`.
-- eta, for `make dst` only. The `dst` profile of `rebar.config` declares
-  it and fixes its commit, because `rebar.lock` does not hold the
-  dependencies of a profile. For local development, link a checkout at
-  `_checkouts/eta`.
 - Go, for `make porcupine` only.
 - Java, for `make trace`, `make tlc` and `make tlc-long`.
-- A checkout in `_checkouts` replaces the recorded commit.
 - Java 11 or later for the TLC targets. The TLC jar is in `formal/vendor`.
 
 ## Source layout
