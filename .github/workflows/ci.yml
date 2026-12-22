@@ -59,3 +59,62 @@ jobs:
           path: |
             _build/dst-logs/*.log
             _build/dst-logs/times*
+
+  porcupine:
+    name: Strict serializability
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: ${{ env.OTP_VERSION }}
+          rebar3-version: ${{ env.REBAR3_VERSION }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache-dependency-path: dst/porcupine/go.sum
+
+      - name: Porcupine
+        run: dst/run.sh -s porcupine -j "$(nproc)"
+
+      - name: Upload the output of the tests
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: porcupine-logs
+          path: |
+            _build/porcupine-logs/*.log
+            _build/histories
+
+  trace:
+    name: Trace validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: ${{ env.OTP_VERSION }}
+          rebar3-version: ${{ env.REBAR3_VERSION }}
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      # The jar of TLC is in formal/vendor.
+      - name: Trace validation
+        run: dst/run.sh -s trace -j "$(nproc)"
+
+      - name: Upload the output of the tests
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: trace-logs
+          path: |
+            _build/trace-logs/*.log
+            _build/traces

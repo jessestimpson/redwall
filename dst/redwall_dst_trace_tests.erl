@@ -65,13 +65,22 @@ first_rejected(Prefix, [Seed | Seeds], OptsFun) ->
 
 opts(Seed, Config) -> redwall_dst_tests:opts(Seed, Config).
 
-%% Runs without kills, partitions and lost messages.
-calm_test_() ->
-    {timeout, ?TIMEOUT, fun() -> exercised(sweep("calm", lists:seq(1, 40), fun redwall_dst_tests:calm/1)) end}.
+%% The sweeps with the most work are divided into shards, because
+%% `dst/run.sh' runs several tests at the same time.
 
-%% Kills, partitions, and lost and delayed messages.
-faults_test_() ->
-    {timeout, ?TIMEOUT, fun() -> exercised(sweep("faults", lists:seq(1, 100), fun(Seed) -> opts(Seed, #{}) end)) end}.
+%% Runs without kills, partitions and lost messages. 40 seeds in 2 shards.
+calm_1_test_() -> calm_shard(1, 20).
+calm_2_test_() -> calm_shard(21, 40).
+
+calm_shard(From, To) ->
+    {timeout, ?TIMEOUT, fun() -> exercised(sweep("calm", lists:seq(From, To), fun redwall_dst_tests:calm/1)) end}.
+
+%% Kills, partitions, and lost and delayed messages. 100 seeds in 2 shards.
+faults_1_test_() -> faults_shard(1, 50).
+faults_2_test_() -> faults_shard(51, 100).
+
+faults_shard(From, To) ->
+    {timeout, ?TIMEOUT, fun() -> exercised(sweep("faults", lists:seq(From, To), fun(Seed) -> opts(Seed, #{}) end)) end}.
 
 %% ClusterControllers recruit the Sequencers, with faults.
 controller_faults_test_() ->

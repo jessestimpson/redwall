@@ -1,6 +1,7 @@
 %% This module is the simulation suite. `make dst' runs each test in a node
 %% of its own (`dst/run.sh'), and `make dst-serial' runs the tests in one
-%% node. A node must have one scheduler thread (`+S 1'), as the suite of
+%% node. `make quick' runs about 1 seed in 10 of the tests without a
+%% planted defect. A node must have one scheduler thread (`+S 1'), as the suite of
 %% peace does.
 -module(redwall_dst_tests).
 
@@ -14,6 +15,10 @@
 
 %% The limit for one test, in seconds.
 -define(TIMEOUT, 600).
+
+%% Asserts a limit of a statistic of a sweep. The limits are for all the
+%% seeds of the sweep, so the quick form of the suite does not assert them.
+-define(assertCount(Condition, Comment), (quick() orelse ?assert(Condition, Comment))).
 
 opts(Seed, Config) ->
     #{
@@ -99,7 +104,7 @@ determinism_test_() ->
                     {seed, Seed}
                 )
             end,
-            lists:seq(1, 20)
+            seeds(1, 20)
         )
     end}.
 
@@ -123,7 +128,7 @@ controller_determinism_test_() ->
                 Replayed = eta_run:replay(redwall_dst, maps:get(trace, First), Opts),
                 ?assertEqual({maps:get(outcome, First), 0}, {maps:get(outcome, Replayed), maps:get(skipped, Replayed)}, {seed, Seed})
             end,
-            [{Kind, Seed} || Kind <- Kinds, Seed <- lists:seq(1, 6)]
+            [{Kind, Seed} || Kind <- Kinds, Seed <- seeds(1, 6)]
         )
     end}.
 
@@ -145,10 +150,10 @@ calm_shard(Shard) ->
         Stats = redwall_dst:stats(),
         ?debugFmt("calm ~p: ~p", [Shard, Stats]),
         ok = write_stats({calm, Shard}, Stats),
-        ?assert(maps:get(acks, Stats, 0) > 1000, Stats),
-        ?assert(maps:get(recoveries, Stats, 0) > 25, Stats),
-        ?assert(maps:get(batched, Stats, 0) > 60, Stats),
-        ?assert(maps:get(range_acks, Stats, 0) > 100, Stats)
+        ?assertCount(maps:get(acks, Stats, 0) > 1000, Stats),
+        ?assertCount(maps:get(recoveries, Stats, 0) > 25, Stats),
+        ?assertCount(maps:get(batched, Stats, 0) > 60, Stats),
+        ?assertCount(maps:get(range_acks, Stats, 0) > 100, Stats)
     end}.
 
 %% Runs with kills of LogServers, Sequencers, Proxies, Resolvers and the
@@ -169,45 +174,45 @@ faults_shard(Shard) ->
         %% A transaction has 3 steps with messages: the read version, the
         %% reads and the commit. With faults, about 1 transaction in 12 is
         %% acknowledged.
-        ?assert(maps:get(acks, Stats, 0) > 150, Stats),
-        ?assert(maps:get(kills_log, Stats, 0) > 15, Stats),
-        ?assert(maps:get(kills_sequencer, Stats, 0) > 15, Stats),
-        ?assert(maps:get(kills_proxy, Stats, 0) > 15, Stats),
-        ?assert(maps:get(kills_resolver, Stats, 0) > 15, Stats),
+        ?assertCount(maps:get(acks, Stats, 0) > 150, Stats),
+        ?assertCount(maps:get(kills_log, Stats, 0) > 15, Stats),
+        ?assertCount(maps:get(kills_sequencer, Stats, 0) > 15, Stats),
+        ?assertCount(maps:get(kills_proxy, Stats, 0) > 15, Stats),
+        ?assertCount(maps:get(kills_resolver, Stats, 0) > 15, Stats),
         %% The harness killed StorageServers, and clients read from a
         %% StorageServer that started after a kill.
-        ?assert(maps:get(kills_storage, Stats, 0) > 15, Stats),
-        ?assert(maps:get(reads_after_restart, Stats, 0) > 100, Stats),
+        ?assertCount(maps:get(kills_storage, Stats, 0) > 15, Stats),
+        ?assertCount(maps:get(reads_after_restart, Stats, 0) > 100, Stats),
         %% Runs had several StorageServers, clients read while one of
         %% them was not alive, and clients read by message only.
-        ?assert(maps:get(storages, Stats, 0) > 150, Stats),
-        ?assert(maps:get(reads_with_one_down, Stats, 0) > 3, Stats),
-        ?assert(maps:get(reads_by_message, Stats, 0) > 100, Stats),
+        ?assertCount(maps:get(storages, Stats, 0) > 150, Stats),
+        ?assertCount(maps:get(reads_with_one_down, Stats, 0) > 3, Stats),
+        ?assertCount(maps:get(reads_by_message, Stats, 0) > 100, Stats),
         %% Clients read values, and the StorageServer removed writes that a
         %% recovery discarded.
-        ?assert(maps:get(reads, Stats, 0) > 750, Stats),
+        ?assertCount(maps:get(reads, Stats, 0) > 750, Stats),
         %% Clients read key ranges, and transactions with a read range were
         %% acknowledged.
-        ?assert(maps:get(range_reads, Stats, 0) > 300, Stats),
-        ?assert(maps:get(range_acks, Stats, 0) > 20, Stats),
+        ?assertCount(maps:get(range_reads, Stats, 0) > 300, Stats),
+        ?assertCount(maps:get(range_acks, Stats, 0) > 20, Stats),
         %% Acknowledged transactions cleared keys.
-        ?assert(maps:get(clears, Stats, 0) > 15, Stats),
+        ?assertCount(maps:get(clears, Stats, 0) > 15, Stats),
         %% Acknowledged transactions had their LSN together with another
         %% acknowledged transaction.
-        ?assert(maps:get(batched, Stats, 0) > 10, Stats),
-        ?assert(maps:get(rollbacks, Stats, 0) > 2, Stats),
+        ?assertCount(maps:get(batched, Stats, 0) > 10, Stats),
+        ?assertCount(maps:get(rollbacks, Stats, 0) > 2, Stats),
         %% Reads were below the MVCC window of the StorageServer. With the
         %% direct reads of the client library, a shard has 2 to 15 of
         %% them.
-        ?assert(maps:get(read_too_old, Stats, 0) > 0, Stats),
-        ?assert(maps:get(partitions, Stats, 0) > 15, Stats),
+        ?assertCount(maps:get(read_too_old, Stats, 0) > 0, Stats),
+        ?assertCount(maps:get(partitions, Stats, 0) > 15, Stats),
         %% The Resolver rejected transactions for a conflict, and for a
         %% read version of an earlier epoch.
-        ?assert(maps:get(not_committed, Stats, 0) > 150, Stats),
-        ?assert(maps:get(too_old, Stats, 0) > 2, Stats),
+        ?assertCount(maps:get(not_committed, Stats, 0) > 150, Stats),
+        ?assertCount(maps:get(too_old, Stats, 0) > 2, Stats),
         %% A Proxy of an ended epoch refused a read version.
-        ?assert(maps:get(no_read_version, Stats, 0) > 15, Stats),
-        ?assert(maps:get(runs_with_three_epochs, Stats, 0) > 15, Stats)
+        ?assertCount(maps:get(no_read_version, Stats, 0) > 15, Stats),
+        ?assertCount(maps:get(runs_with_three_epochs, Stats, 0) > 15, Stats)
     end}.
 
 %% Runs in which ClusterControllers recruit the Sequencers. A run has 8
@@ -219,17 +224,17 @@ faults_shard(Shard) ->
 controller_calm_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = redwall_dst:reset_stats(),
-        sweep(lists:seq(1, 50), fun(Seed) -> (opts(Seed, #{faults => false, controller => true, last_op => 80}))#{net => true, settle_steps => 20000} end),
+        sweep(seeds(1, 50), fun(Seed) -> (opts(Seed, #{faults => false, controller => true, last_op => 80}))#{net => true, settle_steps => 20000} end),
         Stats = redwall_dst:stats(),
         ?debugFmt("controller calm: ~p", [Stats]),
         ok = write_stats({controller_calm, 1}, Stats),
-        ?assert(maps:get(acks, Stats, 0) > 1000, Stats),
-        ?assert(maps:get(recoveries, Stats, 0) > 200, Stats),
+        ?assertCount(maps:get(acks, Stats, 0) > 1000, Stats),
+        ?assertCount(maps:get(recoveries, Stats, 0) > 200, Stats),
         %% Each run has one election.
-        ?assertEqual(50, maps:get(leaders, Stats, 0), Stats),
+        ?assertCount(maps:get(leaders, Stats, 0) =:= 50, Stats),
         %% A recovery fails when a Sequencer of an abandoned attempt still
         %% runs and raises the recovery count.
-        ?assert(maps:get(recoveries_failed, Stats, 0) < 5, Stats)
+        ?assertCount(maps:get(recoveries_failed, Stats, 0) < 5, Stats)
     end}.
 
 %% Runs with kills of worker nodes, partitions, and lost and delayed
@@ -245,21 +250,21 @@ controller_faults_shard(Shard) ->
         Stats = redwall_dst:stats(),
         ?debugFmt("controller faults ~p: ~p", [Shard, Stats]),
         ok = write_stats({controller_faults, Shard}, Stats),
-        ?assert(maps:get(acks, Stats, 0) > 150, Stats),
-        ?assert(maps:get(recoveries, Stats, 0) > 300, Stats),
+        ?assertCount(maps:get(acks, Stats, 0) > 150, Stats),
+        ?assertCount(maps:get(recoveries, Stats, 0) > 300, Stats),
         %% The harness killed worker nodes with each role and with the
         %% leader, and another candidate won an election.
-        ?assert(maps:get(kills_log, Stats, 0) > 30, Stats),
-        ?assert(maps:get(kills_sequencer, Stats, 0) > 30, Stats),
-        ?assert(maps:get(kills_proxy, Stats, 0) > 10, Stats),
-        ?assert(maps:get(kills_resolver, Stats, 0) > 8, Stats),
-        ?assert(maps:get(kills_controller, Stats, 0) > 30, Stats),
-        ?assert(maps:get(leaders, Stats, 0) > 120, Stats),
+        ?assertCount(maps:get(kills_log, Stats, 0) > 30, Stats),
+        ?assertCount(maps:get(kills_sequencer, Stats, 0) > 30, Stats),
+        ?assertCount(maps:get(kills_proxy, Stats, 0) > 10, Stats),
+        ?assertCount(maps:get(kills_resolver, Stats, 0) > 8, Stats),
+        ?assertCount(maps:get(kills_controller, Stats, 0) > 30, Stats),
+        ?assertCount(maps:get(leaders, Stats, 0) > 120, Stats),
         %% A ClusterController started a recovery after the failure of a
         %% role.
-        ?assert(maps:get(role_failures, Stats, 0) > 80, Stats),
-        ?assert(maps:get(partitions, Stats, 0) > 15, Stats),
-        ?assert(maps:get(rollbacks, Stats, 0) > 20, Stats)
+        ?assertCount(maps:get(role_failures, Stats, 0) > 80, Stats),
+        ?assertCount(maps:get(partitions, Stats, 0) > 15, Stats),
+        ?assertCount(maps:get(rollbacks, Stats, 0) > 20, Stats)
     end}.
 
 %% Runs with kills, in which each cut is between two nodes with a
@@ -268,13 +273,13 @@ controller_faults_shard(Shard) ->
 controller_partitions_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = redwall_dst:reset_stats(),
-        sweep(lists:seq(1, 100), fun(Seed) -> controller_partitions(Seed, correct) end),
+        sweep(seeds(1, 100), fun(Seed) -> controller_partitions(Seed, correct) end),
         Stats = redwall_dst:stats(),
         ?debugFmt("controller partitions: ~p", [Stats]),
         ok = write_stats({controller_partitions, 1}, Stats),
-        ?assert(maps:get(partitions, Stats, 0) > 20, Stats),
-        ?assert(maps:get(runs_with_two_leaders, Stats, 0) > 10, Stats),
-        ?assert(maps:get(recoveries, Stats, 0) > 300, Stats)
+        ?assertCount(maps:get(partitions, Stats, 0) > 20, Stats),
+        ?assertCount(maps:get(runs_with_two_leaders, Stats, 0) > 10, Stats),
+        ?assertCount(maps:get(recoveries, Stats, 0) > 300, Stats)
     end}.
 
 controller_partitions(Seed, Mode) ->
@@ -307,13 +312,13 @@ recovered_proxy_down_test_() ->
 pop_calm_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = redwall_dst:reset_stats(),
-        sweep(lists:seq(1, 30), fun(Seed) -> (opts(Seed, #{faults => false, controller => true, pop => true, last_op => 80}))#{net => true, settle_steps => 20000} end),
+        sweep(seeds(1, 30), fun(Seed) -> (opts(Seed, #{faults => false, controller => true, pop => true, last_op => 80}))#{net => true, settle_steps => 20000} end),
         Stats = redwall_dst:stats(),
         ?debugFmt("pop calm: ~p", [Stats]),
         ok = write_stats({pop_calm, 1}, Stats),
-        ?assert(maps:get(acks, Stats, 0) > 500, Stats),
+        ?assertCount(maps:get(acks, Stats, 0) > 500, Stats),
         %% LogServers have discarded records.
-        ?assert(maps:get(popped_logs, Stats, 0) > 100, Stats)
+        ?assertCount(maps:get(popped_logs, Stats, 0) > 100, Stats)
     end}.
 
 %% Runs with kills of worker nodes and of StorageServers, partitions, and
@@ -321,16 +326,16 @@ pop_calm_test_() ->
 pop_faults_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = redwall_dst:reset_stats(),
-        sweep(lists:seq(1, 100), fun(Seed) -> pop(Seed, correct) end),
+        sweep(seeds(1, 100), fun(Seed) -> pop(Seed, correct) end),
         Stats = redwall_dst:stats(),
         ?debugFmt("pop faults: ~p", [Stats]),
         ok = write_stats({pop_faults, 1}, Stats),
-        ?assert(maps:get(acks, Stats, 0) > 50, Stats),
-        ?assert(maps:get(popped_logs, Stats, 0) > 50, Stats),
+        ?assertCount(maps:get(acks, Stats, 0) > 50, Stats),
+        ?assertCount(maps:get(popped_logs, Stats, 0) > 50, Stats),
         %% The harness killed StorageServers, and a new StorageServer
         %% copied the data from another one.
-        ?assert(maps:get(kills_storage, Stats, 0) > 5, Stats),
-        ?assert(maps:get(storage_copies, Stats, 0) > 5, Stats)
+        ?assertCount(maps:get(kills_storage, Stats, 0) > 5, Stats),
+        ?assertCount(maps:get(storage_copies, Stats, 0) > 5, Stats)
     end}.
 
 pop(Seed, Mode) ->
@@ -354,7 +359,7 @@ pop_determinism_test_() ->
                 Replayed = eta_run:replay(redwall_dst, maps:get(trace, First), Opts),
                 ?assertEqual({maps:get(outcome, First), 0}, {maps:get(outcome, Replayed), maps:get(skipped, Replayed)}, {seed, Seed})
             end,
-            [{Kind, Seed} || Kind <- Kinds, Seed <- lists:seq(1, 6)]
+            [{Kind, Seed} || Kind <- Kinds, Seed <- seeds(1, 6)]
         )
     end}.
 
@@ -365,16 +370,16 @@ pop_determinism_test_() ->
 pop_storage_kills_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = redwall_dst:reset_stats(),
-        sweep(lists:seq(1, 60), fun(Seed) -> (opts(Seed, #{faults => storage, controller => true, pop => true, last_op => 80}))#{net => true, settle_steps => 20000} end),
+        sweep(seeds(1, 60), fun(Seed) -> (opts(Seed, #{faults => storage, controller => true, pop => true, last_op => 80}))#{net => true, settle_steps => 20000} end),
         Stats = redwall_dst:stats(),
         ?debugFmt("pop storage kills: ~p", [Stats]),
         ok = write_stats({pop_storage_kills, 1}, Stats),
-        ?assert(maps:get(popped_logs, Stats, 0) > 100, Stats),
-        ?assert(maps:get(kills_storage, Stats, 0) > 50, Stats),
-        ?assert(maps:get(storage_copies, Stats, 0) > 20, Stats),
+        ?assertCount(maps:get(popped_logs, Stats, 0) > 100, Stats),
+        ?assertCount(maps:get(kills_storage, Stats, 0) > 50, Stats),
+        ?assertCount(maps:get(storage_copies, Stats, 0) > 20, Stats),
         %% A StorageServer received the answer that a LogServer has
         %% discarded records above its version.
-        ?assert(maps:get(storage_popped, Stats, 0) > 5, Stats)
+        ?assertCount(maps:get(storage_popped, Stats, 0) > 5, Stats)
     end}.
 
 %% A planted defect: the pop version is the highest version of a
@@ -403,13 +408,13 @@ pop_no_limit_is_found_test_() ->
 watch_calm_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = redwall_dst:reset_stats(),
-        sweep(lists:seq(1, 60), fun(Seed) -> watch_live(Seed, correct) end),
+        sweep(seeds(1, 60), fun(Seed) -> watch_live(Seed, correct) end),
         Stats = redwall_dst:stats(),
         ?debugFmt("watch calm: ~p", [Stats]),
         ok = write_stats({watch_calm, 1}, Stats),
-        ?assert(maps:get(watches, Stats, 0) > 300, Stats),
-        ?assert(maps:get(watches_ready, Stats, 0) > 200, Stats),
-        ?assert(maps:get(watch_rereads, Stats, 0) > 200, Stats),
+        ?assertCount(maps:get(watches, Stats, 0) > 300, Stats),
+        ?assertCount(maps:get(watches_ready, Stats, 0) > 200, Stats),
+        ?assertCount(maps:get(watch_rereads, Stats, 0) > 200, Stats),
         ?assertEqual(0, maps:get(storage_watches_timed_out, Stats, 0), Stats)
     end}.
 
@@ -421,15 +426,15 @@ watch_live(Seed, Mode) ->
 watch_faults_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = redwall_dst:reset_stats(),
-        sweep(lists:seq(1, 150), fun(Seed) -> watch_faults(Seed, correct) end),
+        sweep(seeds(1, 150), fun(Seed) -> watch_faults(Seed, correct) end),
         Stats = redwall_dst:stats(),
         ?debugFmt("watch faults: ~p", [Stats]),
         ok = write_stats({watch_faults, 1}, Stats),
-        ?assert(maps:get(watches, Stats, 0) > 100, Stats),
-        ?assert(maps:get(watches_ready, Stats, 0) > 30, Stats),
-        ?assert(maps:get(watch_commit_errors, Stats, 0) > 10, Stats),
-        ?assert(maps:get(storage_watches_timed_out, Stats, 0) > 30, Stats),
-        ?assert(maps:get(rollbacks, Stats, 0) > 5, Stats)
+        ?assertCount(maps:get(watches, Stats, 0) > 100, Stats),
+        ?assertCount(maps:get(watches_ready, Stats, 0) > 30, Stats),
+        ?assertCount(maps:get(watch_commit_errors, Stats, 0) > 10, Stats),
+        ?assertCount(maps:get(storage_watches_timed_out, Stats, 0) > 30, Stats),
+        ?assertCount(maps:get(rollbacks, Stats, 0) > 5, Stats)
     end}.
 
 watch_faults(Seed, Mode) ->
@@ -450,7 +455,7 @@ watch_determinism_test_() ->
                 Replayed = eta_run:replay(redwall_dst, maps:get(trace, First), Opts),
                 ?assertEqual({maps:get(outcome, First), 0}, {maps:get(outcome, Replayed), maps:get(skipped, Replayed)}, {seed, Seed})
             end,
-            [{Kind, Seed} || Kind <- Kinds, Seed <- lists:seq(1, 6)]
+            [{Kind, Seed} || Kind <- Kinds, Seed <- seeds(1, 6)]
         )
     end}.
 
@@ -488,18 +493,18 @@ watch_no_verify_is_found_test_() ->
 watch_clear_calm_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = redwall_dst:reset_stats(),
-        sweep(lists:seq(1, 50), fun(Seed) -> watch_clear_live(Seed, correct) end),
+        sweep(seeds(1, 50), fun(Seed) -> watch_clear_live(Seed, correct) end),
         Stats = redwall_dst:stats(),
         ?debugFmt("watch clear calm: ~p", [Stats]),
         ok = write_stats({watch_clear_calm, 1}, Stats),
-        ?assert(maps:get(watches, Stats, 0) > 500, Stats),
+        ?assertCount(maps:get(watches, Stats, 0) > 500, Stats),
         %% Watches of each kind of transaction became ready.
-        ?assert(maps:get(watches_ready_set, Stats, 0) > 150, Stats),
-        ?assert(maps:get(watches_ready_read, Stats, 0) > 130, Stats),
-        ?assert(maps:get(watches_ready_clear, Stats, 0) > 110, Stats),
-        ?assert(maps:get(watch_rereads, Stats, 0) > 400, Stats),
+        ?assertCount(maps:get(watches_ready_set, Stats, 0) > 150, Stats),
+        ?assertCount(maps:get(watches_ready_read, Stats, 0) > 130, Stats),
+        ?assertCount(maps:get(watches_ready_clear, Stats, 0) > 110, Stats),
+        ?assertCount(maps:get(watch_rereads, Stats, 0) > 400, Stats),
         %% The value of a key changed back.
-        ?assert(maps:get(watch_keys_changed_back, Stats, 0) > 40, Stats),
+        ?assertCount(maps:get(watch_keys_changed_back, Stats, 0) > 40, Stats),
         ?assertEqual(0, maps:get(storage_watches_timed_out, Stats, 0), Stats)
     end}.
 
@@ -511,20 +516,20 @@ watch_clear_live(Seed, Mode) ->
 watch_clear_faults_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = redwall_dst:reset_stats(),
-        sweep(lists:seq(1, 70), fun(Seed) -> watch_clear_faults(Seed, correct) end),
+        sweep(seeds(1, 70), fun(Seed) -> watch_clear_faults(Seed, correct) end),
         Stats = redwall_dst:stats(),
         ?debugFmt("watch clear faults: ~p", [Stats]),
         ok = write_stats({watch_clear_faults, 1}, Stats),
-        ?assert(maps:get(watches, Stats, 0) > 400, Stats),
-        ?assert(maps:get(watches_ready_set, Stats, 0) > 60, Stats),
-        ?assert(maps:get(watches_ready_read, Stats, 0) > 60, Stats),
-        ?assert(maps:get(watches_ready_clear, Stats, 0) > 50, Stats),
-        ?assert(maps:get(watch_keys_changed_back, Stats, 0) > 30, Stats),
+        ?assertCount(maps:get(watches, Stats, 0) > 400, Stats),
+        ?assertCount(maps:get(watches_ready_set, Stats, 0) > 60, Stats),
+        ?assertCount(maps:get(watches_ready_read, Stats, 0) > 60, Stats),
+        ?assertCount(maps:get(watches_ready_clear, Stats, 0) > 50, Stats),
+        ?assertCount(maps:get(watch_keys_changed_back, Stats, 0) > 30, Stats),
         %% The read after a ready future returned the value of the watch,
         %% and the records of the LogServers had a change of the key.
-        ?assert(maps:get(watches_changed_back, Stats, 0) > 2, Stats),
-        ?assert(maps:get(storage_watches_timed_out, Stats, 0) > 1000, Stats),
-        ?assert(maps:get(rollbacks, Stats, 0) > 50, Stats)
+        ?assertCount(maps:get(watches_changed_back, Stats, 0) > 2, Stats),
+        ?assertCount(maps:get(storage_watches_timed_out, Stats, 0) > 1000, Stats),
+        ?assertCount(maps:get(rollbacks, Stats, 0) > 50, Stats)
     end}.
 
 watch_clear_faults(Seed, Mode) ->
@@ -540,13 +545,13 @@ watch_clear_faults(Seed, Mode) ->
 watch_late_faults_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = redwall_dst:reset_stats(),
-        sweep(lists:seq(1, 50), fun(Seed) -> watch_late(Seed, correct) end),
+        sweep(seeds(1, 50), fun(Seed) -> watch_late(Seed, correct) end),
         Stats = redwall_dst:stats(),
         ?debugFmt("watch late faults: ~p", [Stats]),
         ok = write_stats({watch_late_faults, 1}, Stats),
         ok = late_stats(50, Stats),
-        ?assert(maps:get(kills_worker, Stats, 0) > 50, Stats),
-        ?assert(maps:get(rollbacks, Stats, 0) > 30, Stats)
+        ?assertCount(maps:get(kills_worker, Stats, 0) > 50, Stats),
+        ?assertCount(maps:get(rollbacks, Stats, 0) > 30, Stats)
     end}.
 
 watch_late(Seed, Mode) ->
@@ -558,13 +563,13 @@ watch_late(Seed, Mode) ->
 watch_late_pop_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = redwall_dst:reset_stats(),
-        sweep(lists:seq(1, 50), fun(Seed) -> watch_late_pop(Seed, correct) end),
+        sweep(seeds(1, 50), fun(Seed) -> watch_late_pop(Seed, correct) end),
         Stats = redwall_dst:stats(),
         ?debugFmt("watch late pop: ~p", [Stats]),
         ok = write_stats({watch_late_pop, 1}, Stats),
         ok = late_stats(50, Stats),
-        ?assert(maps:get(popped_logs, Stats, 0) > 30, Stats),
-        ?assert(maps:get(kills_storage, Stats, 0) > 3, Stats)
+        ?assertCount(maps:get(popped_logs, Stats, 0) > 30, Stats),
+        ?assertCount(maps:get(kills_storage, Stats, 0) > 3, Stats)
     end}.
 
 watch_late_pop(Seed, Mode) ->
@@ -575,21 +580,21 @@ watch_late_pop(Seed, Mode) ->
 late_stats(Runs, Stats) ->
     %% Each run had 4 late watches and 2 late changes with a committed
     %% transaction.
-    ?assertEqual(4 * Runs, maps:get(late_watches, Stats, 0), Stats),
-    ?assertEqual(2 * Runs, maps:get(late_changes, Stats, 0), Stats),
+    ?assertCount(maps:get(late_watches, Stats, 0) =:= 4 * Runs, Stats),
+    ?assertCount(maps:get(late_changes, Stats, 0) =:= 2 * Runs, Stats),
     %% Each late change has a commit version above the version of every
     %% late watch of its key.
-    ?assertEqual(2 * Runs, maps:get(late_changes_above, Stats, 0), Stats),
+    ?assertCount(maps:get(late_changes_above, Stats, 0) =:= 2 * Runs, Stats),
     %% The futures of the late watches became ready. A late watch can
     %% stay not ready when a client from the time of the faults clears
     %% the key after the late change.
-    ?assert(maps:get(late_watches_ready, Stats, 0) >= 4 * Runs - Runs div 10, Stats),
+    ?assertCount(maps:get(late_watches_ready, Stats, 0) >= 4 * Runs - Runs div 10, Stats),
     %% The run also had watches from the time of the faults, of each kind
     %% of transaction.
-    ?assert(maps:get(watches_ready_set, Stats, 0) > Runs, Stats),
-    ?assert(maps:get(watches_ready_read, Stats, 0) > Runs, Stats),
-    ?assert(maps:get(watches_ready_clear, Stats, 0) > Runs, Stats),
-    ?assert(maps:get(watch_keys_changed_back, Stats, 0) > Runs div 3, Stats),
+    ?assertCount(maps:get(watches_ready_set, Stats, 0) > Runs, Stats),
+    ?assertCount(maps:get(watches_ready_read, Stats, 0) > Runs, Stats),
+    ?assertCount(maps:get(watches_ready_clear, Stats, 0) > Runs, Stats),
+    ?assertCount(maps:get(watch_keys_changed_back, Stats, 0) > Runs div 3, Stats),
     ok.
 
 %% The same seed gives the same trace, the trace replays, and the audit
@@ -613,7 +618,7 @@ watch_clear_determinism_test_() ->
                 Replayed = eta_run:replay(redwall_dst, maps:get(trace, First), Opts),
                 ?assertEqual({maps:get(outcome, First), 0}, {maps:get(outcome, Replayed), maps:get(skipped, Replayed)}, {seed, Seed})
             end,
-            [{Kind, Seed} || Kind <- Kinds, Seed <- lists:seq(1, 2)]
+            [{Kind, Seed} || Kind <- Kinds, Seed <- seeds(1, 2)]
         )
     end}.
 
@@ -666,24 +671,24 @@ watch_late_no_trigger_is_found_test_() ->
 mixed_calm_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = redwall_dst:reset_stats(),
-        sweep(lists:seq(1, 40), fun(Seed) -> mixed_calm(Seed) end),
+        sweep(seeds(1, 40), fun(Seed) -> mixed_calm(Seed) end),
         Stats = redwall_dst:stats(),
         ?debugFmt("mixed calm: ~p", [Stats]),
         ok = write_stats({mixed_calm, 1}, Stats),
-        ?assert(maps:get(acks, Stats, 0) > 1000, Stats),
-        ?assert(maps:get(range_acks, Stats, 0) > 100, Stats),
-        ?assert(maps:get(clears, Stats, 0) > 50, Stats),
+        ?assertCount(maps:get(acks, Stats, 0) > 1000, Stats),
+        ?assertCount(maps:get(range_acks, Stats, 0) > 100, Stats),
+        ?assertCount(maps:get(clears, Stats, 0) > 50, Stats),
         %% The Resolver rejected transactions for a conflict.
-        ?assert(maps:get(not_committed, Stats, 0) > 100, Stats),
+        ?assertCount(maps:get(not_committed, Stats, 0) > 100, Stats),
         %% Transactions read the number key with `get/2' in each of its
         %% two forms, and acknowledged transactions set it in each form.
-        ?assert(maps:get(integer_key_reads, Stats, 0) > 200, Stats),
-        ?assert(maps:get(float_key_reads, Stats, 0) > 200, Stats),
-        ?assert(maps:get(integer_key_writes, Stats, 0) > 100, Stats),
-        ?assert(maps:get(float_key_writes, Stats, 0) > 100, Stats),
+        ?assertCount(maps:get(integer_key_reads, Stats, 0) > 200, Stats),
+        ?assertCount(maps:get(float_key_reads, Stats, 0) > 200, Stats),
+        ?assertCount(maps:get(integer_key_writes, Stats, 0) > 100, Stats),
+        ?assertCount(maps:get(float_key_writes, Stats, 0) > 100, Stats),
         %% Range reads returned a key in another form than the form of
         %% the client.
-        ?assert(maps:get(other_form_rows, Stats, 0) > 100, Stats),
+        ?assertCount(maps:get(other_form_rows, Stats, 0) > 100, Stats),
         %% No client read a mapped range.
         ?assertEqual(0, maps:get(mapped_reads, Stats, 0), Stats)
     end}.
@@ -695,19 +700,19 @@ mixed_calm(Seed) ->
 mixed_faults_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = redwall_dst:reset_stats(),
-        sweep(lists:seq(1, 70), fun(Seed) -> mixed(Seed, correct) end),
+        sweep(seeds(1, 70), fun(Seed) -> mixed(Seed, correct) end),
         Stats = redwall_dst:stats(),
         ?debugFmt("mixed faults: ~p", [Stats]),
         ok = write_stats({mixed_faults, 1}, Stats),
-        ?assert(maps:get(acks, Stats, 0) > 150, Stats),
-        ?assert(maps:get(not_committed, Stats, 0) > 100, Stats),
-        ?assert(maps:get(kills_storage, Stats, 0) > 10, Stats),
-        ?assert(maps:get(rollbacks, Stats, 0) > 2, Stats),
-        ?assert(maps:get(integer_key_reads, Stats, 0) > 100, Stats),
-        ?assert(maps:get(float_key_reads, Stats, 0) > 100, Stats),
-        ?assert(maps:get(integer_key_writes, Stats, 0) > 20, Stats),
-        ?assert(maps:get(float_key_writes, Stats, 0) > 20, Stats),
-        ?assert(maps:get(other_form_rows, Stats, 0) > 50, Stats)
+        ?assertCount(maps:get(acks, Stats, 0) > 150, Stats),
+        ?assertCount(maps:get(not_committed, Stats, 0) > 100, Stats),
+        ?assertCount(maps:get(kills_storage, Stats, 0) > 10, Stats),
+        ?assertCount(maps:get(rollbacks, Stats, 0) > 2, Stats),
+        ?assertCount(maps:get(integer_key_reads, Stats, 0) > 100, Stats),
+        ?assertCount(maps:get(float_key_reads, Stats, 0) > 100, Stats),
+        ?assertCount(maps:get(integer_key_writes, Stats, 0) > 20, Stats),
+        ?assertCount(maps:get(float_key_writes, Stats, 0) > 20, Stats),
+        ?assertCount(maps:get(other_form_rows, Stats, 0) > 50, Stats)
     end}.
 
 mixed(Seed, Mode) ->
@@ -730,51 +735,51 @@ mixed_peace(Seed) ->
 mixed_controller_faults_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = redwall_dst:reset_stats(),
-        sweep(lists:seq(1, 40), fun mixed_controller/1),
+        sweep(seeds(1, 40), fun mixed_controller/1),
         Stats = redwall_dst:stats(),
         ?debugFmt("mixed controller faults: ~p", [Stats]),
         ok = write_stats({mixed_controller_faults, 1}, Stats),
-        ?assert(maps:get(acks, Stats, 0) > 80, Stats),
-        ?assert(maps:get(kills_worker, Stats, 0) > 40, Stats),
-        ?assert(maps:get(leaders, Stats, 0) > 40, Stats),
-        ?assert(maps:get(rollbacks, Stats, 0) > 20, Stats),
-        ?assert(maps:get(integer_key_writes, Stats, 0) > 20, Stats),
-        ?assert(maps:get(float_key_writes, Stats, 0) > 20, Stats),
-        ?assert(maps:get(other_form_rows, Stats, 0) > 20, Stats)
+        ?assertCount(maps:get(acks, Stats, 0) > 80, Stats),
+        ?assertCount(maps:get(kills_worker, Stats, 0) > 40, Stats),
+        ?assertCount(maps:get(leaders, Stats, 0) > 40, Stats),
+        ?assertCount(maps:get(rollbacks, Stats, 0) > 20, Stats),
+        ?assertCount(maps:get(integer_key_writes, Stats, 0) > 20, Stats),
+        ?assertCount(maps:get(float_key_writes, Stats, 0) > 20, Stats),
+        ?assertCount(maps:get(other_form_rows, Stats, 0) > 20, Stats)
     end}.
 
 %% Mixed keys in runs with the pop and kills of StorageServers. 30 seeds.
 mixed_pop_storage_kills_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = redwall_dst:reset_stats(),
-        sweep(lists:seq(1, 30), fun mixed_pop/1),
+        sweep(seeds(1, 30), fun mixed_pop/1),
         Stats = redwall_dst:stats(),
         ?debugFmt("mixed pop storage kills: ~p", [Stats]),
         ok = write_stats({mixed_pop_storage_kills, 1}, Stats),
-        ?assert(maps:get(acks, Stats, 0) > 400, Stats),
-        ?assert(maps:get(popped_logs, Stats, 0) > 100, Stats),
-        ?assert(maps:get(kills_storage, Stats, 0) > 40, Stats),
+        ?assertCount(maps:get(acks, Stats, 0) > 400, Stats),
+        ?assertCount(maps:get(popped_logs, Stats, 0) > 100, Stats),
+        ?assertCount(maps:get(kills_storage, Stats, 0) > 40, Stats),
         %% A StorageServer copied rows with mixed keys from a peer.
-        ?assert(maps:get(storage_copies, Stats, 0) > 30, Stats),
-        ?assert(maps:get(storage_popped, Stats, 0) > 3, Stats),
-        ?assert(maps:get(integer_key_writes, Stats, 0) > 100, Stats),
-        ?assert(maps:get(float_key_writes, Stats, 0) > 100, Stats),
-        ?assert(maps:get(other_form_rows, Stats, 0) > 100, Stats)
+        ?assertCount(maps:get(storage_copies, Stats, 0) > 30, Stats),
+        ?assertCount(maps:get(storage_popped, Stats, 0) > 3, Stats),
+        ?assertCount(maps:get(integer_key_writes, Stats, 0) > 100, Stats),
+        ?assertCount(maps:get(float_key_writes, Stats, 0) > 100, Stats),
+        ?assertCount(maps:get(other_form_rows, Stats, 0) > 100, Stats)
     end}.
 
 %% Mixed keys in runs with a peace cluster and faults. 30 seeds.
 mixed_peace_faults_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = redwall_dst:reset_stats(),
-        sweep(lists:seq(1, 30), fun mixed_peace/1),
+        sweep(seeds(1, 30), fun mixed_peace/1),
         Stats = redwall_dst:stats(),
         ?debugFmt("mixed peace faults: ~p", [Stats]),
         ok = write_stats({mixed_peace_faults, 1}, Stats),
-        ?assert(maps:get(acks, Stats, 0) > 70, Stats),
-        ?assert(maps:get(kills_coordinator, Stats, 0) > 10, Stats),
-        ?assert(maps:get(integer_key_writes, Stats, 0) > 15, Stats),
-        ?assert(maps:get(float_key_writes, Stats, 0) > 15, Stats),
-        ?assert(maps:get(other_form_rows, Stats, 0) > 20, Stats)
+        ?assertCount(maps:get(acks, Stats, 0) > 70, Stats),
+        ?assertCount(maps:get(kills_coordinator, Stats, 0) > 10, Stats),
+        ?assertCount(maps:get(integer_key_writes, Stats, 0) > 15, Stats),
+        ?assertCount(maps:get(float_key_writes, Stats, 0) > 15, Stats),
+        ?assertCount(maps:get(other_form_rows, Stats, 0) > 20, Stats)
     end}.
 
 %% The same seed gives the same trace, the trace replays, and the audit
@@ -792,7 +797,7 @@ mixed_determinism_test_() ->
                 Replayed = eta_run:replay(redwall_dst, maps:get(trace, First), Opts),
                 ?assertEqual({maps:get(outcome, First), 0}, {maps:get(outcome, Replayed), maps:get(skipped, Replayed)}, {seed, Seed})
             end,
-            [{Kind, Seed} || Kind <- Kinds, Seed <- lists:seq(1, 6)]
+            [{Kind, Seed} || Kind <- Kinds, Seed <- seeds(1, 6)]
         )
     end}.
 
@@ -853,12 +858,12 @@ peace(Opts = #{config := Config}) ->
 peace_calm_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = redwall_dst:reset_stats(),
-        sweep(lists:seq(1, 50), fun(Seed) -> peace(calm(Seed)) end),
+        sweep(seeds(1, 50), fun(Seed) -> peace(calm(Seed)) end),
         Stats = redwall_dst:stats(),
         ?debugFmt("peace calm: ~p", [Stats]),
         ok = write_stats({peace_calm, 1}, Stats),
-        ?assert(maps:get(acks, Stats, 0) > 500, Stats),
-        ?assert(maps:get(recoveries, Stats, 0) > 100, Stats)
+        ?assertCount(maps:get(acks, Stats, 0) > 500, Stats),
+        ?assertCount(maps:get(recoveries, Stats, 0) > 100, Stats)
     end}.
 
 %% Runs with the kills and the partitions of the other runs with faults,
@@ -874,14 +879,14 @@ peace_faults_shard(Shard) ->
         Stats = redwall_dst:stats(),
         ?debugFmt("peace faults ~p: ~p", [Shard, Stats]),
         ok = write_stats({peace_faults, Shard}, Stats),
-        ?assert(maps:get(acks, Stats, 0) > 200, Stats),
-        ?assert(maps:get(recoveries, Stats, 0) > 300, Stats),
+        ?assertCount(maps:get(acks, Stats, 0) > 200, Stats),
+        ?assertCount(maps:get(recoveries, Stats, 0) > 300, Stats),
         %% The harness killed coordinators, also every coordinator at one
         %% time, and started them again with their data.
-        ?assert(maps:get(kills_coordinator, Stats, 0) > 50, Stats),
-        ?assert(maps:get(restarts_coordinator, Stats, 0) > 40, Stats),
-        ?assert(maps:get(kills_of_every_coordinator, Stats, 0) > 5, Stats),
-        ?assert(maps:get(partitions, Stats, 0) > 25, Stats)
+        ?assertCount(maps:get(kills_coordinator, Stats, 0) > 50, Stats),
+        ?assertCount(maps:get(restarts_coordinator, Stats, 0) > 40, Stats),
+        ?assertCount(maps:get(kills_of_every_coordinator, Stats, 0) > 5, Stats),
+        ?assertCount(maps:get(partitions, Stats, 0) > 25, Stats)
     end}.
 
 %% Runs with ClusterControllers, with kills of worker nodes and of
@@ -889,14 +894,14 @@ peace_faults_shard(Shard) ->
 peace_controller_faults_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = redwall_dst:reset_stats(),
-        sweep(lists:seq(1, 100), fun(Seed) -> peace((opts(Seed, #{controller => true, last_op => 80}))#{settle_steps => 20000}) end),
+        sweep(seeds(1, 100), fun(Seed) -> peace((opts(Seed, #{controller => true, last_op => 80}))#{settle_steps => 20000}) end),
         Stats = redwall_dst:stats(),
         ?debugFmt("peace controller faults: ~p", [Stats]),
         ok = write_stats({peace_controller_faults, 1}, Stats),
-        ?assert(maps:get(acks, Stats, 0) > 150, Stats),
-        ?assert(maps:get(leaders, Stats, 0) > 100, Stats),
-        ?assert(maps:get(kills_coordinator, Stats, 0) > 50, Stats),
-        ?assert(maps:get(kills_of_every_coordinator, Stats, 0) > 8, Stats)
+        ?assertCount(maps:get(acks, Stats, 0) > 150, Stats),
+        ?assertCount(maps:get(leaders, Stats, 0) > 100, Stats),
+        ?assertCount(maps:get(kills_coordinator, Stats, 0) > 50, Stats),
+        ?assertCount(maps:get(kills_of_every_coordinator, Stats, 0) > 8, Stats)
     end}.
 
 %% Runs with ClusterControllers and with cuts between the nodes of the
@@ -904,12 +909,12 @@ peace_controller_faults_test_() ->
 peace_controller_partitions_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = redwall_dst:reset_stats(),
-        sweep(lists:seq(1, 100), fun(Seed) -> peace(controller_partitions(Seed, correct)) end),
+        sweep(seeds(1, 100), fun(Seed) -> peace(controller_partitions(Seed, correct)) end),
         Stats = redwall_dst:stats(),
         ?debugFmt("peace controller partitions: ~p", [Stats]),
         ok = write_stats({peace_controller_partitions, 1}, Stats),
-        ?assert(maps:get(acks, Stats, 0) > 150, Stats),
-        ?assert(maps:get(leaders, Stats, 0) > 100, Stats)
+        ?assertCount(maps:get(acks, Stats, 0) > 150, Stats),
+        ?assertCount(maps:get(leaders, Stats, 0) > 100, Stats)
     end}.
 
 %% The same seed gives the same trace, the audit of eta reports nothing,
@@ -930,7 +935,7 @@ peace_determinism_test_() ->
                 Replayed = eta_run:replay(redwall_dst, maps:get(trace, First), Opts),
                 ?assertEqual({maps:get(outcome, First), 0}, {maps:get(outcome, Replayed), maps:get(skipped, Replayed)}, {seed, Seed})
             end,
-            [{Kind, Seed} || Kind <- Kinds, Seed <- lists:seq(1, 6)]
+            [{Kind, Seed} || Kind <- Kinds, Seed <- seeds(1, 6)]
         )
     end}.
 
@@ -981,14 +986,14 @@ coordinator_changes(Seed, Mode) ->
 peace_coordinator_changes_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = redwall_dst:reset_stats(),
-        sweep(lists:seq(1, 100), fun(Seed) -> coordinator_changes(Seed, correct) end),
+        sweep(seeds(1, 100), fun(Seed) -> coordinator_changes(Seed, correct) end),
         Stats = redwall_dst:stats(),
         ?debugFmt("peace coordinator changes: ~p", [Stats]),
         ok = write_stats({peace_coordinator_changes, 1}, Stats),
-        ?assert(maps:get(acks, Stats, 0) > 150, Stats),
-        ?assert(maps:get(coordinator_changes, Stats, 0) > 40, Stats),
-        ?assert(maps:get(coordinator_replacements, Stats, 0) > 40, Stats),
-        ?assert(maps:get(kills_coordinator, Stats, 0) > 50, Stats)
+        ?assertCount(maps:get(acks, Stats, 0) > 150, Stats),
+        ?assertCount(maps:get(coordinator_changes, Stats, 0) > 40, Stats),
+        ?assertCount(maps:get(coordinator_replacements, Stats, 0) > 40, Stats),
+        ?assertCount(maps:get(kills_coordinator, Stats, 0) > 50, Stats)
     end}.
 
 %% The planted defect `no_list_write': a change of the members of the
@@ -1042,7 +1047,7 @@ rate_calm(Seed, Mode) ->
 rate_calm_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = redwall_dst:reset_stats(),
-        sweep(lists:seq(1, 60), fun(Seed) -> rate_calm(Seed, correct) end),
+        sweep(seeds(1, 60), fun(Seed) -> rate_calm(Seed, correct) end),
         rate_stats(rate_calm)
     end}.
 
@@ -1050,7 +1055,7 @@ rate_calm_test_() ->
 rate_faults_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = redwall_dst:reset_stats(),
-        sweep(lists:seq(1, 100), fun(Seed) -> rate(Seed, #{}) end),
+        sweep(seeds(1, 100), fun(Seed) -> rate(Seed, #{}) end),
         rate_stats(rate_faults)
     end}.
 
@@ -1059,9 +1064,9 @@ rate_stats(Name) ->
     ?debugFmt("~p: ~p", [Name, Stats]),
     ok = write_stats({Name, 1}, Stats),
     %% Transactions waited for the limit, and Proxies rejected some.
-    ?assert(maps:get(acks, Stats, 0) > 50, Stats),
-    ?assert(maps:get(delayed, Stats, 0) > 50, Stats),
-    ?assert(maps:get(process_behind, Stats, 0) > 10, Stats).
+    ?assertCount(maps:get(acks, Stats, 0) > 50, Stats),
+    ?assertCount(maps:get(delayed, Stats, 0) > 50, Stats),
+    ?assertCount(maps:get(process_behind, Stats, 0) > 10, Stats).
 
 %% The same seed gives the same trace, and the trace replays.
 rate_determinism_test_() ->
@@ -1074,7 +1079,7 @@ rate_determinism_test_() ->
                 Replayed = eta_run:replay(redwall_dst, maps:get(trace, First), Opts),
                 ?assertEqual({maps:get(outcome, First), 0}, {maps:get(outcome, Replayed), maps:get(skipped, Replayed)}, {seed, Seed})
             end,
-            lists:seq(1, 6)
+            seeds(1, 6)
         )
     end}.
 
@@ -1109,13 +1114,13 @@ second_cluster(Seed, Mode) ->
 second_cluster_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = redwall_dst:reset_stats(),
-        sweep(lists:seq(1, 100), fun(Seed) -> second_cluster(Seed, correct) end),
+        sweep(seeds(1, 100), fun(Seed) -> second_cluster(Seed, correct) end),
         Stats = redwall_dst:stats(),
         ?debugFmt("second cluster: ~p", [Stats]),
         ok = write_stats({second_cluster, 1}, Stats),
-        ?assert(maps:get(acks, Stats, 0) > 150, Stats),
-        ?assert(maps:get(b_acks, Stats, 0) > 300, Stats),
-        ?assert(maps:get(kills_worker, Stats, 0) > 100, Stats)
+        ?assertCount(maps:get(acks, Stats, 0) > 150, Stats),
+        ?assertCount(maps:get(b_acks, Stats, 0) > 300, Stats),
+        ?assertCount(maps:get(kills_worker, Stats, 0) > 100, Stats)
     end}.
 
 %% Runs with two clusters, a peace cluster as the coordinated state of the
@@ -1123,12 +1128,12 @@ second_cluster_test_() ->
 peace_second_cluster_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = redwall_dst:reset_stats(),
-        sweep(lists:seq(1, 50), fun(Seed) -> peace((second_cluster(Seed, correct))#{config := #{controller => true, last_op => 80, second_cluster => true, coordinator_changes => true}}) end),
+        sweep(seeds(1, 50), fun(Seed) -> peace((second_cluster(Seed, correct))#{config := #{controller => true, last_op => 80, second_cluster => true, coordinator_changes => true}}) end),
         Stats = redwall_dst:stats(),
         ?debugFmt("peace second cluster: ~p", [Stats]),
         ok = write_stats({peace_second_cluster, 1}, Stats),
-        ?assert(maps:get(b_acks, Stats, 0) > 150, Stats),
-        ?assert(maps:get(coordinator_changes, Stats, 0) + maps:get(coordinator_replacements, Stats, 0) > 30, Stats)
+        ?assertCount(maps:get(b_acks, Stats, 0) > 150, Stats),
+        ?assertCount(maps:get(coordinator_changes, Stats, 0) + maps:get(coordinator_replacements, Stats, 0) > 30, Stats)
     end}.
 
 %% The planted defect `wrong_cluster': the clients of the second cluster
@@ -1141,7 +1146,17 @@ wrong_cluster_is_found_test_() ->
     end}.
 
 shard_seeds(Shard, Size) ->
-    lists:seq((Shard - 1) * Size + 1, Shard * Size).
+    seeds((Shard - 1) * Size + 1, Shard * Size).
+
+%% The seeds of a test without a planted defect. In the quick form of the
+%% suite, `dst/run.sh -q', about 1 seed in 10, and at least 1.
+seeds(From, To) ->
+    case quick() of
+        true -> lists:seq(From, From + (To - From) div 10);
+        false -> lists:seq(From, To)
+    end.
+
+quick() -> os:getenv("REDWALL_DST_QUICK") =/= false.
 
 %% Runs with sessions: each worker holds a session, clients write keys of
 %% sessions, and audits read the sessions and their keys. See "Runs with
@@ -1169,14 +1184,14 @@ sessions_partitions(Seed, Mode) ->
 sessions_calm_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = redwall_dst:reset_stats(),
-        sweep(lists:seq(1, 30), fun sessions_calm/1),
+        sweep(seeds(1, 30), fun sessions_calm/1),
         Stats = session_stats(sessions_calm),
         ?assertEqual(0, maps:get(sessions_ended, Stats, 0), Stats),
         %% Each of the 8 workers of a run has one session.
-        ?assertEqual(240, maps:get(sessions_opened, Stats, 0), Stats),
-        ?assert(maps:get(session_writes_acked, Stats, 0) > 150, Stats),
-        ?assert(maps:get(session_audits, Stats, 0) > 100, Stats),
-        ?assert(maps:get(session_audit_keys, Stats, 0) > 400, Stats)
+        ?assertCount(maps:get(sessions_opened, Stats, 0) =:= 240, Stats),
+        ?assertCount(maps:get(session_writes_acked, Stats, 0) > 150, Stats),
+        ?assertCount(maps:get(session_audits, Stats, 0) > 100, Stats),
+        ?assertCount(maps:get(session_audit_keys, Stats, 0) > 400, Stats)
     end}.
 
 %% Runs with sessions in which the only fault is the cut of a worker node
@@ -1191,12 +1206,12 @@ sessions_cuts_shard(Shard) ->
         ok = redwall_dst:reset_stats(),
         sweep(shard_seeds(Shard, 50), fun(Seed) -> sessions_cuts(Seed, correct) end),
         Stats = session_stats({sessions_cuts, Shard}),
-        ?assert(maps:get(session_cuts, Stats, 0) > 200, Stats),
+        ?assertCount(maps:get(session_cuts, Stats, 0) > 200, Stats),
         %% A leader ended sessions, and clients received the error
         %% `session_ended'.
-        ?assert(maps:get(sessions_ended, Stats, 0) > 25, Stats),
-        ?assert(maps:get(session_writes_ended, Stats, 0) > 50, Stats),
-        ?assert(maps:get(session_writes_acked, Stats, 0) > 200, Stats)
+        ?assertCount(maps:get(sessions_ended, Stats, 0) > 25, Stats),
+        ?assertCount(maps:get(session_writes_ended, Stats, 0) > 50, Stats),
+        ?assertCount(maps:get(session_writes_acked, Stats, 0) > 200, Stats)
     end}.
 
 %% Runs with sessions and with every fault: kills of worker nodes and of
@@ -1210,9 +1225,9 @@ sessions_faults_shard(Shard) ->
         ok = redwall_dst:reset_stats(),
         sweep(shard_seeds(Shard, 50), fun(Seed) -> sessions(Seed, correct) end),
         Stats = session_stats({sessions_faults, Shard}),
-        ?assert(maps:get(kills_worker, Stats, 0) > 80, Stats),
-        ?assert(maps:get(sessions_ended, Stats, 0) > 15, Stats),
-        ?assert(maps:get(session_writes_ended, Stats, 0) > 15, Stats)
+        ?assertCount(maps:get(kills_worker, Stats, 0) > 80, Stats),
+        ?assertCount(maps:get(sessions_ended, Stats, 0) > 15, Stats),
+        ?assertCount(maps:get(session_writes_ended, Stats, 0) > 15, Stats)
     end}.
 
 %% Runs with sessions and kills, in which each partition is between two
@@ -1221,10 +1236,10 @@ sessions_faults_shard(Shard) ->
 sessions_partitions_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = redwall_dst:reset_stats(),
-        sweep(lists:seq(1, 50), fun(Seed) -> sessions_partitions(Seed, correct) end),
+        sweep(seeds(1, 50), fun(Seed) -> sessions_partitions(Seed, correct) end),
         Stats = session_stats(sessions_partitions),
-        ?assert(maps:get(runs_with_two_leaders, Stats, 0) > 3, Stats),
-        ?assert(maps:get(sessions_ended, Stats, 0) > 15, Stats)
+        ?assertCount(maps:get(runs_with_two_leaders, Stats, 0) > 3, Stats),
+        ?assertCount(maps:get(sessions_ended, Stats, 0) > 15, Stats)
     end}.
 
 %% The same seed gives the same trace, the trace replays, and the audit
@@ -1243,7 +1258,7 @@ sessions_determinism_test_() ->
                 Replayed = eta_run:replay(redwall_dst, maps:get(trace, First), Opts),
                 ?assertEqual({maps:get(outcome, First), 0}, {maps:get(outcome, Replayed), maps:get(skipped, Replayed)}, {seed, Seed})
             end,
-            [{Kind, Seed} || Kind <- Kinds, Seed <- lists:seq(1, 4)]
+            [{Kind, Seed} || Kind <- Kinds, Seed <- seeds(1, 4)]
         )
     end}.
 
@@ -1591,18 +1606,18 @@ preempt_pop(Seed, Mode) ->
 preempt_controller_faults_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = redwall_dst:reset_stats(),
-        {Points, Preemptions} = preempt_sweep(lists:seq(1, 80), fun(Seed) -> preempt_controller(Seed, correct) end),
+        {Points, Preemptions} = preempt_sweep(seeds(1, 80), fun(Seed) -> preempt_controller(Seed, correct) end),
         Stats = redwall_dst:stats(),
         ?debugFmt("preempt controller faults: ~p points, ~p preemptions, ~p", [Points, Preemptions, Stats]),
         ok = write_stats({preempt_controller_faults, 1}, Stats#{preempt_points => Points, preemptions => Preemptions}),
-        ?assert(Preemptions > 20000, {Points, Preemptions}),
+        ?assertCount(Preemptions > 20000, {Points, Preemptions}),
         %% Clients read the tables of a StorageServer in their own process.
-        ?assert(maps:get(reads_on_storage_node, Stats, 0) > 300, Stats),
-        ?assert(maps:get(rollbacks, Stats, 0) > 5, Stats),
+        ?assertCount(maps:get(reads_on_storage_node, Stats, 0) > 300, Stats),
+        ?assertCount(maps:get(rollbacks, Stats, 0) > 5, Stats),
         %% The harness performed the checks of the tables, and skipped them
         %% while a StorageServer waited at a preemption point.
-        ?assert(maps:get(storage_checks, Stats, 0) > 1000, Stats),
-        ?assert(maps:get(storage_checks_skipped, Stats, 0) > 1000, Stats)
+        ?assertCount(maps:get(storage_checks, Stats, 0) > 1000, Stats),
+        ?assertCount(maps:get(storage_checks_skipped, Stats, 0) > 1000, Stats)
     end}.
 
 %% The runs of `pop_storage_kills' with preemption points: a StorageServer
@@ -1611,15 +1626,15 @@ preempt_controller_faults_test_() ->
 preempt_pop_storage_kills_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = redwall_dst:reset_stats(),
-        {Points, Preemptions} = preempt_sweep(lists:seq(1, 80), fun(Seed) -> preempt_pop(Seed, correct) end),
+        {Points, Preemptions} = preempt_sweep(seeds(1, 80), fun(Seed) -> preempt_pop(Seed, correct) end),
         Stats = redwall_dst:stats(),
         ?debugFmt("preempt pop storage kills: ~p points, ~p preemptions, ~p", [Points, Preemptions, Stats]),
         ok = write_stats({preempt_pop_storage_kills, 1}, Stats#{preempt_points => Points, preemptions => Preemptions}),
-        ?assert(Preemptions > 50000, {Points, Preemptions}),
-        ?assert(maps:get(reads_on_storage_node, Stats, 0) > 500, Stats),
-        ?assert(maps:get(storage_copies, Stats, 0) > 20, Stats),
-        ?assert(maps:get(storage_checks, Stats, 0) > 1000, Stats),
-        ?assert(maps:get(storage_checks_skipped, Stats, 0) > 1000, Stats)
+        ?assertCount(Preemptions > 50000, {Points, Preemptions}),
+        ?assertCount(maps:get(reads_on_storage_node, Stats, 0) > 500, Stats),
+        ?assertCount(maps:get(storage_copies, Stats, 0) > 20, Stats),
+        ?assertCount(maps:get(storage_checks, Stats, 0) > 1000, Stats),
+        ?assertCount(maps:get(storage_checks_skipped, Stats, 0) > 1000, Stats)
     end}.
 
 %% A seed determines a run with preemption points, and the trace replays.
@@ -1652,7 +1667,7 @@ row_before_history_is_found_test_() ->
         Without = run(maps:remove(preempt, preempt_pop(Seed, row_before_history))),
         ?assertEqual(ok, maps:get(outcome, Without), {seed, Seed, eta_run:summary(Without)}),
         %% Without the option, no run of the first 60 seeds finds the defect.
-        sweep(lists:seq(1, 60), fun(S) -> maps:remove(preempt, preempt_pop(S, row_before_history)) end)
+        sweep(seeds(1, 60), fun(S) -> maps:remove(preempt, preempt_pop(S, row_before_history)) end)
     end}.
 
 %% Runs each seed, asserts the outcome and the audit, and returns the

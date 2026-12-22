@@ -24,7 +24,9 @@ trap 'rm -rf "$META"' EXIT
 set +e
 # The spec has one behaviour, so TLC uses one worker. -deadlock disables
 # deadlock checking, because the behaviour ends after the last action.
-java -XX:+UseParallelGC -DTLA-Library="$DIR" -cp "$JAR" tlc2.TLC \
+# The state spaces are small, so most of the time is the start of Java. The
+# serial collector and the first compiler tier need less processor time.
+java -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -DTLA-Library="$DIR" -cp "$JAR" tlc2.TLC \
   -workers 1 -deadlock -noGenerateSpecTE -metadir "$META" \
   -config "$SPEC.cfg" "$SPEC.tla" >"$DIR/tlc.log" 2>&1
 STATUS=$?

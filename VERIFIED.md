@@ -151,7 +151,7 @@ behaviour assumed.
 | [eta](https://github.com/jessestimpson/eta) | The commit that the `dst` profile of `rebar.config` fixes. `rebar.lock` does not hold the dependencies of a profile. | `SIM` | A run is determined by its seed. The simulated network, clock and disk produce only faults that a real system can produce. One difference is known: eta answers a call to a node that the simulation killed with `noproc`, and real distribution answers with `{nodedown, Node}`. See "Not verified". |
 | TLC | The jar in `formal/vendor` | `TLC` | TLC visits every reachable state of a model and reports every violation, except for a state that a fingerprint collision hides. |
 | EUnit | The version in Erlang/OTP | `UNIT`, and the runner of `SIM` | A test that fails is reported as failed. |
-| [Porcupine](https://github.com/anishathalye/porcupine), with Go | 1.3.1, in `dst/porcupine/go.mod`. Go 1.19 in the last recorded run. | `PORC` | Porcupine reports a history as legal only if the model of [dst/porcupine/main.go](dst/porcupine/main.go) has an order of the operations that explains the history. |
+| [Porcupine](https://github.com/anishathalye/porcupine), with Go | 1.3.1, in `dst/porcupine/go.mod`. The current stable version of Go in GitHub Actions. | `PORC` | Porcupine reports a history as legal only if the model of [dst/porcupine/main.go](dst/porcupine/main.go) has an order of the operations that explains the history. |
 
 ## Verified properties
 
@@ -392,7 +392,7 @@ Every run has:
 | `SIM` | Defects that were planted in the source on 2026-11-23 and are not in the repository | 6 |
 | `PORC` | Planted defects of the simulation whose history Porcupine rejects: `no_check`, `no_range_check`, `no_batch_check`, `no_write_range`, `no_equal_keys`, `no_confirm`, `no_report`, `no_clear` and `no_copy_rows`. For each one, Porcupine accepts the history of the same seed without the defect. Porcupine rejects `no_copy_rows` at seed 11, where no invariant of the simulation is violated. | 9 |
 | `TRACE` | Planted defects of the simulation whose trace TLC rejects: `ack_replicas`, `no_cas`, `no_report`, `no_push_order`, `no_copy`, `no_confirm` and `no_rollback`. For each one, TLC accepts the trace of the same seed without the defect. TLC rejects `ack_replicas` and `no_confirm` at seed 1, where no invariant of the simulation is violated. | 7 |
-| `TRACE` | Planted defects of the sessions whose trace TLC rejects against `Session.tla`: `session_long_lease` at the `Receive` action of seed 1, `session_no_check` at a `TxnBegin` action of seed 7, `session_no_clear` and `session_clear_all` at a `JobCommit` action of seed 4, and `session_no_fence` at a `JobCommit` action of seed 10. For each one, TLC accepts the trace of the same seed without the defect. At seed 1, no invariant of the simulation is violated with `session_long_lease`. | 5 |
+| `TRACE` | Planted defects of the sessions whose trace TLC rejects against `Session.tla`: `session_long_lease` at the `Receive` action of seed 1, `session_no_check` at a `TxnBegin` action of seed 7, `session_no_clear` and `session_clear_all` at a `JobCommit` action of seed 4, and `session_no_fence` at a `JobCommit` action of seed 1. For each one, TLC accepts the trace of the same seed without the defect. At seed 1, no invariant of the simulation is violated with `session_long_lease`. | 5 |
 
 Entries without a planted defect that is specific to them:
 
@@ -630,8 +630,8 @@ Entries without a planted defect that is specific to them:
 |---|---|---|---|---|
 | `UNIT` | `make test` | 40 seconds | Yes, on each push | |
 | `SIM` | `make dst` | about 10 minutes | Yes, on each push | |
-| `TRACE` | `make trace`. The command needs Java. | 17 minutes | No | 2026-12-22: 20 tests passed in 22 min 4 s, at the same time as `make dst` and `make porcupine`, with peace at commit `e1a1e4f`. |
-| `PORC` | `make porcupine`. The command needs Go. | 3 to 7 minutes | No | 2026-12-22: 18 tests passed in 2 min 24 s, with 4 tests at the same time, with peace at commit `e1a1e4f`. |
+| `TRACE` | `make trace`. The command needs Java. | 9 minutes with 4 nodes | Yes, on each push | |
+| `PORC` | `make porcupine`. The command needs Go. | 2 to 3 minutes | Yes, on each push | |
 | `TLC`, quick configs | `make tlc` | about 10 minutes | Yes, on each change in `formal/` | 2026-12-21: the 13 configs that must pass passed, and the 19 configs with a planted bug and the 26 reachability configs each produced a violation, in 9 min 27 s. |
 | `TLC`, Recovery with 3 epochs | `make tlc-long` | about 4 hours | On a manual start | Commit `1b56582` of 2026-11-22. `Recovery.tla` has changed only in comments since that commit. |
 

@@ -732,8 +732,8 @@ One operation of the model is one transaction. The state is the value of
 each of the 4 keys. A transaction of the client `C` sets a key to the
 value `{client, C}`, so each value is written at most once.
 
-Results of 2026-12-22. The 18 tests pass in 2 min 24 s, with 4 tests at
-the same time.
+Results of 2026-12-22. The 18 tests pass in 2 min 24 s with 4 nodes, at the
+same time as `make quick`.
 
 | Runs | Seeds | Operations | Verdict |
 |---|---|---|---|
@@ -792,6 +792,17 @@ Limitations of this check:
 nodes at the same time ([dst/run.sh](../dst/run.sh)). The runs without faults
 are 4 tests of 50 seeds, and the runs with faults are 5 tests of 100
 seeds. `dst/run.sh` prints the sums of the statistics of these tests.
+
+`dst/run.sh` also runs the other suites with simulated runs. Each suite
+tests a copy of the compiled code, so several suites can run at the same
+time, and the source can change while they run.
+
+| Command | Suite |
+|---|---|
+| `make quick` | About 1 seed in 10 of each simulation test without a planted defect. The tests assert the invariants, and not the limits of the statistics. The command does not find a defect that needs one of the other seeds |
+| `make dst` | The simulation |
+| `make porcupine` | The check of strict serializability |
+| `make trace` | The trace validation |
 
 A step of a simulated run has a limit of 30 s of real time (`step_timeout`).
 eta ends a step above the limit, and the audit then rejects the run. The
