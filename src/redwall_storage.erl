@@ -1650,6 +1650,10 @@ tail(Log, State = #state{system = #{epoch := Epoch}, version = Version}) ->
 %%
 %% The oldest version is published before the versions below it are
 %% removed.
+%%
+%% The engine can remove a part of the versions in each call, so the
+%% StorageServer also calls it when the oldest version does not rise. The
+%% limit of the engine `ets' depends on the writes since the last call.
 advance_oldest(State = #state{window = infinity}) ->
     State;
 advance_oldest(State = #state{version = Version, kcv = KCV, oldest = Oldest, window = Window}) ->
@@ -1659,6 +1663,7 @@ advance_oldest(State = #state{version = Version, kcv = KCV, oldest = Oldest, win
             ok = (State#state.engine):advance(State#state.store, Raised),
             State#state{oldest = Raised};
         _ ->
+            ok = (State#state.engine):advance(State#state.store, Oldest),
             State
     end.
 

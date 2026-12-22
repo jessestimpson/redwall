@@ -38,7 +38,10 @@
 %% <li>`rollback/2' removes every write above a version. The StorageServer
 %%   calls it only with a version at or above the oldest version.</li>
 %% <li>`advance/2' sets the oldest version. The engine can remove the
-%%   versions that no read at or above the oldest version returns.</li>
+%%   versions that no read at or above the oldest version returns. It can
+%%   remove a part of them in each call. The StorageServer calls the
+%%   function after each answer of a LogServer, also with an oldest
+%%   version that has not changed.</li>
 %% <li>`read/3' answers a query of `redwall_storage:query()' at a
 %%   version. A process other than the StorageServer can call it at the
 %%   same time as a write, with the rules of "Direct reads" in

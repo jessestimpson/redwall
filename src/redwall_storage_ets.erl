@@ -22,16 +22,38 @@
 %%   lowest one, so the first row at or after `{Key, -V}' is the last
 %%   version of the key at or below `V'. A read or a write of a key
 %%   therefore does not depend on the number of versions of the key.</li>
-%% <li>A third ETS table of type `ordered_set' has one row
-%%   `{{Version, Key}}' for each version above the oldest version. With
-%%   this table, a rollback examines only the versions that it removes,
-%%   and a rise of the oldest version examines only the versions that
-%%   leave the MVCC window.</li>
+%% <li>A third ETS table of type `ordered_set' has the changes of each
+%%   transaction above the oldest version. A row is `{{Version, Number},
+%%   Changes}'. `Number' rises with each row. `Changes' has one element
+%%   `{Key, Older, IsClear}' for each version that the transaction added:
+%%   `Older' is the version that it replaced, or `none'. A row has at most
+%%   100 changes, so a transaction with more changes has several rows.
+%%   With this table, a rollback examines only the versions that it
+%%   removes, and a rise of the oldest version removes an older version
+%%   without a search for it.</li>
 %% </ul>
 %%
 %% The process that calls `new/1' owns the tables. Two benchmarks compared
 %% layouts of the tables. See "The store of the StorageServer" in
 %% `docs/storage-server.md'.
+%%
+%% == Removal of older versions ==
+%%
+%% A rise of the oldest version (`advance/2') removes the older versions
+%% that no read at or above the oldest version returns, and removes the
+%% rows of their changes. One call has a limit: 1,000 changes, plus 2 for
+%% each change since the call before. The limit can be exceeded by the 99
+%% other changes of one row. The versions that wait for their removal
+%% become fewer with each call, because a call removes more changes than
+%% the writes before it added.
+%%
+%% Without the limit, the first record after a time without commits removes
+%% every version of the MVCC window in one step. The StorageServer applies
+%% no record and answers no message in that time.
+%%
+%% A version that waits for its removal changes no result. A read at or
+%% above the oldest version returns the last version at or below its read
+%% version, and the StorageServer rejects a read below the oldest version.
 %%
 %% == Equal keys ==
 %%
@@ -69,16 +91,37 @@
 %% on them.
 -define(SELECT_BATCH, 100).
 
+%% The highest number of changes in one row of the table of the changes.
+-define(CHANGES_IN_ROW, 100).
+
+%% The number of changes that a call of `advance/2' removes, in addition to
+%% 2 for each change since the call before. The option `remove_changes' of
+%% `new/1' has another value.
+-define(REMOVE_CHANGES, 1000).
+
+%% The two counters of a store: the number of the last row of the table of
+%% the changes, and the number of changes since the last call of
+%% `advance/2'.
+-define(LAST_ROW, 1).
+-define(ADDED, 2).
+
+%% A version that a transaction added: its key, the version that it
+%% replaced, and whether it is a clear.
+-type change() :: {Key :: term(), Older :: non_neg_integer() | none, IsClear :: boolean()}.
+
 -record(store, {
     %% The table of the data, the table of the older versions, and the
-    %% table with a row for each version above the oldest version.
+    %% table of the changes above the oldest version.
     data :: ets:tid(),
     history :: ets:tid(),
     %% `undefined' in a view. See `view/1'.
     changes :: ets:tid() | undefined,
     %% `false' with the planted defect `history_first => false'. See
     %% `put_version/5'.
-    history_first = true :: boolean()
+    history_first = true :: boolean(),
+    %% `undefined' in a view.
+    counters :: counters:counters_ref() | undefined,
+    remove_changes = ?REMOVE_CHANGES :: pos_integer()
 }).
 
 %% The two tables that a read uses, and the read version.
@@ -103,15 +146,17 @@ new(Options) ->
         data = ets:new(redwall_storage_data, Readable),
         history = ets:new(redwall_storage_history, Readable),
         changes = ets:new(redwall_storage_changes, [ordered_set, private]),
-        history_first = maps:get(history_first, Options, true)
+        history_first = maps:get(history_first, Options, true),
+        counters = counters:new(2, []),
+        remove_changes = maps:get(remove_changes, Options, ?REMOVE_CHANGES)
     }.
 
-%% @doc The store without the table of the versions above the oldest
-%% version. That table is private, and only a write, a rollback and a
-%% rise of the oldest version use it.
+%% @doc The store without the table of the changes and without the
+%% counters. The table is private, and only a write, a rollback and a rise
+%% of the oldest version use it.
 -spec view(#store{}) -> #store{}.
 view(Store) ->
-    Store#store{changes = undefined}.
+    Store#store{changes = undefined, counters = undefined}.
 
 -spec clear(#store{}) -> ok.
 clear(#store{data = Data, history = History, changes = Changes}) ->
@@ -124,37 +169,53 @@ clear(#store{data = Data, history = History, changes = Changes}) ->
 %% their order.
 -spec write(#store{}, non_neg_integer(), [tuple()]) -> ok.
 write(Store, LSN, Mutations) when is_list(Mutations) ->
-    write_mutations(Mutations, LSN, Store);
+    add_changes(write_mutations(Mutations, LSN, Store, []), LSN, Store);
 write(_Store, _LSN, _NoTransaction) ->
     ok.
 
-write_mutations([], _LSN, _Store) ->
-    ok;
-write_mutations([Mutation | Rest], LSN, Store) ->
-    ok = write_mutation(Mutation, LSN, Store),
-    write_mutations(Rest, LSN, Store).
+%% The functions below add the changes of the mutations to `Changes'.
+-spec write_mutations([tuple()], non_neg_integer(), #store{}, [change()]) -> [change()].
+write_mutations([], _LSN, _Store, Changes) ->
+    Changes;
+write_mutations([Mutation | Rest], LSN, Store, Changes) ->
+    write_mutations(Rest, LSN, Store, write_mutation(Mutation, LSN, Store, Changes)).
 
 %% A clear of a range reads the rows of the range before the first change.
-write_mutation({set, Key, Value}, LSN, Store = #store{data = Data}) ->
-    put_version(Key, LSN, {set, Value}, ets:lookup(Data, Key), Store);
-write_mutation({clear, Key}, LSN, Store = #store{data = Data}) ->
-    clear_key(Key, LSN, ets:lookup(Data, Key), Store);
-write_mutation({clear_range, Begin, End}, LSN, Store = #store{data = Data}) ->
-    clear_rows(rows(Begin, End, Data), LSN, Store);
-write_mutation(_Other, _LSN, _Store) ->
-    ok.
+write_mutation({set, Key, Value}, LSN, Store = #store{data = Data}, Changes) ->
+    [put_version(Key, LSN, {set, Value}, ets:lookup(Data, Key), Store) | Changes];
+write_mutation({clear, Key}, LSN, Store = #store{data = Data}, Changes) ->
+    clear_key(Key, LSN, ets:lookup(Data, Key), Store, Changes);
+write_mutation({clear_range, Begin, End}, LSN, Store = #store{data = Data}, Changes) ->
+    clear_rows(rows(Begin, End, Data), LSN, Store, Changes);
+write_mutation(_Other, _LSN, _Store, Changes) ->
+    Changes.
 
-clear_rows([], _LSN, _Store) ->
-    ok;
-clear_rows([Row = {Key, _Version, _Change} | Rest], LSN, Store) ->
-    ok = clear_key(Key, LSN, [Row], Store),
-    clear_rows(Rest, LSN, Store).
+clear_rows([], _LSN, _Store, Changes) ->
+    Changes;
+clear_rows([Row = {Key, _Version, _Change} | Rest], LSN, Store, Changes) ->
+    clear_rows(Rest, LSN, Store, clear_key(Key, LSN, [Row], Store, Changes)).
 
 %% A clear of a key without a value adds no version.
-clear_key(Key, LSN, Row = [{_Stored, _Version, {set, _Value}}], Store) ->
-    put_version(Key, LSN, clear, Row, Store);
-clear_key(_Key, _LSN, _NoRowOrNoValue, _Store) ->
-    ok.
+clear_key(Key, LSN, Row = [{_Stored, _Version, {set, _Value}}], Store, Changes) ->
+    [put_version(Key, LSN, clear, Row, Store) | Changes];
+clear_key(_Key, _LSN, _NoRowOrNoValue, _Store, Changes) ->
+    Changes.
+
+%% Adds the rows of the changes of one transaction.
+-spec add_changes([change()], non_neg_integer(), #store{}) -> ok.
+add_changes([], _LSN, _Store) ->
+    ok;
+add_changes(Changes, LSN, Store = #store{changes = Table, counters = Counters}) ->
+    {InRow, Rest} = first_changes(?CHANGES_IN_ROW, Changes, []),
+    ok = counters:add(Counters, ?LAST_ROW, 1),
+    ok = counters:add(Counters, ?ADDED, length(InRow)),
+    true = ets:insert(Table, {{LSN, counters:get(Counters, ?LAST_ROW)}, InRow}),
+    add_changes(Rest, LSN, Store).
+
+first_changes(Left, [Change | Rest], First) when Left > 0 ->
+    first_changes(Left - 1, Rest, [Change | First]);
+first_changes(_Left, Rest, First) ->
+    {First, Rest}.
 
 %% Adds the version `LSN' of `Key'. `Change' is `{set, Value}' or `clear'.
 %% `Row' is the result of the lookup of the key. If a mutation of the same
@@ -168,10 +229,16 @@ clear_key(_Key, _LSN, _NoRowOrNoValue, _Store) ->
 %% writes finds the new version in the row of the key and no older version
 %% in the other table. Only a simulation with the option `preempt' of eta
 %% has a read between the two writes.
-put_version(Key, LSN, Change, Row, Store = #store{changes = Changes}) ->
-    ok = replace_row({Key, LSN, Change}, older_version(Key, LSN, Row), Store),
-    true = ets:insert(Changes, {{LSN, Key}}),
-    ok.
+-spec put_version(term(), non_neg_integer(), term(), [tuple()], #store{}) -> change().
+put_version(Key, LSN, Change, Row, Store) ->
+    Older = older_version(Key, LSN, Row),
+    ok = replace_row({Key, LSN, Change}, Older, Store),
+    {Key, replaced(Older), Change =:= clear}.
+
+replaced([{{_Key, Negative}, _Change}]) ->
+    -Negative;
+replaced([]) ->
+    none.
 
 older_version(Key, LSN, [{_Stored, Version, Earlier}]) when Version < LSN ->
     [{{Key, -Version}, Earlier}];
@@ -192,14 +259,14 @@ rollback(Store = #store{changes = Changes}, End) ->
     remove_above(End, ets:last(Changes), Store).
 
 %% Removes the versions above `End', from the highest version down. The
-%% oldest version is at or below `End', so the table of the versions has a
-%% row for each of them. The highest version of a key is in the row of the
+%% oldest version is at or below `End', so the table of the changes has
+%% each of them. The highest version of a key is in the row of the
 %% key. After its removal, the next version of the key moves from the
 %% table of the older versions to the row of the key.
-remove_above(End, Row = {Version, Key}, Store = #store{changes = Changes}) when Version > End ->
-    Previous = ets:prev(Changes, Row),
-    true = ets:delete(Changes, Row),
-    ok = remove_version(Key, Version, Store),
+remove_above(End, Row = {Version, _Number}, Store = #store{changes = Table}) when Version > End ->
+    Previous = ets:prev(Table, Row),
+    [{Row, Changes}] = ets:take(Table, Row),
+    lists:foreach(fun({Key, _Older, _IsClear}) -> ok = remove_version(Key, Version, Store) end, Changes),
     remove_above(End, Previous, Store);
 remove_above(_End, _RowAtOrBelowEndOrNoRow, _Store) ->
     ok.
@@ -225,40 +292,48 @@ restore_older_version(Key, Version, #store{data = Data, history = History}) ->
             ok
     end.
 
+%% @doc Removes older versions, up to a limit. See "Removal of older
+%% versions".
 -spec advance(#store{}, non_neg_integer()) -> ok.
-advance(Store = #store{changes = Changes}, Oldest) ->
-    remove_old(Oldest, ets:first(Changes), Store).
+advance(Store = #store{changes = Table, counters = Counters, remove_changes = Limit}, Oldest) ->
+    Added = counters:get(Counters, ?ADDED),
+    ok = counters:put(Counters, ?ADDED, 0),
+    remove_old(Oldest, ets:first(Table), Limit + 2 * Added, Store).
 
-%% Handles the versions at or below `Oldest', from the lowest version up.
-%% For the key of each such version, the function removes the versions
-%% that no read at or above `Oldest' returns. The row of the version leaves
-%% the table of the versions. The last version of a key at or below
-%% `Oldest' stays in the data without such a row, until a later version of
-%% the key is at or below a later oldest version.
-%%
-%% No read at or above `Oldest' returns a version of the key below
-%% `Version'.
-remove_old(Oldest, Row = {Version, Key}, Store) when Version =< Oldest ->
-    #store{history = History, changes = Changes} = Store,
-    Next = ets:next(Changes, Row),
-    true = ets:delete(Changes, Row),
-    ok = delete_older(ets:next(History, {Key, -Version}), Key, History),
-    ok = remove_clear(Key, Version, Store),
-    remove_old(Oldest, Next, Store);
-remove_old(_Oldest, _RowAboveOldestOrNoRow, _Store) ->
+%% Handles the changes at or below `Oldest', from the lowest version up,
+%% until `Left' of them are handled. No read at or above `Oldest' returns
+%% the version that a change replaced. The changes before it have removed
+%% the versions of the key below that one. The last version of a key at or
+%% below `Oldest' stays in the data without a change, until a later version
+%% of the key is at or below a later oldest version.
+remove_old(Oldest, Row = {Version, _Number}, Left, Store) when Version =< Oldest, Left > 0 ->
+    #store{changes = Table} = Store,
+    Next = ets:next(Table, Row),
+    [{Row, Changes}] = ets:take(Table, Row),
+    ok = remove_replaced(Changes, Version, Store),
+    remove_old(Oldest, Next, Left - length(Changes), Store);
+remove_old(_Oldest, _RowAboveOldestOrNoRow, _Left, _Store) ->
     ok.
 
-delete_older(Older = {Same, _Negative}, Key, History) when Same == Key ->
-    Next = ets:next(History, Older),
-    true = ets:delete(History, Older),
-    delete_older(Next, Key, History);
-delete_older(_RowOfAnotherKeyOrEndOfTable, _Key, _History) ->
+remove_replaced([], _Version, _Store) ->
+    ok;
+remove_replaced([{Key, Older, IsClear} | Rest], Version, Store = #store{history = History}) ->
+    ok = delete_older(Older, Key, History),
+    ok = remove_clear(IsClear, Key, Version, Store),
+    remove_replaced(Rest, Version, Store).
+
+delete_older(none, _Key, _History) ->
+    ok;
+delete_older(Older, Key, History) ->
+    true = ets:delete(History, {Key, -Older}),
     ok.
 
 %% `Version' is the last version of the key at or below the oldest
-%% version, or a later row of the same pass removes it. If it is a clear,
+%% version, or a later change removes it. If it is a clear,
 %% the key has no value at `Version', and the row is not needed.
-remove_clear(Key, Version, #store{data = Data, history = History}) ->
+remove_clear(false, _Key, _Version, _Store) ->
+    ok;
+remove_clear(true, Key, Version, #store{data = Data, history = History}) ->
     case ets:lookup(Data, Key) of
         [{_Stored, Newest, clear}] when Newest =:= Version ->
             true = ets:delete(Data, Key),

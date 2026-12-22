@@ -72,6 +72,9 @@
   and a seed then does not reproduce a run. `dst/run.sh` runs each test
   in a VM of its own, which stays below that number. See
   [ROADMAP.md](../ROADMAP.md).
+- A StorageServer removes the versions below the MVCC window only when a
+  LogServer answers it. After the last commit, the versions of the last
+  MVCC window stay in memory. The next commits remove them in parts.
 - The MVCC window of the StorageServer and the MVCC window of the Resolver
   are two options. No part of redwall checks that they are equal.
 - In the simulation, a new StorageServer starts without data after a

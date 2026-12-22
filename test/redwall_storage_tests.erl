@@ -17,6 +17,7 @@ storage_test_() ->
         fun(Ids) -> {timeout, 30, fun() -> starts_late(Ids) end} end,
         fun(Ids) -> {timeout, 30, fun() -> small_tail_answers(Ids) end} end,
         fun(Ids) -> {timeout, 30, fun() -> many_versions(Ids) end} end,
+        fun(Ids) -> {timeout, 30, fun() -> removal_after_window(Ids) end} end,
         fun(Ids) -> {timeout, 60, fun() -> copy(Ids) end} end,
         fun(Ids) -> {timeout, 60, fun() -> pop(Ids) end} end,
         fun(Ids) -> {timeout, 60, fun() -> reset(Ids) end} end,
@@ -41,6 +42,118 @@ versions_of_equal_keys_test() ->
     ?assertEqual([{4, {set, c}}, {3, clear}, {2, {set, b}}, {1, {set, a}}], maps:get(1.0, Versions)),
     ?assertEqual([{1, {set, x}}], maps:get(2, Versions)),
     ?assertEqual([{5, {set, z}}, {4, {set, y}}], maps:get({k, 3}, Versions)).
+
+%% One call of `advance/2' removes at most `remove_changes' changes, 2 for
+%% each change since the call before, and 99 for the rest of a row.
+removal_limit_test() ->
+    Store = redwall_storage_ets:new(#{remove_changes => 100}),
+    {store, Data, History, Changes, _, _, _} = Store,
+    Write = fun(LSN, Keys) -> redwall_storage_ets:write(Store, LSN, [{set, K, LSN} || K <- Keys]) end,
+    Keys = lists:seq(1, 250),
+    [ok = Write(LSN, Keys) || LSN <- lists:seq(1, 20)],
+    %% 250 changes are in 3 rows.
+    ?assertEqual(60, ets:info(Changes, size)),
+    ?assertEqual(19 * 250, ets:info(History, size)),
+    %% The first call has a limit of 100 + 2 * 5,000 changes.
+    ok = redwall_storage_ets:advance(Store, 10),
+    ?assertEqual(10 * 250, ets:info(History, size)),
+    ?assertEqual(30, ets:info(Changes, size)),
+    %% The next calls have a limit of 100 changes: 1 row of 100, or 2 rows
+    %% of which the first one has 50.
+    Sizes = fun Loop(Size) ->
+        ok = redwall_storage_ets:advance(Store, 20),
+        case ets:info(History, size) of
+            Size -> [];
+            Smaller -> [Size - Smaller | Loop(Smaller)]
+        end
+    end(10 * 250),
+    ?assertEqual(10 * 250, lists:sum(Sizes)),
+    ?assert(lists:max(Sizes) =< 199, Sizes),
+    ?assertEqual({0, 0, 250}, {ets:info(History, size), ets:info(Changes, size), ets:info(Data, size)}),
+    %% A call after a write of 10 changes has a limit of 120 changes.
+    [ok = Write(LSN, Keys) || LSN <- [21, 22]],
+    ok = redwall_storage_ets:advance(Store, 20),
+    ok = Write(23, lists:seq(1, 10)),
+    ok = redwall_storage_ets:advance(Store, 23),
+    ?assertEqual(510 - 200, ets:info(History, size)).
+
+%% Random writes, clears, rollbacks and rises of the oldest version, with a
+%% limit of 1 change for each removal. Every read at or above the oldest
+%% version returns the result of a model without a removal. After the last
+%% removal, the tables have the newest version of each key with a value,
+%% and no other row.
+removal_model_test_() ->
+    {timeout, 60, fun() -> lists:foreach(fun removal_model/1, lists:seq(1, 40)) end}.
+
+removal_model(Seed) ->
+    _ = rand:seed(exsss, Seed),
+    Store = redwall_storage_ets:new(#{remove_changes => 1}),
+    {store, Data, History, Changes, _, _, _} = Store,
+    Step = fun(_, {LSN, Oldest, Model, Waited}) ->
+        case rand:uniform(20) of
+            1 ->
+                End = Oldest + rand:uniform(LSN - Oldest + 1) - 1,
+                ok = redwall_storage_ets:rollback(Store, End),
+                {End, Oldest, [Write || Write = {Version, _} <- Model, Version =< End], Waited};
+            N when N =< 5 ->
+                Raised = Oldest + rand:uniform(LSN - Oldest + 1) - 1,
+                ok = redwall_storage_ets:advance(Store, Raised),
+                Waits =
+                    case ets:first(Changes) of
+                        {First, _} when First =< Raised -> 1;
+                        _ -> 0
+                    end,
+                compare(Store, Model, Raised, LSN),
+                {LSN, Raised, Model, Waited + Waits};
+            _ ->
+                %% A record can have 2 transactions.
+                Transactions = [[mutation() || _ <- lists:seq(1, rand:uniform(4))] || _ <- lists:seq(1, rand:uniform(2))],
+                [ok = redwall_storage_ets:write(Store, LSN + 1, Mutations) || Mutations <- Transactions],
+                {LSN + 1, Oldest, Model ++ [{LSN + 1, lists:append(Transactions)}], Waited}
+        end
+    end,
+    {Last, Oldest, Model, Waited} = lists:foldl(Step, {0, 0, [], 0}, lists:seq(1, 300)),
+    compare(Store, Model, Oldest, Last),
+    %% Changes waited for their removal.
+    ?assert(Waited > 0),
+    [ok = redwall_storage_ets:advance(Store, Last) || _ <- lists:seq(1, 1000)],
+    compare(Store, Model, Last, Last),
+    ?assertEqual({0, 0}, {ets:info(History, size), ets:info(Changes, size)}),
+    ?assertEqual(maps:size(state_at(Last, Model)), ets:info(Data, size)).
+
+%% The keys 1 and 1.0 are equal in the tables.
+mutation() ->
+    Key = fun() -> lists:nth(rand:uniform(8), [1, 1.0, 2, 3, 4, {k, 5}, {k, 5.0}, {k, 6}]) end,
+    case rand:uniform(10) of
+        1 -> {clear_range, rand:uniform(4), 2 + rand:uniform(3)};
+        N when N =< 4 -> {clear, Key()};
+        _ -> {set, Key(), make_ref()}
+    end.
+
+compare(Store, Model, Oldest, Last) ->
+    lists:foreach(
+        fun(Version) ->
+            {ok, Rows} = redwall_storage_ets:read(Store, {range, 0, <<>>}, Version),
+            ?assertEqual({Version, state_at(Version, Model)}, {Version, #{same_key(Key) => {Value, Written} || {Key, Value, Written} <- Rows}})
+        end,
+        lists:seq(Oldest, Last)
+    ).
+
+%% The keys with a value at `Version', with the version of the last write.
+state_at(Version, Model) ->
+    lists:foldl(
+        fun
+            ({LSN, {set, Key, Value}}, State) -> State#{same_key(Key) => {Value, LSN}};
+            ({_LSN, {clear, Key}}, State) -> maps:remove(same_key(Key), State);
+            ({_LSN, {clear_range, Begin, End}}, State) -> maps:filter(fun(Key, _) -> Key < Begin orelse Key >= End end, State)
+        end,
+        #{},
+        [{LSN, Mutation} || {LSN, Mutations} <- Model, LSN =< Version, Mutation <- Mutations]
+    ).
+
+same_key(1.0) -> 1;
+same_key({k, 5.0}) -> {k, 5};
+same_key(Key) -> Key.
 
 type(Key) when is_float(Key) -> float;
 type(Key) when is_integer(Key) -> integer;
@@ -180,9 +293,10 @@ many_versions(Ids) ->
     ),
     ?assertEqual(302, Last),
     ok = await_version(Storage, 302),
-    %% The store of the engine `ets' is a record with its three tables and
-    %% the flag of the planted defect `history_first'.
-    Info = #{engine := redwall_storage_ets, durability := memory, store := {store, Data, History, _Changes, true}} = redwall_storage:info(Storage),
+    %% The store of the engine `ets' is a record with its three tables, the
+    %% flag of the planted defect `history_first', its counters and the
+    %% limit of a removal.
+    Info = #{engine := redwall_storage_ets, durability := memory, store := {store, Data, History, _Changes, true, _Counters, _RemoveChanges}} = redwall_storage:info(Storage),
     ?assertEqual([{a, 2, {set, first}}, {x, 302, {set, 302}}], ets:tab2list(Data)),
     ?assertEqual(299, ets:info(History, size)),
     ?assertEqual([{V, case V rem 10 of 0 -> clear; _ -> {set, V} end} || V <- lists:seq(302, 3, -1)], maps:get(x, redwall_storage:versions(Info))),
@@ -495,6 +609,26 @@ small_tail_answers(Ids) ->
     ok = await_version(Storage, Last),
     ?assertEqual({ok, [{K, K} || K <- lists:seq(1, 100)]}, redwall_storage:read_range(Storage, 0, 101, Last)),
     [exit(Pid, kill) || Pid <- [Storage, P1, P2]].
+
+%% The writes before the oldest version rises for the first time do not
+%% raise the limit of the first removals.
+removal_after_window(Ids) ->
+    {Proxy, _Logs} = epoch(Ids),
+    {ok, Storage} = redwall_storage:start(#{coordinators => Ids, poll_ms => 5, mvcc_window => 10, remove_changes => 10}),
+    Commit = fun(Keys) ->
+        {ok, LSN} = redwall_epoch:commit(Proxy, #{writes => [{K, v} || K <- Keys]}),
+        ok = await_version(Storage, LSN),
+        LSN
+    end,
+    [Commit(lists:seq(1, 1000)) || _ <- lists:seq(1, 4)],
+    #{store := {store, _Data, History, _, _, _, _}} = redwall_storage:info(Storage),
+    ?assertEqual(3000, ets:info(History, size)),
+    Last = lists:last([Commit([0]) || _ <- lists:seq(1, 12)]),
+    ?assertMatch(#{oldest := Oldest} when Oldest >= 5, redwall_storage:info(Storage)),
+    %% Each answer of the 3 LogServers removes at most 10 + 2 + 99 changes.
+    ?assert(ets:info(History, size) > 0),
+    ?assertEqual({ok, v}, redwall_storage:read(Storage, 1000, Last)),
+    exit(Storage, kill).
 
 %% A StorageServer with peers copies the data from a peer that has data,
 %% and reads the log from the version of the copy.

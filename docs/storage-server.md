@@ -175,10 +175,17 @@ holds keys keeps the keys in their order.
   version of a key, with the key and the version as its key. A read at a
   version below the newest version of a key reads one row of this
   table.
-- A third ETS table of type `ordered_set` has one row for each version
-  above the oldest version. A rollback examines only the versions that it
-  removes. A rise of the oldest version examines only the versions that
-  leave the MVCC window.
+- A third ETS table of type `ordered_set` has the changes of each
+  transaction above the oldest version: each key, the version that the
+  change replaced, and whether the change is a clear. A row has at most
+  100 changes. A rollback examines only the versions that it removes. A
+  rise of the oldest version removes the replaced versions without a
+  search for them.
+- The removal of replaced versions has a limit for each answer of a
+  LogServer: 1,000 changes, plus 2 for each change since the answer
+  before, plus at most 99 for the rest of a row. Without the limit, the
+  first record after a time without commits removes every version of the
+  MVCC window in one step.
 - The table of the data is readable by other processes. A client on the
   node of the StorageServer reads it in its own process. See
   [The client](client.md).

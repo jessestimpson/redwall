@@ -271,6 +271,10 @@ the others.
 1 LogServer in 2 has a `tail_bytes` of 1. Each of its answers to a
 StorageServer has one record.
 
+The StorageServer of the place 2 has the default limit for the removal
+of older versions (`remove_changes` of 1,000). The other StorageServers
+have a limit of 1, so versions wait for their removal.
+
 On 2026-11-23, six defects were planted in the source one at a time, to
 check that the invariants of the client fail. The defects are not part
 of the repository. Each one was found at seed 1 of the runs with faults:
@@ -321,7 +325,7 @@ writes does not find the older version.
 
 | Runs with the planted defect | Result |
 |---|---|
-| The pop and kills of StorageServers, with `preempt => 0.3` | Found at seed 25, by `mapped_range_agrees` |
+| The pop and kills of StorageServers, with `preempt => 0.3` | Found at seed 4, by `own_writes` |
 | The same seed without the option | No violation |
 | Seeds 1 to 60 without the option | No violation |
 | ClusterControllers and faults, with `preempt => 0.3`, seeds 1 to 300 (run on 2026-11-27, before the step of a scan was a preemption point) | No violation |

@@ -1211,6 +1211,15 @@ start_storage(Tab, CState, {Mode, Window}, {Slot, N}, Generation) ->
         wait => Mode =/= no_wait,
         copy_rows => Mode =/= no_copy_rows,
         history_first => Mode =/= row_before_history,
+        %% The limit of a removal of older versions. The default is never
+        %% reached, because a run has few writes. With a limit of 1,
+        %% versions wait for their removal. The StorageServer of the place
+        %% 2 has the default.
+        remove_changes =>
+            case Slot of
+                2 -> 1000;
+                _ -> 1
+            end,
         watch_trigger => Mode =/= watch_no_trigger,
         %% The time limit of a watch. See "Runs with watches" and "Runs
         %% with late watches".
