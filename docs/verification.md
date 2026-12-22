@@ -793,6 +793,12 @@ nodes at the same time ([dst/run.sh](../dst/run.sh)). The runs without faults
 are 4 tests of 50 seeds, and the runs with faults are 5 tests of 100
 seeds. `dst/run.sh` prints the sums of the statistics of these tests.
 
+A step of a simulated run has a limit of 30 s of real time (`step_timeout`).
+eta ends a step above the limit, and the audit then rejects the run. The
+default of eta is 1 s. On 2026-12-22 a step of a run on GitHub Actions took
+longer than 1 s. Another computer ran the same seed with a limit of 20 ms and
+no time-out.
+
 | Command | Nodes at the same time | Time |
 |---|---|---|
 | `make dst-serial` | 1 | 10 min 38 s |
