@@ -148,9 +148,39 @@
 %%   each ended epoch.</li>
 %% </ul>
 %%
+%% == Sessions ==
+%%
+%% With the option `sessions', the leader manages the sessions of the
+%% workers. See {@link redwall_session} for the keys and for the lease.
+%%
+%% <ol>
+%% <li>The leader has no sessions until its first transaction for the
+%%   sessions has committed. That transaction writes the term of the
+%%   leader to the database and reads the open sessions. Each session
+%%   that it reads has `grace_ms' from that moment.</li>
+%% <li>A registration of a worker with a session that is open is
+%%   answered at once with the message `session', and the leader records
+%%   the time of the registration.</li>
+%% <li>For a registration with another session or without one, the
+%%   leader opens a new session in a transaction, and answers after the
+%%   commit.</li>
+%% <li>At each poll, the leader ends the sessions without a registration
+%%   for `grace_ms', in a transaction. The leader does not answer a
+%%   registration of a session while a transaction ends the session.</li>
+%% </ol>
+%%
+%% A temporary process performs each transaction, and one transaction
+%% runs at a time. The leader stops the process at a poll if the process
+%% has run for 5 seconds or the epoch has changed, and performs the work
+%% again. If the database has a higher term, the transaction changes
+%% nothing, and the leader has no sessions again. After a recovery that
+%% has reset the database, the leader also has no sessions, and reads them
+%% again.
+%%
 %% == Departures from FoundationDB ==
 %%
 %% <ul>
+%% <li>FoundationDB has no sessions of workers.</li>
 %% <li>FoundationDB elects the ClusterController with a register on each
 %%   coordinator, which is not a consensus operation, and the leader sends
 %%   a heartbeat to the coordinators (`fdbserver/LeaderElection.actor.cpp').
@@ -194,9 +224,9 @@
 -include("redwall_eta.hrl").
 -eta_observe({state, [role, term, db_info]}).
 
--export([start/1, start_link/1, stop/1, info/1, force_recovery/1]).
+-export([start/1, start_link/1, stop/1, info/1, sessions/1, force_recovery/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
--export([recruit/4, pop/2]).
+-export([recruit/4, pop/2, session_job/4]).
 
 -export_type([options/0, event/0]).
 
@@ -214,6 +244,11 @@
     recovery_timeout_ms => pos_integer(),
     cstate_timeout_ms => pos_integer(),
     notify => fun((event()) -> term()),
+    %% The leader manages the sessions of the workers. The map has
+    %% `grace_ms' (`redwall_session:options/1'). See "Sessions". The keys
+    %% `fence' and `clear' of the map plant defects for the simulation
+    %% (`redwall_session:work()').
+    sessions => map(),
     %% The lowest number of StorageServers in the list of the coordinated
     %% state with which the leader sends a pop. The default is
     %% `replication'. See "Pop".
@@ -239,7 +274,12 @@
     | {reset, Epoch :: pos_integer()}
     | {recovery_failed, term()}
     | {role_failed, redwall_worker:role(), pid()}
-    | {superseded, Epoch :: pos_integer(), Count :: pos_integer()}.
+    | {superseded, Epoch :: pos_integer(), Count :: pos_integer()}
+    | {sessions, map()}.
+%% `{sessions, Result}' follows a committed transaction for the sessions.
+%% It has the result of the transaction (`redwall_session:result()') with
+%% the keys `term' and `ends': the term of the leader, and the sessions
+%% that the transaction ended.
 %% `{recovered, Result}' has the result of the recovery
 %% (`redwall_recovery:result()') with the key `proxy'. `{reset, Epoch}'
 %% follows it when the recovery of the epoch has reset the database
@@ -250,13 +290,46 @@
 %% `poll_ms'.
 -define(RETRY_MS, 10).
 
+%% The time after which the leader stops the process of a transaction for
+%% the sessions.
+-define(SESSION_JOB_MS, 5000).
+
 %% A registered worker.
 -record(worker, {
     node :: node(),
     class :: redwall_worker:class(),
     monitor :: reference(),
     %% The StorageServer of the node of the worker.
-    storage :: pid() | undefined
+    storage :: pid() | undefined,
+    %% The session of the last registration that the leader has not
+    %% answered, with the start time of the lease of the worker.
+    session :: {redwall_session:id() | undefined, integer()} | undefined
+}).
+
+%% An open session.
+-record(session, {
+    node :: node(),
+    %% The worker that registered with the session last.
+    worker :: pid() | undefined,
+    %% The time of the last registration, or the time at which the leader
+    %% read the session from the database.
+    heard :: integer(),
+    %% Whether a transaction that ends the session has started.
+    ending = false :: boolean()
+}).
+
+%% The process of a transaction for the sessions.
+-record(session_job, {
+    pid :: pid(),
+    monitor :: reference(),
+    started :: integer(),
+    proxy :: pid(),
+    %% The term of the leader that started the transaction.
+    term :: pos_integer(),
+    %% The sessions that the transaction ends, and the workers of the
+    %% sessions that it opens.
+    ends :: [redwall_session:id()],
+    creates :: [{redwall_session:id(), pid(), node()}]
 }).
 
 %% The epoch of one attempt.
@@ -299,7 +372,16 @@
     %% Whether the leader waits for `retry_ms' after a failure.
     waiting = false :: boolean(),
     generation :: #generation{} | undefined,
-    db_info :: redwall_worker:db_info() | undefined
+    db_info :: redwall_worker:db_info() | undefined,
+    %% The open sessions, or `undefined' before the first transaction of
+    %% this leader for the sessions. See "Sessions".
+    sessions :: #{redwall_session:id() => #session{}} | undefined,
+    session_job :: #session_job{} | undefined,
+    %% The number of the last session that this leader opened.
+    session_number = 0 :: non_neg_integer(),
+    %% Whether a transaction has failed, so that the leader reads the
+    %% sessions again.
+    session_read = false :: boolean()
 }).
 
 %% @doc Starts a candidate without a link to the caller.
@@ -329,6 +411,13 @@ stop(Controller) ->
 info(Controller) ->
     gen_server:call(Controller, info).
 
+%% @doc Returns the open sessions with the nodes of their workers, in the
+%% order of the identifiers, or `undefined' if the process has not read
+%% the sessions from the database. See "Sessions".
+-spec sessions(gen_server:server_ref()) -> [{redwall_session:id(), node()}] | undefined.
+sessions(Controller) ->
+    gen_server:call(Controller, sessions).
+
 %% @doc Asks the process to abandon its epoch and to recruit again. A
 %% candidate ignores the request. The ClusterController of FoundationDB
 %% has the trigger `forceMasterFailure' for the same purpose.
@@ -350,7 +439,14 @@ handle_call(info, _From, State = #state{role = Role, workers = Workers, db_info 
         storages => storages(State),
         db_info => Info
     },
-    {reply, Reply, State}.
+    {reply, Reply, State};
+handle_call(sessions, _From, State) ->
+    {reply, open_sessions(State), State}.
+
+open_sessions(#state{sessions = undefined}) ->
+    undefined;
+open_sessions(#state{sessions = Sessions}) ->
+    [{Id, Node} || {Id, #session{node = Node}} <- lists:sort(maps:to_list(Sessions))].
 
 info_term(#state{role = leader, term = Term}) ->
     Term;
@@ -376,11 +472,17 @@ register_worker(Worker, Registration = #{node := Node, class := Class}, State) -
         node = Node,
         class = Class,
         monitor = worker_monitor(Worker, Workers),
-        storage = Storage
+        storage = Storage,
+        session = maps:get(session, Registration, undefined)
     },
+    _ = ?ETA_LOG(
+        {session_trace,
+            {reg_in, self(), erlang:monotonic_time(millisecond), State#state.term, Worker,
+                Registered#worker.session}}
+    ),
     ok = record_storage(Node, Storage, State),
     ok = gen_server:cast(Worker, {db_info, Info}),
-    maybe_recruit(State#state{workers = Workers#{Worker => Registered}}).
+    maybe_recruit(manage_sessions(State#state{workers = Workers#{Worker => Registered}})).
 
 worker_monitor(Worker, Workers) ->
     case Workers of
@@ -421,7 +523,7 @@ record_storage(_Node, _NoStorage, _State) ->
 handle_info(poll, State = #state{options = Options, timer = Timer}) ->
     _ = is_reference(Timer) andalso erlang:cancel_timer(Timer),
     Next = erlang:send_after(maps:get(poll_ms, Options, 1000), self(), poll),
-    {noreply, poll(State#state{timer = Next})};
+    {noreply, poll(manage_sessions(stop_old_session_job(State#state{timer = Next})))};
 handle_info(recruit, State) ->
     {noreply, maybe_recruit(State#state{waiting = false})};
 handle_info(
@@ -449,6 +551,11 @@ handle_info({'DOWN', Monitor, process, _Pid, Reason}, State = #state{job = Job})
 handle_info({'DOWN', Monitor, process, _Pid, _Reason}, State = #state{pop_job = PopJob})
         when Monitor =:= PopJob ->
     {noreply, State#state{pop_job = undefined}};
+handle_info(
+    {'DOWN', Monitor, process, _Pid, Reason},
+    State = #state{session_job = Job = #session_job{monitor = Monitor}}
+) ->
+    {noreply, session_job_ended(Reason, Job, State#state{session_job = undefined})};
 handle_info({'DOWN', Monitor, process, _Pid, _Reason}, State = #state{monitor = Watched})
         when Monitor =:= Watched ->
     {noreply, elect(State#state{monitor = undefined, down = true})};
@@ -501,8 +608,10 @@ recovered_monitored(Result, Proxy, State = #state{term = Term, generation = Gene
     Epoch = maps:get(epoch, Result),
     Info = #{term => Term, epoch => Epoch, proxies => [Proxy], storages => storages(State)},
     ok = notify({recovered, Result#{proxy => Proxy}}, State),
-    _ = maps:get(reset, Result, false) andalso notify({reset, Epoch}, State),
-    broadcast(State#state{generation = Recovered, db_info = Info}).
+    IsReset = maps:get(reset, Result, false),
+    _ = IsReset andalso notify({reset, Epoch}, State),
+    Broadcast = broadcast(State#state{generation = Recovered, db_info = Info}),
+    manage_sessions(forget_sessions_if(IsReset, Broadcast)).
 
 %% A worker has stopped, or the connection to its node has ended. The
 %% StorageServer of the worker stays in the coordinated state, so the
@@ -510,6 +619,10 @@ recovered_monitored(Result, Proxy, State = #state{term = Term, generation = Gene
 process_down(Monitor, Pid, Reason, State = #state{workers = Workers}) ->
     case Workers of
         #{Pid := #worker{monitor = WorkerMonitor}} when WorkerMonitor =:= Monitor ->
+            _ = ?ETA_LOG(
+                {session_trace,
+                    {reg_drop, self(), erlang:monotonic_time(millisecond), State#state.term, Pid}}
+            ),
             State#state{workers = maps:remove(Pid, Workers)};
         _ ->
             generation_process_down(Monitor, Pid, Reason, State)
@@ -593,7 +706,8 @@ leader_read(_Controller, _CState, State = #state{options = #{step_down := false}
 leader_read(Controller = {Term, _Pid}, _CState, State) ->
     Watching = watch(Controller, abandon(State)),
     ok = notify({candidate, Term}, Watching),
-    elect(forget_workers(Watching#state{role = candidate, db_info = undefined})).
+    Candidate = Watching#state{role = candidate, db_info = undefined},
+    elect(forget_workers(forget_sessions_if(true, Candidate))).
 
 %% Starts the process of one pop, if the process of the pop before has
 %% ended, the coordinated state has a log system, and its list has at
@@ -944,6 +1058,232 @@ pop_logs([Log | Rest], Version, LogLimit) ->
             redwall_log:pop(Pid, Version, LogLimit)
     end,
     pop_logs(Rest, Version, LogLimit).
+
+%% Answers the registrations with an open session, and starts a
+%% transaction for the sessions if the leader has work for one. See
+%% "Sessions" in the module documentation.
+manage_sessions(State = #state{role = leader, options = #{sessions := _}}) ->
+    start_session_job(answer_sessions(State));
+manage_sessions(State) ->
+    State.
+
+%% Answers each registration that the leader has not answered and whose
+%% worker has an open session.
+answer_sessions(State = #state{sessions = undefined}) ->
+    State;
+answer_sessions(State = #state{workers = Workers}) ->
+    lists:foldl(fun answer_session/2, State, lists:sort(maps:to_list(Workers))).
+
+answer_session({_Pid, #worker{session = undefined}}, State) ->
+    State;
+answer_session({Pid, Worker = #worker{session = {Requested, LeaseStart}}}, State) ->
+    #state{sessions = Sessions, workers = Workers, term = Term} = State,
+    case session_of_worker(Pid, Requested, Sessions) of
+        {ok, Id, Session} ->
+            Heard = Session#session{worker = Pid, heard = erlang:monotonic_time(millisecond)},
+            ok = gen_server:cast(Pid, {session, Term, Id, LeaseStart}),
+            _ = ?ETA_LOG(
+                {session_trace,
+                    {answer, self(), Heard#session.heard, Term, Pid, Id, LeaseStart}}
+            ),
+            State#state{
+                sessions = Sessions#{Id := Heard},
+                workers = Workers#{Pid := Worker#worker{session = undefined}}
+            };
+        none ->
+            State
+    end.
+
+%% The open session of a worker: the session with which the worker
+%% registered last, or else the session of the registration. A worker can
+%% send a registration with its earlier session before it receives the
+%% answer with a new one.
+session_of_worker(Pid, Requested, Sessions) ->
+    Open = [Entry || Entry = {_Id, #session{ending = false}} <- lists:sort(maps:to_list(Sessions))],
+    case lists:search(fun({_Id, #session{worker = Worker}}) -> Worker =:= Pid end, Open) of
+        {value, {Id, Session}} ->
+            {ok, Id, Session};
+        false ->
+            case lists:keyfind(Requested, 1, Open) of
+                {Id, Session} -> {ok, Id, Session};
+                false -> none
+            end
+    end.
+
+%% Starts the process of one transaction, if no such process runs, the
+%% cluster has an epoch, and the leader has work: it has not read the
+%% sessions, a session has had no registration for `grace_ms', or a
+%% registration has no open session.
+start_session_job(
+    State = #state{
+        session_job = undefined,
+        options = #{sessions := Options},
+        db_info = #{proxies := [Proxy | _]},
+        term = Term
+    }
+) ->
+    #{grace_ms := Grace} = redwall_session:options(maps:without([fence, clear], Options)),
+    {Ends, Ending} = sessions_to_end(Grace, State),
+    {Creates, Numbered} = sessions_to_open(Ending),
+    Needed =
+        Numbered#state.sessions =:= undefined orelse Numbered#state.session_read orelse
+            Ends =/= [] orelse Creates =/= [],
+    case Needed of
+        true ->
+            Defects = maps:with([fence, clear], Options),
+            Work = Defects#{ends => Ends, creates => [{Id, Node} || {Id, _Pid, Node} <- Creates]},
+            Arguments = [Proxy, storages(Numbered), Term, Work],
+            {Pid, Monitor} = spawn_monitor(?MODULE, session_job, Arguments),
+            _ = ?ETA_LOG(
+                {session_trace,
+                    {job_start, self(), erlang:monotonic_time(millisecond), Term, Ends,
+                        [{Id, Worker} || {Id, Worker, _Node} <- Creates]}}
+            ),
+            Job = #session_job{
+                pid = Pid,
+                monitor = Monitor,
+                term = Term,
+                started = erlang:monotonic_time(millisecond),
+                proxy = Proxy,
+                ends = Ends,
+                creates = Creates
+            },
+            Numbered#state{session_job = Job, session_read = false};
+        false ->
+            State
+    end;
+start_session_job(State) ->
+    State.
+
+%% The sessions without a registration for `Grace' milliseconds, and the
+%% sessions that an earlier transaction did not end. The leader marks
+%% them, and answers no registration of them.
+sessions_to_end(_Grace, State = #state{sessions = undefined}) ->
+    {[], State};
+sessions_to_end(Grace, State = #state{sessions = Sessions}) ->
+    Now = erlang:monotonic_time(millisecond),
+    Marked = maps:map(
+        fun(_Id, Session = #session{heard = Heard, ending = Ending}) ->
+            Session#session{ending = Ending orelse Now - Heard >= Grace}
+        end,
+        Sessions
+    ),
+    Ends = [Id || {Id, #session{ending = true}} <- lists:sort(maps:to_list(Marked))],
+    {Ends, State#state{sessions = Marked}}.
+
+%% A new session for each registration that the leader has not answered.
+%% The leader has answered the registrations with an open session before.
+sessions_to_open(State = #state{sessions = undefined}) ->
+    {[], State};
+sessions_to_open(State = #state{workers = Workers, term = Term, session_number = Last}) ->
+    Waiting = [
+        {Pid, Node}
+     || {Pid, #worker{node = Node, session = {_Requested, _LeaseStart}}} <-
+            lists:sort(maps:to_list(Workers))
+    ],
+    Numbers = lists:seq(Last + 1, Last + length(Waiting)),
+    Creates = [{{Term, Number}, Pid, Node} || {Number, {Pid, Node}} <- lists:zip(Numbers, Waiting)],
+    {Creates, State#state{session_number = Last + length(Waiting)}}.
+
+%% @private
+%% The process of one transaction for the sessions. The reason of its exit
+%% has the result.
+-spec session_job(pid(), [pid()], pos_integer(), redwall_session:work()) -> no_return().
+session_job(Proxy, Storages, Term, Work) ->
+    Db = redwall:open(#{proxy => Proxy, storage => Storages}),
+    exit({sessions, redwall_session:manage(Db, Term, Work)}).
+
+%% The transaction has committed, and `Open' has the open sessions of the
+%% database. A session that the leader knows keeps its worker and its
+%% time. A session that the transaction opened has its worker. Another
+%% session is one that an earlier leader opened, and has `grace_ms' from
+%% now.
+session_job_ended({sessions, {ok, Result = #{open := Open}}}, Job, State) ->
+    #session_job{ends = Ends, creates = Creates} = Job,
+    ok = notify({sessions, Result#{term => State#state.term, ends => Ends}}, State),
+    Known = known_sessions(State),
+    Now = erlang:monotonic_time(millisecond),
+    Sessions = maps:from_list([
+        {Id, open_session(Id, Node, Known, Creates, Now)}
+     || {Id, Node} <- Open
+    ]),
+    _ = ?ETA_LOG(
+        {session_trace,
+            {job_return, self(), Now, Job#session_job.term, {ok, maps:get(read_version, Result)}, [
+                {Id, Heard, Ending, Worker}
+             || {Id, #session{heard = Heard, ending = Ending, worker = Worker}} <-
+                    lists:sort(maps:to_list(Sessions))
+            ]}}
+    ),
+    manage_sessions(State#state{sessions = Sessions});
+%% The database has a higher term: another leader manages the sessions.
+%% This leader has no sessions and answers no registration.
+session_job_ended({sessions, superseded}, _Job, State) ->
+    _ = ?ETA_LOG(
+        {session_trace,
+            {job_return, self(), erlang:monotonic_time(millisecond), _Job#session_job.term,
+                superseded, []}}
+    ),
+    State#state{sessions = undefined};
+%% The transaction has no result. The leader performs the work again at
+%% the next poll, and reads the sessions also when it has no other work.
+session_job_ended(_NoResult, _Job, State) ->
+    _ = ?ETA_LOG(
+        {session_trace,
+            {job_return, self(), erlang:monotonic_time(millisecond), _Job#session_job.term, lost,
+                []}}
+    ),
+    State#state{session_read = true}.
+
+known_sessions(#state{sessions = undefined}) ->
+    #{};
+known_sessions(#state{sessions = Sessions}) ->
+    Sessions.
+
+open_session(Id, Node, Known, Creates, Now) ->
+    case {Known, lists:keyfind(Id, 1, Creates)} of
+        {#{Id := Session}, _} ->
+            Session#session{ending = false};
+        {_, {Id, Pid, Node}} ->
+            #session{node = Node, worker = Pid, heard = Now};
+        {_, false} ->
+            #session{node = Node, heard = Now}
+    end.
+
+%% Stops the process of a transaction that has run for 5 seconds, or whose
+%% Proxy is not the Proxy of the epoch. A transaction waits without a
+%% limit while its Proxy does not answer.
+stop_old_session_job(State = #state{session_job = #session_job{pid = Pid} = Job}) ->
+    Age = erlang:monotonic_time(millisecond) - Job#session_job.started,
+    Current =
+        case State#state.db_info of
+            #{proxies := [Proxy | _]} -> Proxy =:= Job#session_job.proxy;
+            _ -> false
+        end,
+    _ = (Age >= ?SESSION_JOB_MS orelse not Current) andalso exit(Pid, kill),
+    State;
+stop_old_session_job(State) ->
+    State.
+
+%% The leader has no sessions after a reset of the database, and a
+%% candidate has none.
+forget_sessions_if(false, State) ->
+    State;
+forget_sessions_if(true, State = #state{session_job = Job}) ->
+    _ = ?ETA_LOG(
+        {session_trace,
+            {forget, self(), erlang:monotonic_time(millisecond), State#state.role,
+                State#state.term, Job =/= undefined andalso Job#session_job.term}}
+    ),
+    ok = stop_session_job(Job),
+    State#state{sessions = undefined, session_job = undefined, session_read = false}.
+
+stop_session_job(#session_job{pid = Pid, monitor = Monitor}) ->
+    true = erlang:demonitor(Monitor, [flush]),
+    true = exit(Pid, kill),
+    ok;
+stop_session_job(undefined) ->
+    ok.
 
 %% The StorageServers of the cluster from the coordinated state, in the
 %% order of their nodes.

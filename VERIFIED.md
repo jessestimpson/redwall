@@ -31,19 +31,20 @@ It follows the [verified_md](https://github.com/jessestimpson/verified_md) conve
 
 | Method | Check | What a pass shows | What a pass does not show |
 |---|---|---|---|
-| `TLC` | TLC visits every reachable state of a TLA+ model. For the temporal property `Fires`, TLC checks every behaviour under the fairness conditions of the model. | The property holds in the model, for the constants of the config. | Anything about other constants, or about the code. `TRACE` connects the code to `Recovery.tla` for the checked runs. |
+| `TLC` | TLC visits every reachable state of a TLA+ model. For the temporal property `Fires`, TLC checks every behaviour under the fairness conditions of the model. | The property holds in the model, for the constants of the config. | Anything about other constants, or about the code. `TRACE` connects the code to `Recovery.tla` and to `Session.tla` for the checked runs. |
 | `SIM` | The processes of redwall run under [eta](https://github.com/jessestimpson/eta) with a seeded scheduler, a virtual clock and a simulated network. The harness kills nodes, cuts connections, and loses and delays messages. The harness checks invariants after every step, and further statements at the end of a run. | The invariant held at every step of every run. | Anything about a schedule that no seed produced. A step of a run is the code of one process between two `receive` expressions. No run has a state between two calls of one step, except the runs of `G4`. |
 | `UNIT` | EUnit tests in [test/](test/). | The named case behaves as stated. | Anything about other cases. |
 | `PORC` | The clients of a simulated run record what they observe: the values that a transaction read, the keys that it set and cleared, and whether its commit returned. [Porcupine](https://github.com/anishathalye/porcupine), a checker that shares no code with redwall, searches for an order of the transactions that explains every read and that agrees with the order of the transactions in time. See [dst/porcupine/main.go](dst/porcupine/main.go). | The client history of each checked run is strictly serializable. | Anything about other runs. A read of a record that a recovery discards later is accepted, unless a later read shows that the value is gone. |
-| `TRACE` | Trace validation. The harness records the state of the coordinated state, of each LogServer, of the process of each epoch and of each StorageServer after every step of a simulated run. [dst/redwall_dst_trace.erl](dst/redwall_dst_trace.erl) derives the actions of [formal/Recovery.tla](formal/Recovery.tla) from the changes, without a statement of the code about its action. TLC checks that the actions, in their order, are a behaviour of the model, and that the model has the state of the code after each change. | Each checked run is a behaviour of the model for its 15 actions, and the invariants `Durable`, `NoLoss`, `UniqueVersions`, `KcvSound`, `ReadVersionOrder`, `StorageSafe` and `StorageComplete` hold in it. | Anything about other runs. The values of the LSNs, the limit on the versions in flight, the LogServer that answers a confirmation, and the keys and values of a StorageServer are not validated. |
+| `TRACE` | Trace validation. The harness records the state of the coordinated state, of each LogServer, of the process of each epoch and of each StorageServer after every step of a simulated run. [dst/redwall_dst_trace.erl](dst/redwall_dst_trace.erl) derives the actions of [formal/Recovery.tla](formal/Recovery.tla) from the changes, without a statement of the code about its action. TLC checks that the actions, in their order, are a behaviour of the model, and that the model has the state of the code after each change. For [formal/Session.tla](formal/Session.tla), the worker and the ClusterController log the content of each message and values of their state, the harness reads the commits from the LogServers, and [dst/redwall_dst_session_trace.erl](dst/redwall_dst_session_trace.erl) derives the actions. | Each checked run is a behaviour of the model for its 15 actions, and the invariants `Durable`, `NoLoss`, `UniqueVersions`, `KcvSound`, `ReadVersionOrder`, `StorageSafe` and `StorageComplete` hold in it. For `Session.tla`, see `V4`. | Anything about other runs. The values of the LSNs, the limit on the versions in flight, the LogServer that answers a confirmation, and the keys and values of a StorageServer are not validated. |
 
 `TLC` is exhaustive within its bounds. `SIM`, `PORC`, `TRACE` and `UNIT`
 are tests: each one checks a finite set of runs.
 
-The three models are [formal/Recovery.tla](formal/Recovery.tla),
-[formal/Resolver.tla](formal/Resolver.tla) and
-[formal/Watch.tla](formal/Watch.tla). The models are separate. No model
-contains two of the three subjects.
+The four models are [formal/Recovery.tla](formal/Recovery.tla),
+[formal/Resolver.tla](formal/Resolver.tla),
+[formal/Watch.tla](formal/Watch.tla) and
+[formal/Session.tla](formal/Session.tla). The models are separate. No
+model contains two of the four subjects.
 
 ## Assumptions
 
@@ -71,6 +72,12 @@ contains two of the three subjects.
   and the window of the Resolver are two options. No part of redwall
   checks that they are equal.
 - **A8. The other dependencies behave as "Dependencies" states.**
+- **A9. The clocks of two nodes differ by a bounded amount.** In
+  `Session.tla`, two clocks differ by at most `Drift` at every time, and
+  `Grace` is at least `Timeout` plus 2 times `Drift`. `L1` is checked
+  with a `Drift` of 0 and with a `Drift` of 1. redwall does not measure
+  the clocks of its nodes. The config `SessionShortGrace` shows that
+  `L1` needs the bound.
 
 ## Dependencies
 
@@ -183,6 +190,18 @@ The model is `Watch.tla`. The config has 1 key, 1 watch, 1 StorageServer,
 | `W1` | `ReadySound`. When the future of the watch is ready, an acknowledged record above the version of the watch has written another value than the value of the watch. | `TLC` | The config above. |
 | `W2` | `Fires`, a liveness property. If the value of the last acknowledged record differs from the value of the watch from some time on, the future becomes ready. | `TLC` | The config above, under the fairness conditions of the model. The property does not depend on the time limit of a request. |
 
+### Sessions: the model
+
+The model is `Session.tla`. Every config has a `Timeout` of 1. A leader
+of an earlier term keeps running in every config. A transaction of a
+leader is one atomic step.
+
+| Id | Property | Method | Bound |
+|---|---|---|---|
+| `L1` | `LeaseSafe`. While the lease of a worker lasts, the session of the worker is open. | `TLC` | 6 configs, each with at most 1 registration in flight for each worker process. 1 worker, 2 leaders, 1 session for each leader, clock times 0 to 3, `Grace` 2 and no difference between the clocks. 1 worker with 1 restart, 1 leader, 2 sessions and clock times 0 to 3. 2 workers, 1 leader, 2 sessions, clock times 0 and 1 and `Grace` 1. 1 worker, 1 leader, 1 session, clock times 0 to 4, `Grace` 3 and clocks that differ by at most 1. 1 worker, 2 leaders, 1 session for each leader, clock times 0 and 1 and `Grace` 1, with 1 transaction that commits after the leader has stopped its process. The config of `L2`. Assumes `A9`. The process of a transaction of a leader can stop before or after the commit. A registration and an answer are messages that arrive in any order, more than one time, or never. |
+| `L2` | `KeysOfOpen`. The database has a key in the key range of an open session only, when each transaction of a client reads the key of the session. A commit of a client fails if a commit has cleared the key of the session since the read of the client. | `TLC` | 1 worker, 1 transaction of a client at a time, 1 leader, 1 session and clock times 0 to 3. The failure of the commit is a rule of the model. `T1` states the rule for the Resolver. |
+| `L3` | `OneHolder`. No two workers have a lease that lasts for one session. | `TLC` | 2 workers, 1 leader, 2 sessions, clock times 0 and 1 and `Grace` 1. |
+
 ### Logging protocol and recovery: the code
 
 | Id | Property | Method | Bound |
@@ -204,6 +223,12 @@ The model is `Watch.tla`. The config has 1 key, 1 watch, 1 StorageServer,
 | `V1` | A simulated run is a behaviour of `Recovery.tla` for these actions: `LockCState`, `LockLog`, `Recruit`, `WriteCState`, `RecoveryTxn`, `Accept`, `Assign`, `Persist` and `Ack`. After each change, the model has the recovery count, the current epoch and the end versions of the coordinated state, the Durable Version and the Known Committed Version of the LogServer, and the last LSN, the read version and the Known Committed Version of the process of the epoch. Each new LogServer has, with a body, the records that the model copies from the previous epoch: the records above the previous epoch's end version, up to the Recovery Version. | `TRACE` | 220 runs in 4 tests of [dst/redwall_dst_trace_tests.erl](dst/redwall_dst_trace_tests.erl), with 85,639 actions of the model: 40 seeds without faults, 100 with faults, 40 with ClusterControllers and faults, and 40 with a peace cluster and faults. Each action of `V1`, `V2` and `V3` occurs at least 230 times in each test. The trace spec has `LimitInFlight = FALSE`. An LSN of the code has a number of the model that keeps the order of the LSNs. |
 | `V2` | In the same runs, the confirmations of the process of an epoch are a behaviour of `Recovery.tla` for the actions `ReadStart`, `ReadConfirm`, `ReadSeq` and `ReadDone`, with `Confirms = 2`. One confirmation is one request of the model. The model has the read version that the process takes for the confirmation and the read version of its answer. `ReadVersionOrder` holds: the read version is at or above every LSN that the trace acknowledged, in any epoch, before the start of the confirmation. | `TRACE` | The runs of `V1`: 8,416 confirmations, of which 7,436 have an answer. A `ReadConfirm` action is placed at the start of the confirmation, for a LogServer that no `LockLog` action had stopped. The process counts the answers and does not keep the names of the LogServers. |
 | `V3` | In the same runs, each StorageServer that the trace follows is a behaviour of the StorageServer of `Recovery.tla` for the actions `SSApply` and `SSFollow`. After each change, the model has the epoch and the version of the StorageServer, and the StorageServer of the model has applied, and has not removed, the record of each write of the store between the version before and the version after. `StorageSafe` and `StorageComplete` hold for each StorageServer. | `TRACE` | The runs of `V1`: 521 StorageServers from their start, 9,692 `SSApply` actions and 2,839 `SSFollow` actions. The trace does not follow a StorageServer after a copy from a peer: 50 StorageServers. The keys and values of a write are not compared. |
+
+### The code against the model of the sessions
+
+| Id | Property | Method | Bound |
+|---|---|---|---|
+| `V4` | A simulated run with sessions is a behaviour of `Session.tla` for these actions: `Elect`, `ReadBegin`, `ReadEnd`, `ReadFail`, `Register`, `Deliver`, `Forget`, `Answer`, `Receive`, `JobStart`, `JobCommit`, `JobReturn`, `JobLose`, `TxnBegin` and `TxnCommit`. After each action, the model has the values of the code: the term of the coordinated state, the start time of a read, the content of each registration and of each answer, the session and the end of the lease of a worker after an answer, the time that a leader records for an answer, the sessions that a transaction of a leader ends and opens, the term, the open sessions and the sessions with a key in the database after each commit, and the sessions of a leader after the result of a transaction. `LeaseSafe`, `KeysOfOpen` and `OneHolder` hold in each state of the behaviour. | `TRACE` | The 280 runs of `S1`, in 4 tests of [dst/redwall_dst_session_trace_tests.erl](dst/redwall_dst_session_trace_tests.erl), with 449,296 actions of the model: 39,602 answers that a worker handles, 991 commits of leaders, of which 171 are in a transaction that ends a session, and 1,238 commits of clients. The runs have 1 to 4 terms and 8 to 15 worker processes, each on a node of its own. The trace spec has a `Timeout` of 200, a `Grace` of 500 and a `Drift` of 0. `TxnBegin` is placed directly before `TxnCommit`: the trace does not have the read of a client. No trace has the action `ZombieCommit` or `Restart`. |
 
 ### Transactions: the code
 
@@ -253,6 +278,17 @@ The model is `Watch.tla`. The config has 1 key, 1 watch, 1 StorageServer,
 | `E2` | After the faults stop, a run ends with one leader, which is the ClusterController of the coordinated state (`leader`, `stale_leader`). | `SIM` | The runs with ClusterControllers, for at most 20,000 steps after the last operation. |
 | `E3` | At that time the leader has the current epoch of the coordinated state, and the Sequencer and the Proxy of the epoch run (`epoch`). Each worker that runs has the information of the leader about the database (`worker_db_info`). | `SIM` | The same. |
 
+### Sessions: the code
+
+| Id | Property | Method | Bound |
+|---|---|---|---|
+| `S1` | `session_lease`. No worker has a lease that lasts for a session whose end a leader has reported. The harness compares the lease end of each worker with the virtual clock after each step. | `SIM` | 280 runs with sessions, ClusterControllers and the pop: 30 without faults, 100 in which the only fault is the cut of a worker node from the nodes with a ClusterController process, 100 with every fault, and 50 with partitions between ClusterController nodes. 8 workers, a `timeout_ms` of 200, a `grace_ms` of 500 and a read of the coordinated state every 50 ms. One virtual clock serves every node. The leaders reported the end of 209 sessions: 117 in the runs with cuts, 63 in the runs with every fault and 29 in the runs with partitions. The check does not cover a session that ended in a transaction whose leader stopped before the report. |
+| `S2` | `session_keys`. At the read version of an audit, the database has no key in the key range of a session that is not open. An audit reads the open sessions and the keys of every session in one transaction. | `SIM` | The 1,129 audits that succeeded in the runs of `S1`. The database acknowledged 1,198 writes of a key of a session, and 284 writes ended with the error `session_ended`. Each client calls `redwall_session:check/2`. The Resolver rejected 1 write of a client, so the runs seldom have a write that commits at the same time as the end of its session. |
+| `S3` | `session_range`. At the read version of an audit, the database has the key of each write that was acknowledged before the audit started, if the session of the key is open. `session_ended_open`. No session is open in an audit after a leader has reported the end of the session. | `SIM` | The audits of `S2`. No client clears a key of a session. |
+| `S4` | `session_unique`. No two workers that run have a lease that lasts for one session, and no two transactions of the leaders open one session. | `SIM` | The runs of `S1`. The leaders opened 2,436 sessions. |
+| `S5` | `session_final`. After the faults stop, an audit succeeds, the lease of each worker that runs lasts, and the open sessions of the last audit are the sessions of the workers that run, each with the node of its worker. The session of each killed worker has ended. | `SIM` | The runs of `S1`, for at most 30,000 steps after the last operation. 341 kills of a worker node in the 150 runs with kills. |
+| `S6` | `redwall_session:options/1` gives the defaults and rejects a `grace_ms` at or below the `timeout_ms`. On one Erlang node: a worker receives a session, `set/4` and `check/2` raise `session_ended` for a session that is not open, `range/2` selects the keys of a prefix, the session of a stopped worker ends after `grace_ms` with its key range cleared and a key outside the range kept, a new leader keeps the open sessions, a subscriber receives `lost`, `held` and `ended`, and a transaction of a lower term returns `superseded`. | `UNIT` | The 4 tests of `test/redwall_session_tests.erl`. |
+
 ### redwall on a peace cluster: the code
 
 | Id | Property | Method | Bound |
@@ -275,7 +311,7 @@ The model is `Watch.tla`. The config has 1 key, 1 watch, 1 StorageServer,
 
 | Id | Property | Method | Bound |
 |---|---|---|---|
-| `N1` | The same seed gives the same trace, the trace replays, and the audit of eta reports nothing. | `SIM` | 106 seeds in 7 tests, 3 runs each: 20 seeds of the basic runs, 24 with ClusterControllers, of which 6 with two clusters, 18 with a peace cluster, of which 6 with changes of the coordinators, 12 with the pop, 12 with watches, 12 with mixed keys and 8 with clears of the keys of the watches and with late watches. |
+| `N1` | The same seed gives the same trace, the trace replays, and the audit of eta reports nothing. | `SIM` | 114 seeds in 8 tests, 3 runs each: 8 seeds of the runs with sessions, 20 seeds of the basic runs, 24 with ClusterControllers, of which 6 with two clusters, 18 with a peace cluster, of which 6 with changes of the coordinators, 12 with the pop, 12 with watches, 12 with mixed keys and 8 with clears of the keys of the watches and with late watches. |
 
 ### Other unit tests
 
@@ -293,7 +329,7 @@ The model is `Watch.tla`. The config has 1 key, 1 watch, 1 StorageServer,
 ## Simulation runs
 
 The entries with the method `SIM` and the bound "every run" refer to the
-46 tests of [dst/redwall_dst_tests.erl](dst/redwall_dst_tests.erl) without
+53 tests of [dst/redwall_dst_tests.erl](dst/redwall_dst_tests.erl) without
 a planted defect.
 
 | Runs | Seeds |
@@ -312,7 +348,8 @@ a planted defect.
 | A peace cluster, ClusterControllers and changes of the coordinators | 100 |
 | ClusterControllers and two clusters: with the `redwall_cstate_local` process, and with a peace cluster and changes of the coordinators | 100 and 50 |
 | Preemption points (`G4`): ClusterControllers with faults, and the pop with kills of StorageServers | 80 and 80 |
-| Determinism | 109 |
+| Sessions with ClusterControllers and the pop: no faults, cuts of a worker node only, every fault, and partitions between ClusterController nodes | 30, 100, 100 and 50 |
+| Determinism | 117 |
 
 A sweep of 24,900 further seeds on 2026-12-14 found no violation after
 the change of `recovered/3`. The sweep is a single run, and the entries
@@ -334,12 +371,13 @@ Every run has:
 
 | Method | Changes that the method must reject | Count |
 |---|---|---|
-| `TLC` | Configs with a planted bug. Each config produces a counterexample. | 13: 7 of Recovery, 3 of Resolver, 3 of Watch |
-| `TLC` | Reachability configs. Each config reaches a state that the properties depend on. | 16 |
-| `SIM` | Planted defects in the code or in the harness. Each one is found by an invariant or by a check at the end of a run. `watch_no_trigger` and `watch_no_verify` are also found in the runs with clears, and `watch_no_trigger` in the runs of `H6`. `row_before_history` is found only in a run with preemption points: at seed 25 of the runs with the pop of `G4`, and in none of the 60 runs of seeds 1 to 60 without the option. | 32 |
+| `TLC` | Configs with a planted bug. Each config produces a counterexample. | 19: 7 of Recovery, 3 of Resolver, 3 of Watch, 6 of Session |
+| `TLC` | Reachability configs. Each config reaches a state that the properties depend on. | 26 |
+| `SIM` | Planted defects in the code or in the harness. Each one is found by an invariant or by a check at the end of a run. `watch_no_trigger` and `watch_no_verify` are also found in the runs with clears, and `watch_no_trigger` in the runs of `H6`. `row_before_history` is found only in a run with preemption points: at seed 25 of the runs with the pop of `G4`, and in none of the 60 runs of seeds 1 to 60 without the option. The 6 planted defects of the sessions are found in the runs of `S1`: `session_long_lease` and `session_no_fence` by `session_lease`, `session_no_check` and `session_no_clear` by `session_keys`, `session_clear_all` by `session_range`, and `session_no_end` by `session_final`. | 38 |
 | `SIM` | Defects that were planted in the source on 2026-11-23 and are not in the repository | 6 |
 | `PORC` | Planted defects of the simulation whose history Porcupine rejects: `no_check`, `no_range_check`, `no_batch_check`, `no_write_range`, `no_equal_keys`, `no_confirm`, `no_report`, `no_clear` and `no_copy_rows`. For each one, Porcupine accepts the history of the same seed without the defect. Porcupine rejects `no_copy_rows` at seed 10, where no invariant of the simulation is violated. | 9 |
 | `TRACE` | Planted defects of the simulation whose trace TLC rejects: `ack_replicas`, `no_cas`, `no_report`, `no_push_order`, `no_copy`, `no_confirm` and `no_rollback`. For each one, TLC accepts the trace of the same seed without the defect. TLC rejects `ack_replicas` and `no_confirm` at seed 1, where no invariant of the simulation is violated. | 7 |
+| `TRACE` | Planted defects of the sessions whose trace TLC rejects against `Session.tla`: `session_long_lease` at the `Receive` action of seed 1, `session_no_check` at a `TxnBegin` action of seed 4, `session_no_clear` and `session_clear_all` at a `JobCommit` action of seed 2, and `session_no_fence` at a `JobCommit` action of seed 9. For each one, TLC accepts the trace of the same seed without the defect. At seed 1, no invariant of the simulation is violated with `session_long_lease`. | 5 |
 
 Entries without a planted defect that is specific to them:
 
@@ -357,6 +395,9 @@ Entries without a planted defect that is specific to them:
 - `C2`, `C3`, `X4` and `H2`. The planted defects of `mapped_range_agrees`
   and `own_writes` are the 6 defects that are not in the repository. No
   planted defect is recorded for `range_options_agree` or `watch_error`.
+- `S3` and `S4`. No planted defect is recorded for `session_ended_open`
+  or `session_unique`.
+- `L3`. No config with a planted bug violates `OneHolder`.
 - Every `UNIT` entry.
 
 ## Not verified
@@ -483,6 +524,44 @@ Entries without a planted defect that is specific to them:
   also closes a batch at the end of the time of the batch.
 - **A process that stops during a step of the recovery**, in the unit
   tests. The simulation kills the process of an epoch during its recovery.
+- **Sessions, outside `S1` to `S6`, `L1` to `L3` and `V4`.**
+  - `V4` does not validate the read of a client. The trace has the
+    commit of a client and not its read, so the trace does not show
+    that a commit of a client fails after a clear of the key of its
+    session. `L2` has this failure as a rule of the model.
+  - No trace of `V4` has a transaction of a leader that commits after
+    the leader has stopped its process (`ZombieCommit`). `L1` covers
+    that commit in the model. No trace has a second worker process on
+    one node (`Restart`).
+  - `V4` has no trace with the planted defect `session_no_end`. The
+    model has no liveness property that the defect violates.
+  - `V4` places a commit at the step in which the harness sees that
+    the record is committed, and the end of a read of the coordinated
+    state at the step in which the worker handles the result.
+  - The simulation has one virtual clock for every node. `L1` covers
+    clocks that differ by at most 1 in the model. No check covers a
+    lease of the code when the clocks of the worker and of the
+    ClusterController run at different rates, or when a node is
+    suspended.
+  - `Session.tla` has no liveness property. No model states that a
+    leader ends the session of a stopped worker.
+  - No config of `Session.tla` has 2 workers with 2 leaders, a restart
+    of a worker with 2 leaders, a transaction of a client with 2
+    leaders, or 2 registrations of one worker process in flight. The
+    runs of `V4` have up to 15 workers and 4 leaders.
+  - No simulation run has a subscriber of the events of a session. The
+    unit tests of `S6` cover the events on one node.
+  - No simulation run has a reset of the database, a clear of a key of a
+    session by a client, or a client that reads a key of a session.
+  - The Resolver rejected 1 write of a client in the runs of `S2`. A
+    write that commits at the same time as the end of its session is
+    seldom reached in the simulation. `L2` covers that write in the
+    model.
+  - `S1` does not cover a session whose end no leader reported. `L1`
+    covers that end in the model. `V4` reads each end from the records
+    of the LogServers, in the checked runs.
+  - `redwall:start_cluster/2` with the key `sessions` runs only in a
+    unit test, on one node.
 - **Real nodes under faults.** redwall has no Jepsen test. Two unit tests
   use two Erlang nodes on one computer without faults.
 - **The functions of erlfdb that redwall does not have.** See
@@ -494,7 +573,10 @@ Entries without a planted defect that is specific to them:
 
 - The bounds of the models are small: 3 LogServers, at most 3 epochs and
   7 versions in Recovery; 2 keys, 3 transactions and at most 3 epochs in
-  Resolver; 1 key, 1 watch and 6 LSNs in Watch.
+  Resolver; 1 key, 1 watch and 6 LSNs in Watch; at most 2 workers, 2
+  leaders, 2 sessions and 5 clock times in Session.
+- `Session.tla` has no epochs and no Resolver. A transaction of a leader
+  is one atomic step.
 - `Recovery.tla` has no clock. An LSN is the previous LSN plus 1.
 - `Ack` in `Recovery.tla` joins the report to the Sequencer and the answer
   to the client in one step.
@@ -515,10 +597,10 @@ Entries without a planted defect that is specific to them:
 | Method | Command | Time | Runs in GitHub Actions | Last recorded run |
 |---|---|---|---|---|
 | `UNIT` | `make test` | 40 seconds | Yes, on each push | |
-| `SIM` | `make dst` | about 8 minutes | Yes, on each push | |
-| `TRACE` | `make trace`. The command needs Java. | 6 minutes | No | 2026-12-19: 11 tests passed in 6 min 15 s, with peace at commit `2cdddf0`. |
+| `SIM` | `make dst` | about 10 minutes | Yes, on each push | |
+| `TRACE` | `make trace`. The command needs Java. | 17 minutes | No | 2026-12-21: 20 tests passed in 16 min 43 s, with peace at commit `2cdddf0`. |
 | `PORC` | `make porcupine`. The command needs Go. | 3 to 7 minutes | No | 2026-12-19: 17 tests passed in 3 min 49 s, with peace at commit `2cdddf0`. |
-| `TLC`, quick configs | `make tlc` | about 6 minutes | Yes, on each change in `formal/` | 2026-11-22 for Recovery and Resolver, 2026-11-24 for Watch |
+| `TLC`, quick configs | `make tlc` | about 10 minutes | Yes, on each change in `formal/` | 2026-12-21: the 13 configs that must pass passed, and the 19 configs with a planted bug and the 26 reachability configs each produced a violation, in 9 min 27 s. |
 | `TLC`, Recovery with 3 epochs | `make tlc-long` | about 4 hours | On a manual start | Commit `1b56582` of 2026-11-22. `Recovery.tla` has changed only in comments since that commit. |
 
 The 3-epoch bounds of `R1` to `R5`, `R7` and `R8` rest on the last row.

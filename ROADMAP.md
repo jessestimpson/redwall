@@ -281,6 +281,29 @@ has the basic functions. The remaining parts, in the planned order:
       state. A StorageServer registers with the worker of its node, and
       the ClusterController records it. `redwall:open/0`, the peers of a
       copy and the status use the list.
+- [x] Sessions of the workers, each with one key range
+      (`redwall_session`). The ClusterController ends a session without
+      a registration for `grace_ms`, and clears its key range in one
+      transaction.
+- [x] Run sessions in the simulation, with a check that no worker has
+      a lease for a session whose end a leader has reported, and with
+      cuts between a worker and the ClusterControllers.
+- [x] Model the sessions, in the separate model `formal/Session.tla`,
+      with clocks that differ, a leader of an earlier term, a write of
+      a client at the time of the end of its session, and a
+      transaction of a leader without a result.
+- [ ] Check the lease of a session with clocks that differ between the
+      nodes, and check the events of a subscriber, in the simulation.
+- [x] Validate the traces of the simulation runs with sessions against
+      `formal/Session.tla`: 280 runs, and 5 planted defects that TLC
+      rejects. The model now has registrations and answers as messages,
+      and a transaction of a leader that commits after the leader has
+      stopped its process.
+- [ ] Add the read of a client to the trace of a run with sessions, and
+      reach a late commit of a stopped transaction and a second worker
+      process on one node in a validated run.
+- [ ] End the session of a worker at the stop of the worker, without the
+      wait for `grace_ms`.
 - [ ] Remove a StorageServer from the list without a call of the
       operator, when its node does not start again.
 - [ ] Start StorageServers through the ClusterController.

@@ -163,9 +163,13 @@ kind(Key) when is_binary(Key) ->
 kind(_Key) ->
     other.
 
-%% @doc Raises `badarg' if the key is not a key of the kind.
+%% @doc Raises `badarg' if the key is not a key of the kind. A key of
+%% redwall itself, of the form `{'$redwall', _, _}', is a key of every
+%% kind, so that `redwall_session' can use a transaction of any database.
 -spec check(kind(), term()) -> ok.
 check(any, _Key) ->
+    ok;
+check(_Kind, {'$redwall', _, _}) ->
     ok;
 check(list, Key) when is_list(Key), length(Key) >= 0 ->
     ok;
@@ -179,6 +183,8 @@ check(_Kind, _Key) ->
 %% a prefix, which is an improper list.
 -spec check_bound(kind(), term()) -> ok.
 check_bound(any, _Bound) ->
+    ok;
+check_bound(_Kind, {'$redwall', _, _}) ->
     ok;
 check_bound(list, Bound) when is_list(Bound) ->
     ok;

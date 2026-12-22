@@ -3,11 +3,11 @@
 | Level | What it checks | Command | Time |
 |---|---|---|---|
 | Unit tests | The coordinated state machine, alone and on a peace cluster of three servers on one node. One LogServer: the order of the LSNs, the KCV, repeated records and the lock. The recovery on a peace cluster: the first epoch, a second epoch with records to copy, 1 and 2 LogServers down, and two recoveries at the same time. The Proxy: commits in sequence, 50 commits at the same time, a recovery after commits, a LogServer down and the Sequencer down. A change of the coordinators and the replacement of a coordinator on a peace cluster of four servers on one node. Two clusters on one node, with two storage engines. The coordinator of a node first in the list of the coordinators | `make test` | 3 seconds |
-| Simulation | The LogServer, the recovery, the Sequencer, the Resolver, the Proxy and the StorageServer under the scheduler and the simulated network of eta, with kills, partitions, and lost and delayed messages. Changes and replacements of the coordinators, and two clusters on the same nodes | `make dst` | about 8 minutes |
-| Model checking | The logging protocol, the recovery, the read versions, the StorageServer and the Resolver, with 2 epochs, and the watch | `make tlc` | about 6 minutes |
+| Simulation | The LogServer, the recovery, the Sequencer, the Resolver, the Proxy and the StorageServer under the scheduler and the simulated network of eta, with kills, partitions, and lost and delayed messages. Changes and replacements of the coordinators, and two clusters on the same nodes | `make dst` | about 10 minutes |
+| Model checking | The logging protocol, the recovery, the read versions, the StorageServer and the Resolver, with 2 epochs, the watch, and the sessions | `make tlc` | about 10 minutes |
 | Model checking | The logging protocol, the recovery and the StorageServer, with 3 epochs | `make tlc-long` | about 4 hours |
 
-The models have 13 planted bugs. TLC finds a counterexample for each. See
+The models have 19 planted bugs. TLC finds a counterexample for each. See
 [formal/README.md](../formal/README.md).
 
 ## Dependencies
@@ -530,6 +530,82 @@ Results of `make dst` on 2026-12-19:
 | Planted defect `wrong_cluster`: the clients of the second cluster open the Proxy and the StorageServers of the first cluster | Seeds from 1 | Found at seed 5, `isolation` |
 
 
+### Runs with sessions
+
+The config `sessions => true` gives each worker a session, in runs with
+ClusterControllers and the pop. [dst/redwall_dst.erl](../dst/redwall_dst.erl),
+"Runs with sessions", describes the runs:
+
+- A worker reads the coordinated state every 50 ms. `timeout_ms` is 200
+  and `grace_ms` is 500, in milliseconds of the virtual clock.
+- A client on a worker node writes one key of a session in one
+  transaction, after `redwall_session:check/2`. 1 client in 4 writes to
+  a session whose end a leader has reported.
+- An audit reads the open sessions and the keys of every session at one
+  read version.
+- The operation `session_cut` cuts a worker node off from every node with
+  a ClusterController process. The worker runs, and its registrations do
+  not reach the leader.
+- After the last operation, the harness starts 2 late writes to ended
+  sessions, and one audit every 300 ms.
+
+The invariants of these runs after every step:
+
+| Invariant | Statement |
+|---|---|
+| `session_lease` | No worker has a lease that lasts for a session whose end a leader has reported |
+| `session_unique` | No two workers that run have a lease that lasts for one session, and no two transactions open one session |
+| `session_keys` | At the read version of an audit, the database has no key in the key range of a session that is not open |
+| `session_ended_open` | No session is open in an audit after a leader has reported the end of the session |
+| `session_range` | At the read version of an audit, the database has the key of each write that was acknowledged before the audit, if the session of the key is open |
+
+The check at the end of a run is `session_final`: an audit has
+succeeded, the lease of each worker that runs lasts, and the open
+sessions are the sessions of the workers that run.
+
+The first runs used a `timeout_ms` of 1000 and a `grace_ms` of 2500. A
+run without lost messages lasts about 1 s of the virtual clock, so no
+session ended before the last operation, and no seed found the planted
+defects `session_long_lease` and `session_no_check`. The runs now use
+the shorter times, the operation `session_cut` and the late writes.
+
+Results of `make dst` on 2026-12-21. The 93 tests of that run pass in
+596 s. The tests of the planted defects `session_clear_all` and
+`session_no_end` were added after that run:
+
+| Test | Runs | Result |
+|---|---|---|
+| `sessions_calm_test_` | 30 seeds, no faults | No violation. 240 sessions opened, 0 ended. 273 acknowledged writes of a key of a session, 154 audits. The mean length of a run is 1,044 ms |
+| `sessions_cuts_1_test_`, `sessions_cuts_2_test_` | 100 seeds, cuts of a worker node only | No violation. 663 cuts. 916 sessions opened, and the leaders reported the end of 117. 809 acknowledged writes, 192 writes with the error `session_ended`, 1 write that the Resolver rejected, 503 audits. The mean length of a run is 1,861 ms |
+| `sessions_faults_1_test_`, `sessions_faults_2_test_` | 100 seeds, every fault | No violation. 232 kills of a worker node, 58 partitions, 255 cuts. 853 sessions opened, 63 reported ends. 77 acknowledged writes, 60 writes with the error `session_ended`, 316 audits. The mean length of a run is 835 ms |
+| `sessions_partitions_test_` | 50 seeds, kills, and partitions between ClusterController nodes | No violation. 8 runs with two leaders at the same time. 427 sessions opened, 29 reported ends, 156 audits |
+| `sessions_determinism_test_` | 8 seeds, 3 runs each | Pass |
+| Planted defect `session_long_lease`: the lease of a worker lasts 3000 ms | Seeds from 1, cuts only | Found at seed 2, `session_lease` |
+| Planted defect `session_no_check`: a client does not call `redwall_session:check/2` | Seeds from 1, cuts only | Found at seed 4, `session_keys` |
+| Planted defect `session_no_clear`: the end of a session does not clear its key range | Seeds from 1, cuts only | Found at seed 2, `session_keys` |
+| Planted defect `session_clear_all`: the end of a session clears the key range of every session | Seeds from 1, cuts only | Found at seed 2, `session_range` |
+| Planted defect `session_no_fence`: the transaction of a ClusterController does not compare the terms, and a leader does not step down | Seeds from 1, partitions between ClusterController nodes | Found at seed 26, `session_lease`. Seeds 9 and 16 end with `stale_leader` first |
+| Planted defect `session_no_end`: a leader ends no session | Seeds from 1, every fault | Found at seed 1, `session_final` |
+
+In each of the 6 tests, the run of the same seed without the defect
+passes.
+
+Limits of these runs:
+
+- One virtual clock serves every node.
+- No process subscribes to the events of a session.
+- No run resets the database.
+- `session_lease` uses the reports of the leaders. A leader that stops
+  after the commit of a transaction and before its report leaves an end
+  without a report.
+
+The model `formal/Session.tla` covers three of these cases within its
+bounds: clocks that differ by at most 1, a write of a client between
+the read and the commit of the end of its session, and a transaction of
+a leader whose process stops after the commit. Trace validation checks
+the 280 runs against the model. See "Trace validation" below, and
+[formal/README.md](../formal/README.md), "Contents of Session.tla".
+
 ### Wider sweep of 2026-12-14
 
 A sweep outside `make dst` ran each test without a planted defect with 10
@@ -586,6 +662,13 @@ Proxy, and recruits again. `recovered_proxy_down_test_` runs the 3 seeds.
 behaviour of `formal/Recovery.tla`, for the logging protocol, the
 recovery, the read versions and the StorageServer. [formal/README.md](../formal/README.md), "Trace validation",
 has the method, the results and the limitations.
+
+`make trace` also checks that each of the 280 simulation runs with
+sessions is a behaviour of `formal/Session.tla`, and that TLC rejects
+the traces of 5 planted defects of the sessions. The trace does not
+have the read of a client, and a run has one virtual clock.
+[formal/README.md](../formal/README.md), "Trace validation of
+Session.tla", has the method, the results and the limitations.
 
 ### Strict serializability with Porcupine
 

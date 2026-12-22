@@ -12,6 +12,9 @@
 %% StorageServer of the cluster on this node, if the configuration of the
 %% cluster has the keys `coordinator', `worker' and `storage'.
 %%
+%% The key `sessions' gives the worker the option `session' and the
+%% candidate of the worker the option `sessions'. See `redwall_session'.
+%%
 %% The key `coordinators' names the coordinated state of the cluster. The
 %% worker and the StorageServer get it as their option `coordinators'. A
 %% list of servers of peace is written to the `persistent_term' of
@@ -103,11 +106,26 @@ with_local(#{coordinator := #{id := Id}}, Coordinators) ->
 with_local(_Config, Coordinators) ->
     Coordinators.
 
-worker_children(Name, #{worker := Options}, Servers) ->
-    WorkerOptions = (with_servers(Name, Options, Servers))#{name => redwall_cluster:worker(Name)},
+worker_children(Name, Config = #{worker := Options}, Servers) ->
+    WithSessions = with_sessions(Options, Config),
+    WorkerOptions = (with_servers(Name, WithSessions, Servers))#{name => redwall_cluster:worker(Name)},
     [#{id => redwall_worker, start => {redwall_worker, start_link, [WorkerOptions]}}];
 worker_children(_Name, #{}, _Servers) ->
     [].
+
+%% The key `sessions' turns the sessions on for the worker and for the
+%% candidate of the node. See `redwall_session'. The call raises
+%% `{badarg, {sessions, Sessions}}' for a value that is not valid.
+with_sessions(Options, #{sessions := Sessions}) ->
+    Checked = redwall_session:options(Sessions),
+    case Options of
+        #{candidate := Candidate} ->
+            Options#{session => Checked, candidate => Candidate#{sessions => Checked}};
+        _ ->
+            Options#{session => Checked}
+    end;
+with_sessions(Options, #{}) ->
+    Options.
 
 %% `storage_engine' is the storage engine of the cluster. See
 %% `redwall_storage_engine'. The StorageServer registers with the worker of

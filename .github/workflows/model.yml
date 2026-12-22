@@ -22,6 +22,7 @@ on:
         options:
           - resolver
           - watch
+          - session
           - recovery
           - quick
           - long

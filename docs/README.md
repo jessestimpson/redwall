@@ -44,6 +44,7 @@ documents state where redwall departs from the two sources.
 | [src/redwall_status.erl](../src/redwall_status.erl) | The health of a cluster and its fault tolerance in Erlang nodes |
 | [src/redwall_key.erl](../src/redwall_key.erl) | The kinds of key, and the key range of a prefix |
 | [src/redwall_idempotency.erl](../src/redwall_idempotency.erl) | The keys of the idempotency ids |
+| [src/redwall_session.erl](../src/redwall_session.erl) | The sessions of the workers, and the key range of a session |
 | [src/redwall_mapper.erl](../src/redwall_mapper.erl) | The mapper of a mapped range read |
 | [src/redwall_tuple.erl](../src/redwall_tuple.erl), [src/redwall_float.erl](../src/redwall_float.erl) | The tuple layer, derived from `erlfdb_tuple` and `erlfdb_float` of erlfdb 1.2.3 |
 | [src/redwall_cluster_controller.erl](../src/redwall_cluster_controller.erl) | The ClusterController: the election, the workers and the recruitment |

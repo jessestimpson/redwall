@@ -191,6 +191,31 @@
 - The models are checked with 3 LogServers, a replication degree of 2, at
   most 3 epochs and 7 versions, and for the Resolver 2 keys and 3
   transactions.
+- Sessions (`redwall_session`):
+  - The lease of a worker depends on the clocks of two nodes: `grace_ms`
+    on the clock of the ClusterController must be longer than
+    `timeout_ms` on the clock of the worker. A node that is suspended
+    does not report the end of its lease in time.
+  - The keys of a session are tuples of the form
+    `{'$redwall', session_key, _}`, in one key range for each session.
+    A database with the kind `list` or `binary` has no key selector for
+    them, and the tuple layer does not pack them.
+  - A transaction that writes a key of a session without
+    `redwall_session:check/2` or `redwall_session:set/4` can write the
+    key after the end of the session. The key then stays in the database.
+  - A worker that stops does not end its session. The session ends
+    after `grace_ms`.
+  - The ClusterController needs an epoch and a StorageServer of the list
+    of the coordinated state to open or to end a session.
+  - A session belongs to a worker process. redwall has no session for a
+    client process.
+  - `redwall_status:status/1` does not report the sessions.
+  - The model `formal/Session.tla` has small bounds. Trace validation
+    checks the simulation runs with sessions against the model, without
+    the read of a client. In these runs, one virtual clock serves every
+    node, no process subscribes to the events of a session, and no run
+    resets the database. See [VERIFIED.md](../VERIFIED.md), `L1` to
+    `L3`, `S1` to `S5` and `V4`.
 - redwall does not send a message again. In the simulation, a lost
   message to a LogServer stops the commits of the epoch until the next
   recovery.

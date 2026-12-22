@@ -12,11 +12,13 @@ cd "$(dirname "$0")"
 CFG="${1:?usage: check.sh <config-basename> [pass|fail]}"
 EXPECT="${2:-pass}"
 JAR="${TLA2TOOLS_JAR:-vendor/tla2tools-v1.8.0.jar}"
-# A config whose name starts with "Resolver" belongs to MCResolver.tla, and
-# a config whose name starts with "Watch" belongs to MCWatch.tla.
+# A config whose name starts with "Resolver" belongs to MCResolver.tla, a
+# config whose name starts with "Watch" belongs to MCWatch.tla, and a
+# config whose name starts with "Session" belongs to MCSession.tla.
 case "$CFG" in
   Resolver*) MODULE=MCResolver.tla ;;
   Watch*) MODULE=MCWatch.tla ;;
+  Session*) MODULE=MCSession.tla ;;
   *) MODULE=MCRecovery.tla ;;
 esac
 OUT="$(mktemp)"

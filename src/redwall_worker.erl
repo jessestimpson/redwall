@@ -66,6 +66,27 @@
 %% In FoundationDB this information is `ServerDBInfo', and the part for
 %% clients is `ClientDBInfo'.
 %%
+%% == Session ==
+%%
+%% With the option `session', the worker holds a session with the
+%% ClusterController. See {@link redwall_session}.
+%%
+%% <ol>
+%% <li>The worker records the time of its clock at the start of each read
+%%   of the coordinated state.</li>
+%% <li>Each registration has the identifier of the session of the worker,
+%%   or `undefined', and the start time of the last read that returned
+%%   the ClusterController of the registration.</li>
+%% <li>The ClusterController answers with a message `session', which has
+%%   an identifier and the start time of the registration. The lease of
+%%   the session ends `timeout_ms' after that start time.</li>
+%% <li>An answer with another identifier means that the earlier session
+%%   has ended.</li>
+%% </ol>
+%%
+%% The worker keeps the identifier and the end of the lease in its ETS
+%% table, and `session/1' reads the table without a message.
+%%
 %% == Limitations ==
 %%
 %% <ul>
@@ -83,11 +104,12 @@
 -behaviour(gen_server).
 
 -include("redwall_eta.hrl").
--eta_observe({state, [controller, registered, db_info]}).
+-eta_observe({state, [controller, registered, db_info, session_id, lease_end]}).
 
 -export([start/1, start_link/1, stop/1]).
 -export([start_role/3, db_info/1, info/1]).
 -export([register_storage/2, storages/1]).
+-export([session/1, subscribe/3, unsubscribe/2]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 -export_type([options/0, role/0, class/0, db_info/0]).
@@ -114,6 +136,9 @@
     %% Further options of a candidate for the ClusterController on this
     %% node. Without the option, the node has no candidate.
     candidate => map(),
+    %% The worker holds a session. The map has `timeout_ms', the time of
+    %% the lease (`redwall_session:options/1').
+    session => redwall_session:options(),
     roles => fun((role(), map()) -> {ok, pid()} | {error, term()}),
     poll_ms => pos_integer(),
     cstate_timeout_ms => pos_integer()
@@ -166,7 +191,20 @@
     db_info :: db_info() | undefined,
     %% The StorageServer of this node and its monitor.
     storage :: pid() | undefined,
-    storage_monitor :: reference() | undefined
+    storage_monitor :: reference() | undefined,
+    %% The start time of the read of the coordinated state in progress,
+    %% and the start time of the last read that returned `controller'.
+    read_started :: integer() | undefined,
+    lease_start :: integer() | undefined,
+    %% The session: its identifier, whether the lease lasts, the end of
+    %% the lease and the timer of that end.
+    session_id :: redwall_session:id() | undefined,
+    held = false :: boolean(),
+    lease_end :: integer() | undefined,
+    lease_timer :: reference() | undefined,
+    %% The subscribers of the events of the session, each with the tag of
+    %% its messages and its monitor.
+    subscribers = #{} :: #{pid() => {term(), reference()}}
 }).
 
 %% @doc Starts a worker with the name of the option `name' on this node,
@@ -237,6 +275,40 @@ storages(Name) ->
             undefined
     end.
 
+%% @doc Returns the state of the session of the worker with the name
+%% `Name' of this node: `none', `{held, Id}' while the lease lasts, or
+%% `{lost, Id}' after the end of the lease. The function compares the end
+%% of the lease with the clock, and sends no message.
+-spec session(atom()) -> redwall_session:state().
+session(Name) ->
+    try ets:lookup(Name, session) of
+        [{session, Id, LeaseEnd}] ->
+            session_state(Id, LeaseEnd);
+        [] ->
+            none
+    catch
+        error:badarg ->
+            none
+    end.
+
+session_state(Id, LeaseEnd) ->
+    case erlang:monotonic_time(millisecond) < LeaseEnd of
+        true -> {held, Id};
+        false -> {lost, Id}
+    end.
+
+%% @doc Subscribes the process `Pid' to the events of the session of the
+%% worker with the name `Name' of this node, and returns the state of the
+%% session. The process receives `{redwall_session, Tag, Event}' for each
+%% later change (`redwall_session:event()').
+-spec subscribe(atom(), pid(), term()) -> {ok, redwall_session:state()}.
+subscribe(Name, Pid, Tag) when is_pid(Pid) ->
+    gen_server:call(Name, {subscribe, Pid, Tag}).
+
+-spec unsubscribe(atom(), pid()) -> ok.
+unsubscribe(Name, Pid) when is_pid(Pid) ->
+    gen_server:call(Name, {unsubscribe, Pid}).
+
 %% @doc Returns the term and the process of the ClusterController that the
 %% worker with the name `Name' of this node knows, whether that
 %% ClusterController has answered the registration, and the candidate that
@@ -253,6 +325,7 @@ init(Options = #{name := Name, coordinators := _Coordinators}) ->
     process_flag(trap_exit, true),
     Candidate = start_candidate(Options),
     self() ! poll,
+    _ = is_map_key(session, Options) andalso ?ETA_LOG({session_trace, {worker, self(), node()}}),
     {ok, #state{options = Options, candidate = Candidate}}.
 
 start_candidate(#{candidate := CandidateOptions, coordinators := Coordinators}) ->
@@ -278,6 +351,23 @@ handle_call({start_role, Role, RoleOptions}, _From, State) ->
                 {error, {Class, Reason}}
         end,
     {reply, Reply, State};
+handle_call({subscribe, Pid, Tag}, _From, State = #state{subscribers = Subscribers}) ->
+    Expired = expire_lease(State),
+    Monitor =
+        case Subscribers of
+            #{Pid := {_Tag, Known}} -> Known;
+            _ -> erlang:monitor(process, Pid)
+        end,
+    Reply = {ok, session_of(Expired)},
+    {reply, Reply, Expired#state{subscribers = Subscribers#{Pid => {Tag, Monitor}}}};
+handle_call({unsubscribe, Pid}, _From, State = #state{subscribers = Subscribers}) ->
+    case maps:take(Pid, Subscribers) of
+        {{_Tag, Monitor}, Rest} ->
+            true = erlang:demonitor(Monitor, [flush]),
+            {reply, ok, State#state{subscribers = Rest}};
+        error ->
+            {reply, ok, State}
+    end;
 handle_call(info, _From, State) ->
     Info = #{
         controller => State#state.controller,
@@ -308,6 +398,18 @@ handle_cast({storage, Storage}, State = #state{storage_monitor = Old}) ->
 handle_cast({db_info, Info = #{term := Term}}, State = #state{controller = {Term, _Pid}}) ->
     true = ets:insert(maps:get(name, State#state.options), {db_info, Info}),
     {noreply, State#state{registered = true, db_info = Info}};
+handle_cast(
+    {session, Term, Id, LeaseStart},
+    State = #state{controller = {Term, _Pid}, options = #{session := Session}}
+) ->
+    LeaseEnd = LeaseStart + maps:get(timeout_ms, redwall_session:options(Session)),
+    Answered = session_answer(Id, LeaseEnd, State),
+    _ = ?ETA_LOG(
+        {session_trace,
+            {answer_in, self(), erlang:monotonic_time(millisecond), {Term, Id, LeaseStart},
+                Answered#state.session_id, Answered#state.lease_end}}
+    ),
+    {noreply, Answered};
 handle_cast(_Message, State) ->
     {noreply, State}.
 
@@ -327,7 +429,15 @@ handle_info(poll, State) ->
 handle_info({'DOWN', Reader, process, _Pid, Reason}, State = #state{cstate_reader = Reader}) ->
     RegisterAgain = State#state.register_again,
     Idle = State#state{cstate_reader = undefined, register_again = false},
+    _ = ?ETA_LOG({session_trace, {read_end, self(), erlang:monotonic_time(millisecond), Reason}}),
     case Reason of
+        {cstate, Result = {ok, #{controller := _}}} ->
+            %% The registration after this read goes to the
+            %% ClusterController of this read, so the lease of its answer
+            %% starts at the start of this read.
+            Read = Idle#state{lease_start = State#state.read_started},
+            Registered = register_after_read(Result, RegisterAgain, Read),
+            {noreply, Registered};
         {cstate, Result} ->
             {noreply, register_after_read(Result, RegisterAgain, Idle)};
         _ReaderFailed ->
@@ -343,8 +453,77 @@ handle_info(
         controller_monitor = undefined, registered = false, fast_ms = ?FAST_MS
     },
     {noreply, read_cstate(schedule_poll(NoController))};
+handle_info({lease_end, LeaseEnd}, State = #state{lease_end = LeaseEnd}) ->
+    {noreply, expire_lease(State)};
+handle_info({'DOWN', Monitor, process, Pid, _Reason}, State = #state{subscribers = Subscribers}) when
+    is_map_key(Pid, Subscribers)
+->
+    case Subscribers of
+        #{Pid := {_Tag, Monitor}} ->
+            {noreply, State#state{subscribers = maps:remove(Pid, Subscribers)}};
+        _ ->
+            {noreply, State}
+    end;
 handle_info(_Message, State) ->
     {noreply, State}.
+
+%% Handles the answer of the ClusterController to a registration with a
+%% session: the session of this worker is `Id', and its lease ends at
+%% `LeaseEnd'. Another identifier than the known one means that the known
+%% session has ended.
+session_answer(Id, LeaseEnd, State = #state{session_id = Id, lease_end = Known}) when
+    LeaseEnd =< Known
+->
+    State;
+session_answer(Id, LeaseEnd, State = #state{session_id = Id}) ->
+    renew_lease(Id, LeaseEnd, State);
+session_answer(Id, LeaseEnd, State = #state{session_id = Ended}) ->
+    ok = notify_if(Ended =/= undefined, {ended, Ended}, State),
+    renew_lease(Id, LeaseEnd, State#state{session_id = Id, held = false, lease_end = undefined}).
+
+%% Records the end of the lease. A lease that lasts sends the event `held'
+%% if the lease did not last before. A lease of a new session that has
+%% ended already sends the event `lost'.
+renew_lease(Id, LeaseEnd, State = #state{options = #{name := Name}, lease_timer = Timer}) ->
+    _ = is_reference(Timer) andalso erlang:cancel_timer(Timer),
+    true = ets:insert(Name, {session, Id, LeaseEnd}),
+    Remaining = LeaseEnd - erlang:monotonic_time(millisecond),
+    case Remaining > 0 of
+        true ->
+            ok = notify_if(not State#state.held, {held, Id}, State),
+            NewTimer = erlang:send_after(Remaining, self(), {lease_end, LeaseEnd}),
+            State#state{held = true, lease_end = LeaseEnd, lease_timer = NewTimer};
+        false ->
+            ok = notify_if(State#state.lease_end =:= undefined, {lost, Id}, State),
+            expire_lease(State#state{lease_end = LeaseEnd, lease_timer = undefined})
+    end.
+
+%% Sends the event `lost' if the lease has ended.
+expire_lease(State = #state{held = true, session_id = Id, lease_end = LeaseEnd}) ->
+    case erlang:monotonic_time(millisecond) >= LeaseEnd of
+        true ->
+            ok = notify_if(true, {lost, Id}, State),
+            State#state{held = false};
+        false ->
+            State
+    end;
+expire_lease(State) ->
+    State.
+
+session_of(#state{session_id = undefined}) ->
+    none;
+session_of(#state{session_id = Id, held = true}) ->
+    {held, Id};
+session_of(#state{session_id = Id, held = false}) ->
+    {lost, Id}.
+
+notify_if(true, Event, #state{subscribers = Subscribers}) ->
+    lists:foreach(
+        fun({Pid, {Tag, _Monitor}}) -> Pid ! {redwall_session, Tag, Event} end,
+        lists:sort(maps:to_list(Subscribers))
+    );
+notify_if(false, _Event, _State) ->
+    ok.
 
 %% Starts the timer of the next poll. A worker with an answer of the
 %% ClusterController polls every `poll_ms'. A worker without an answer
@@ -367,12 +546,21 @@ start_poll_timer(PollMs, State = #state{registered = false, fast_ms = FastMs}) -
 %% progress.
 read_cstate(State = #state{cstate_reader = undefined, options = #{coordinators := Coordinators}}) ->
     Timeout = maps:get(cstate_timeout_ms, State#state.options, 1000),
+    Started = read_start_time(State#state.options),
     {_Pid, Reader} = spawn_monitor(
         fun() -> exit({cstate, redwall_cstate:read(Coordinators, Timeout)}) end
     ),
-    State#state{cstate_reader = Reader};
+    _ = ?ETA_LOG({session_trace, {read_begin, self(), Started}}),
+    State#state{cstate_reader = Reader, read_started = Started};
 read_cstate(State) ->
     State.
+
+%% The time of the clock at the start of a read, for the lease of a
+%% session. A worker without the option `session' does not read the clock.
+read_start_time(#{session := _}) ->
+    erlang:monotonic_time(millisecond);
+read_start_time(_Options) ->
+    undefined.
 
 %% Handles the coordinated state that a read returned, and registers if
 %% the ClusterController has not answered. With `RegisterAgain' false, the
@@ -407,15 +595,29 @@ send_registration(State = #state{controller = {_Term, undefined}}) ->
     State;
 send_registration(State = #state{controller = {Term, Pid}, options = Options}) ->
     Monitor = controller_monitor(State#state.controller_monitor, Pid),
-    Registration = #{
+    Registration = with_session(State, #{
         node => node(),
         class => maps:get(class, Options, unset),
         storage => State#state.storage
-    },
+    }),
     ok = gen_server:cast(Pid, {register, self(), Registration, Term}),
+    _ = ?ETA_LOG(
+        {session_trace,
+            {register, self(), erlang:monotonic_time(millisecond), Term,
+                maps:get(session, Registration, undefined)}}
+    ),
     State#state{controller_monitor = Monitor}.
 
 controller_monitor(undefined, Pid) ->
     erlang:monitor(process, Pid);
 controller_monitor(Monitor, _Pid) ->
     Monitor.
+
+%% A worker with the option `session' adds the identifier of its session
+%% and the start time of the lease to a registration.
+with_session(
+    #state{options = #{session := _}, session_id = Id, lease_start = LeaseStart}, Registration
+) when is_integer(LeaseStart) ->
+    Registration#{session => {Id, LeaseStart}};
+with_session(_State, Registration) ->
+    Registration.

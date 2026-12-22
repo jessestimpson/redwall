@@ -27,10 +27,11 @@ porcupine:
 	ERL_FLAGS="+S 1" rebar3 as dst eunit --module=redwall_dst_porcupine_tests
 
 # Trace validation: TLC checks that each simulated run is a behaviour of
-# formal/Recovery.tla. See dst/redwall_dst_trace.erl. This target needs eta
-# and Java.
+# formal/Recovery.tla, and that each simulated run with sessions is a
+# behaviour of formal/Session.tla. See dst/redwall_dst_trace.erl and
+# dst/redwall_dst_session_trace.erl. This target needs eta and Java.
 trace:
-	ERL_FLAGS="+S 1" rebar3 as dst eunit --module=redwall_dst_trace_tests
+	ERL_FLAGS="+S 1" rebar3 as dst eunit --module=redwall_dst_trace_tests,redwall_dst_session_trace_tests
 
 # The benchmark of a cluster of 8 Erlang nodes on this computer. See
 # bench/redwall_bench.erl.
@@ -39,7 +40,7 @@ bench:
 
 # Model checking with TLC. This target needs Java. formal/README.md states
 # which configs a change needs: `formal/check_all.sh resolver' takes about
-# 30 seconds, `make tlc' about 5 minutes and `make tlc-long' about 4 hours.
+# 30 seconds, `make tlc' about 10 minutes and `make tlc-long' about 4 hours.
 tlc:
 	formal/check_all.sh quick
 

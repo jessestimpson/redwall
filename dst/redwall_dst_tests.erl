@@ -10,6 +10,7 @@
 -export([mixed_controller/1, mixed_pop/1, mixed_peace/1]).
 -export([watch_clear_live/2, watch_clear_faults/2, watch_late/2, watch_late_pop/2]).
 -export([preempt_controller/2, preempt_pop/2]).
+-export([sessions/2, sessions_calm/1, sessions_cuts/2, sessions_partitions/2]).
 
 %% The limit for one test, in seconds.
 -define(TIMEOUT, 600).
@@ -1060,6 +1061,181 @@ wrong_cluster_is_found_test_() ->
 
 shard_seeds(Shard, Size) ->
     lists:seq((Shard - 1) * Size + 1, Shard * Size).
+
+%% Runs with sessions: each worker holds a session, clients write keys of
+%% sessions, and audits read the sessions and their keys. See "Runs with
+%% sessions" in `redwall_dst'. The runs have ClusterControllers and the
+%% pop. `Mode' is `correct' or a planted defect.
+sessions(Seed, Mode) ->
+    (opts(Seed, #{controller => true, pop => true, sessions => true, last_op => 80, mode => Mode}))#{settle_steps => 30000}.
+
+%% The same runs, in which the only fault is the cut of a worker node
+%% from the nodes with a ClusterController process. The network loses
+%% and delays no other message.
+sessions_cuts(Seed, Mode) ->
+    (opts(Seed, #{faults => sessions, controller => true, pop => true, sessions => true, last_op => 80, mode => Mode}))#{net => true, op_p => 0.005, max_steps => 300000, settle_steps => 30000}.
+
+sessions_calm(Seed) ->
+    (opts(Seed, #{faults => false, controller => true, pop => true, sessions => true, last_op => 80}))#{net => true, settle_steps => 30000}.
+
+%% The same runs, in which each cut is between two nodes with a
+%% ClusterController process.
+sessions_partitions(Seed, Mode) ->
+    (opts(Seed, #{controller => true, pop => true, sessions => true, last_op => 80, partitions => controllers, mode => Mode}))#{settle_steps => 30000}.
+
+%% Runs with sessions, without faults. No session ends in these runs.
+%% 30 seeds.
+sessions_calm_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        ok = redwall_dst:reset_stats(),
+        sweep(lists:seq(1, 30), fun sessions_calm/1),
+        Stats = session_stats(sessions_calm),
+        ?assertEqual(0, maps:get(sessions_ended, Stats, 0), Stats),
+        %% Each of the 8 workers of a run has one session.
+        ?assertEqual(240, maps:get(sessions_opened, Stats, 0), Stats),
+        ?assert(maps:get(session_writes_acked, Stats, 0) > 150, Stats),
+        ?assert(maps:get(session_audits, Stats, 0) > 100, Stats),
+        ?assert(maps:get(session_audit_keys, Stats, 0) > 400, Stats)
+    end}.
+
+%% Runs with sessions in which the only fault is the cut of a worker node
+%% from the ClusterControllers. The lease of a worker that is cut off
+%% ends, and the leader ends the session of the worker. 100 seeds in 2
+%% shards.
+sessions_cuts_1_test_() -> sessions_cuts_shard(1).
+sessions_cuts_2_test_() -> sessions_cuts_shard(2).
+
+sessions_cuts_shard(Shard) ->
+    {timeout, ?TIMEOUT, fun() ->
+        ok = redwall_dst:reset_stats(),
+        sweep(shard_seeds(Shard, 50), fun(Seed) -> sessions_cuts(Seed, correct) end),
+        Stats = session_stats({sessions_cuts, Shard}),
+        ?assert(maps:get(session_cuts, Stats, 0) > 200, Stats),
+        %% A leader ended sessions, and clients received the error
+        %% `session_ended'.
+        ?assert(maps:get(sessions_ended, Stats, 0) > 25, Stats),
+        ?assert(maps:get(session_writes_ended, Stats, 0) > 50, Stats),
+        ?assert(maps:get(session_writes_acked, Stats, 0) > 200, Stats)
+    end}.
+
+%% Runs with sessions and with every fault: kills of worker nodes and of
+%% StorageServers, partitions, cuts of worker nodes, and lost and delayed
+%% messages. 100 seeds in 2 shards.
+sessions_faults_1_test_() -> sessions_faults_shard(1).
+sessions_faults_2_test_() -> sessions_faults_shard(2).
+
+sessions_faults_shard(Shard) ->
+    {timeout, ?TIMEOUT, fun() ->
+        ok = redwall_dst:reset_stats(),
+        sweep(shard_seeds(Shard, 50), fun(Seed) -> sessions(Seed, correct) end),
+        Stats = session_stats({sessions_faults, Shard}),
+        ?assert(maps:get(kills_worker, Stats, 0) > 80, Stats),
+        ?assert(maps:get(sessions_ended, Stats, 0) > 15, Stats),
+        ?assert(maps:get(session_writes_ended, Stats, 0) > 15, Stats)
+    end}.
+
+%% Runs with sessions and kills, in which each partition is between two
+%% nodes with a ClusterController process. Two processes are the leader
+%% for a time. 50 seeds.
+sessions_partitions_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        ok = redwall_dst:reset_stats(),
+        sweep(lists:seq(1, 50), fun(Seed) -> sessions_partitions(Seed, correct) end),
+        Stats = session_stats(sessions_partitions),
+        ?assert(maps:get(runs_with_two_leaders, Stats, 0) > 3, Stats),
+        ?assert(maps:get(sessions_ended, Stats, 0) > 15, Stats)
+    end}.
+
+%% The same seed gives the same trace, the trace replays, and the audit
+%% of eta reports nothing, for the runs with sessions: with cuts of
+%% worker nodes, and with every fault. 4 seeds each, 3 runs for each
+%% seed.
+sessions_determinism_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        Kinds = [fun(Seed) -> sessions_cuts(Seed, correct) end, fun(Seed) -> sessions(Seed, correct) end],
+        lists:foreach(
+            fun({Kind, Seed}) ->
+                Opts = Kind(Seed),
+                [First | _] = Results = [run(Opts) || _ <- lists:seq(1, 3)],
+                ?assertEqual(1, length(lists:usort([maps:get(trace, R) || R <- Results])), {seed, Seed, [eta_run:summary(R) || R <- Results]}),
+                ?assertEqual(ok, eta_run:audit(First), {seed, Seed, eta_run:summary(First)}),
+                Replayed = eta_run:replay(redwall_dst, maps:get(trace, First), Opts),
+                ?assertEqual({maps:get(outcome, First), 0}, {maps:get(outcome, Replayed), maps:get(skipped, Replayed)}, {seed, Seed})
+            end,
+            [{Kind, Seed} || Kind <- Kinds, Seed <- lists:seq(1, 4)]
+        )
+    end}.
+
+%% A planted defect: the lease of a worker lasts 3000 ms, and the leader
+%% ends a session after 500 ms without a registration. A worker that is
+%% cut off from the leader then has a lease that lasts, for a session
+%% that has ended (`session_lease').
+session_long_lease_is_found_test_() ->
+    session_defect(session_long_lease, fun sessions_cuts/2, session_lease).
+
+%% A planted defect: the transaction of a client does not read the key of
+%% the session. A write after the end of the session then commits, and
+%% the database has a key of a session that is not open
+%% (`session_keys').
+session_no_check_is_found_test_() ->
+    session_defect(session_no_check, fun sessions_cuts/2, session_keys).
+
+%% A planted defect: the end of a session does not clear the key range of
+%% the session (`session_keys').
+session_no_clear_is_found_test_() ->
+    session_defect(session_no_clear, fun sessions_cuts/2, session_keys).
+
+%% A planted defect: the transaction of a ClusterController does not
+%% compare the term of the database with its term, and a leader does not
+%% step down. The leader of an earlier term then ends a session that the
+%% leader of the term renews (`session_lease').
+session_no_fence_is_found_test_() ->
+    session_defect(session_no_fence, fun sessions_partitions/2, session_lease).
+
+%% A planted defect: the end of a session clears the key range of every
+%% session. The database then does not have the key of an acknowledged
+%% write of a session that is open (`session_range').
+session_clear_all_is_found_test_() ->
+    session_defect(session_clear_all, fun sessions_cuts/2, session_range).
+
+%% A planted defect: a leader ends no session. At the end of a run, the
+%% session of a killed worker is open (`session_final').
+session_no_end_is_found_test_() ->
+    session_defect(session_no_end, fun sessions/2, session_final).
+
+%% Finds the first seed of 1 to 100 whose run with the planted defect
+%% `Mode' ends with a violation of `Property', and checks that the run of
+%% that seed without the defect passes. A run that ends with a violation
+%% of another property does not count.
+session_defect(Mode, OptsFun, Property) ->
+    {timeout, ?TIMEOUT, fun() ->
+        {Seed, Violation, Others} = first_property(lists:seq(1, 100), fun(Seed) -> OptsFun(Seed, Mode) end, Property, []),
+        ?debugFmt("~p: seed ~p, ~p, other violations ~p", [Mode, Seed, Violation, Others]),
+        ?assertEqual(ok, maps:get(outcome, run(OptsFun(Seed, correct))), {seed, Seed})
+    end}.
+
+first_property([], _OptsFun, _Property, Others) ->
+    error({no_seed_found_the_planted_defect, lists:reverse(Others)});
+first_property([Seed | Seeds], OptsFun, Property, Others) ->
+    case run(OptsFun(Seed)) of
+        #{outcome := {violation, Violation = #{property := Property}}} -> {Seed, Violation, lists:reverse(Others)};
+        #{outcome := {violation, #{property := Other}}} -> first_property(Seeds, OptsFun, Property, [{Seed, Other} | Others]);
+        #{outcome := ok} -> first_property(Seeds, OptsFun, Property, Others);
+        Result -> error({seed, Seed, eta_run:summary(Result)})
+    end.
+
+%% Prints and writes the statistics of the runs of a test with sessions,
+%% and returns them.
+session_stats(Name) ->
+    Stats = redwall_dst:stats(),
+    Kind =
+        case Name of
+            {_, _} -> Name;
+            _ -> {Name, 1}
+        end,
+    ?debugFmt("~p: ~p", [Name, lists:sort([{K, V} || {K, V} <- maps:to_list(Stats), is_atom(K), lists:prefix("session", atom_to_list(K)) orelse lists:member(K, [runs, kills_worker, runs_with_two_leaders, leaders, recoveries, acks])])]),
+    ok = write_stats(Kind, Stats),
+    Stats.
 
 %% Writes the statistics of a shard to the directory that the environment
 %% variable REDWALL_DST_STATS_DIR names. `dst/run.sh' sets the variable and

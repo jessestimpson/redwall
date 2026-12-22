@@ -40,7 +40,9 @@
     coordinator => redwall_coordinator:options(),
     worker => map(),
     storage => map(),
-    storage_engine => redwall_storage_engine:engine()
+    storage_engine => redwall_storage_engine:engine(),
+    %% The sessions of the workers. See `redwall_session'.
+    sessions => redwall_session:options()
 }.
 
 %% @doc The names of the clusters that run on this node. The result is

@@ -121,6 +121,10 @@ end).
   `getMappedRange` of FoundationDB does.
 - **Idempotency ids.** A transaction whose commit has no answer is not
   applied a second time.
+- **Sessions.** A worker holds a session with the ClusterController.
+  Each session has one key range, and the ClusterController clears the
+  key range when the session ends (`redwall_session`). FoundationDB has
+  no such feature.
 - **Fault tolerance.** With the defaults, each log record is on 2 of 3
   LogServers on different nodes. The cluster starts a new epoch after
   the failure of a role. A new StorageServer copies the data from
@@ -185,11 +189,11 @@ Each module also has its design in its module documentation.
 
 | Level | What it checks | Command | Time |
 |---|---|---|---|
-| Unit tests | Each module, and clusters on one node and on two Erlang nodes. 143 tests | `make test` | 40 seconds |
-| Simulation | The whole system under the scheduler and the simulated network of [eta](https://github.com/jessestimpson/eta), with kills, partitions, and lost and delayed messages. 82 tests with about 2,770 seeds and 32 planted defects | `make dst` | about 8 minutes |
+| Unit tests | Each module, and clusters on one node and on two Erlang nodes. 147 tests | `make test` | 40 seconds |
+| Simulation | The whole system under the scheduler and the simulated network of [eta](https://github.com/jessestimpson/eta), with kills, partitions, and lost and delayed messages. 95 tests with about 3,060 seeds and 38 planted defects | `make dst` | about 10 minutes |
 | Strict serializability | The client histories of 360 simulation runs, with [Porcupine](https://github.com/anishathalye/porcupine), a checker that shares no code with redwall. 17 tests with 9 planted defects | `make porcupine` | 3 to 7 minutes |
-| Trace validation | 220 simulation runs are behaviours of the TLA+ model of the logging protocol, the recovery, the read versions and the StorageServer, checked with TLC. 11 tests with 7 planted defects | `make trace` | 6 minutes |
-| Model checking | Three TLA+ models with TLC: the logging protocol, the recovery, the read versions and the StorageServer; the Resolver; and the watch. 13 planted bugs | `make tlc` | about 6 minutes |
+| Trace validation | 220 simulation runs are behaviours of the TLA+ model of the logging protocol, the recovery, the read versions and the StorageServer, and 280 simulation runs with sessions are behaviours of the TLA+ model of the sessions, checked with TLC. 20 tests with 12 planted defects | `make trace` | 17 minutes |
+| Model checking | Four TLA+ models with TLC: the logging protocol, the recovery, the read versions and the StorageServer; the Resolver; the watch; and the sessions. 19 planted bugs | `make tlc` | about 10 minutes |
 | Model checking | The recovery with 3 epochs | `make tlc-long` | about 4 hours |
 
 The simulation checks 21 invariants after every step, for example: no
@@ -253,7 +257,7 @@ The most important limitations are:
 | `make dst` | Run the simulation suite, each test in an Erlang node of its own |
 | `make dst-serial` | Run the simulation suite in one node |
 | `make porcupine` | Check the client histories of simulation runs with Porcupine |
-| `make trace` | Validate simulation runs against `formal/Recovery.tla` with TLC |
+| `make trace` | Validate simulation runs against `formal/Recovery.tla` and `formal/Session.tla` with TLC |
 | `make bench` | Run the benchmark |
 | `make tlc` | Run the quick TLC configs |
 | `make tlc-long` | Run the 2 TLC configs with three epochs |

@@ -169,7 +169,10 @@ end).
   `get_mapped_range/5` needs binary keys of the tuple layer.
 - A tuple key of the form `{'$redwall', _, _}` is a key of redwall
   itself. A tuple is below every list and every binary, so no key range
-  of a database with the kind `list` or `binary` has such a key.
+  of a database with the kind `list` or `binary` has such a key. A
+  function with such a key does not raise `badarg` in a database of
+  any kind, so that `redwall_session` can use a transaction of the
+  application.
 - The elements of a list key of different types are in the order of the
   Erlang terms: numbers, atoms, tuples, maps, lists, binaries. The tuple
   layer has another order of the types. The two agree for two integers

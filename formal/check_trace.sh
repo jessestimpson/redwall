@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Check one run of the code against the model.
-#   usage: check_trace.sh <dir>
+#   usage: check_trace.sh <dir> [TraceRecovery|TraceSession]
 # <dir> contains TraceData.tla, TraceData.len and events.txt, as written by
-# dst/redwall_dst_trace.erl. The script exits 0 if the run is a behaviour of
-# Recovery.tla. Otherwise the script prints the first action that the
+# dst/redwall_dst_trace.erl for TraceRecovery, and by
+# dst/redwall_dst_session_trace.erl for TraceSession. The script exits 0 if
+# the run is a behaviour of Recovery.tla or of Session.tla. Otherwise the script prints the first action that the
 # model did not permit and exits 1. The TLC output is kept in <dir>/tlc.log.
 set -euo pipefail
-DIR="$(cd "${1:?usage: check_trace.sh <dir>}" && pwd)"
+DIR="$(cd "${1:?usage: check_trace.sh <dir> [TraceRecovery|TraceSession]}" && pwd)"
+SPEC="${2:-TraceRecovery}"
 cd "$(dirname "$0")"
 if [ -n "${TLA2TOOLS_JAR:-}" ]; then
   JAR="$TLA2TOOLS_JAR"
@@ -24,7 +26,7 @@ set +e
 # deadlock checking, because the behaviour ends after the last action.
 java -XX:+UseParallelGC -DTLA-Library="$DIR" -cp "$JAR" tlc2.TLC \
   -workers 1 -deadlock -noGenerateSpecTE -metadir "$META" \
-  -config TraceRecovery.cfg TraceRecovery.tla >"$DIR/tlc.log" 2>&1
+  -config "$SPEC.cfg" "$SPEC.tla" >"$DIR/tlc.log" 2>&1
 STATUS=$?
 set -e
 

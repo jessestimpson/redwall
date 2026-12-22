@@ -97,6 +97,7 @@ The configuration of one cluster has these keys. Each key is optional.
 | `worker` | The options of `redwall_worker:start_link/1`: `class`, and `candidate` for a candidate for the ClusterController on the node. The supervisor sets the options `name` and `coordinators` | The worker of the cluster on the node. With `candidate`, the worker starts the candidate, and the two processes stop together |
 | `storage` | The options of `redwall_storage:start_link/1` | The StorageServer of the cluster on the node |
 | `storage_engine` | `ets` (the default), or a module with the behaviour `redwall_storage_engine`. Every node of a cluster has the same value. Two clusters can have two engines. See [The storage engine](storage-server.md#the-storage-engine) | None. The supervisor gives the value to the StorageServer of the cluster |
+| `sessions` | A map with `timeout_ms` (default 5,000) and `grace_ms` (default 10,000). `grace_ms` must be above `timeout_ms`. Every node of a cluster has the same value. See [Sessions](#sessions) | None. The supervisor gives the worker the option `session`, and the candidate of the worker the option `sessions` |
 | `coordinator` | The options of `redwall_coordinator:start_link/1`: `id` and `dir`, both required | The coordinator of the cluster on the node: one server of the peace cluster with the coordinated state. The supervisor starts it before the worker and the StorageServer |
 
 The application has one supervisor for each cluster that runs. The
@@ -320,6 +321,101 @@ ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, key, value) end).
 - `redwall:open/1` takes the same options as before, and each option
   replaces a default. For example, `redwall:open(#{cluster => main,
   profile => ets})` uses the profile for the ETS StorageServer.
+
+## Sessions
+
+A worker can hold a session with the ClusterController. Each session
+has one key range. When a session ends, the ClusterController clears the
+key range of the session, in one transaction. A session is the
+equivalent of the session of an ephemeral node in ZooKeeper, and of a
+lease in etcd. FoundationDB has no such feature. See
+[redwall_session](../src/redwall_session.erl).
+
+```erlang
+{ok, _} = redwall:start_cluster(main, #{
+    coordinators => [{c1, 'a@host'}, {c2, 'b@host'}, {c3, 'c@host'}],
+    worker => #{candidate => #{}},
+    storage => #{},
+    sessions => #{}
+}),
+{ok, {held, Id}} = redwall_session:subscribe(main),
+Db = redwall:open(#{cluster => main}),
+ok = redwall:transactional(Db, fun(Tx) ->
+    redwall_session:set(Tx, Id, [name, alice], self())
+end),
+{Begin, End} = redwall_session:range(Id, [name]),
+Names = redwall:transactional(Db, fun(Tx) -> redwall:get_range(Tx, Begin, End) end).
+```
+
+| Function | Meaning |
+|---|---|
+| `redwall_session:state(Cluster)` | The state of the session of the worker of the node: `none`, `{held, Id}` or `{lost, Id}`. The function sends no message |
+| `redwall_session:subscribe(Cluster)` | Returns `{ok, State}`. The calling process then receives `{redwall_session, Cluster, Event}` for each change |
+| `redwall_session:unsubscribe(Cluster)` | Ends the subscription |
+| `redwall_session:key(Id, Suffix)` | The key of the session `Id` for the list `Suffix`: `{'$redwall', session_key, [Id \| Suffix]}` |
+| `redwall_session:range(Id)` | The key range `{Begin, End}` of the session: every key of `key/2`, and no other key |
+| `redwall_session:range(Id, Prefix)` | The range of the keys of the session whose suffix starts with the list `Prefix` |
+| `redwall_session:check(Tx, Id)` | Reads the key of the session. Raises `{session_ended, Id}` if the session is not open |
+| `redwall_session:set(Tx, Id, Suffix, Value)` | `check/2`, and then a set of the key of the session |
+
+| Event | Meaning | Action of the application |
+|---|---|---|
+| `{held, Id}` | The worker has received the session `Id`, or the lease of the session lasts again | Write keys of `Id` |
+| `{lost, Id}` | The lease has ended. The session is open, and it ends `grace_ms - timeout_ms` later at the earliest | Stop the processes that depend on the keys of the session |
+| `{ended, Id}` | The session has ended, and the ClusterController has cleared its key range | None. An event of a new session follows |
+
+Rules of a session:
+
+- The sessions and the keys of the sessions are keys of the database,
+  of the form `{'$redwall', _, _}`. The ClusterController keeps no session on a disk.
+  A new ClusterController reads the sessions from the database, and each
+  session has `grace_ms` from that moment.
+- Only the ClusterController ends a session. It ends a session when it
+  has received no registration of the session for `grace_ms`. A worker
+  sends a registration every `poll_ms`. A lost connection between two
+  workers ends no session.
+- A ClusterController writes its term to the database before it answers
+  a registration. A ClusterController of a lower term then changes no
+  session.
+- A session belongs to one worker process. A worker that starts again
+  receives a new session, and the session of the earlier process ends
+  after `grace_ms`.
+- The lease of a worker ends `timeout_ms` after the start of the last
+  read of the coordinated state whose ClusterController answered the
+  registration of the worker. The session does not end during the
+  lease, if `grace_ms` on the clock of the ClusterController is longer
+  than `timeout_ms` on the clock of the worker. The times are intervals
+  of the monotonic clock of each node. No time of one node is compared
+  with a time of another node.
+
+Rules of the keys of a session:
+
+- redwall requires that the keys of a session are in the key range of
+  the session. The ClusterController clears that range with one
+  mutation, and reads no key of the range. It clears no key outside the
+  range.
+- A transaction that writes a key of a session reads the key of the
+  session first, with `set/4` or `check/2`. A transaction that commits
+  after the end of the session then fails with a conflict, and its next
+  attempt raises `{session_ended, Id}`. Without the read, a transaction
+  can write a key after the end of the session, and that key stays in
+  the database.
+- The other functions of `redwall` take a key of a session as any other
+  key, in a database of every kind: `get/2`, `get_range/3`, `clear/2`
+  and `watch/2`.
+- A read of a key by another order, for example by a name across every
+  session, needs an index outside the range. The application writes the
+  index, and treats an entry of the index without its key of the session
+  as absent.
+
+The decisions on the open questions of the feature request:
+
+| Question | Decision |
+|---|---|
+| The owner of a session | A worker process. redwall has no session for a client process. An application monitors its own processes |
+| A change of the ClusterController | The session stays open. The new ClusterController reads the sessions from the database |
+| The place of the keys of a session | One key range for each session. redwall has no binding of a key outside the range to a session |
+| The default times | `timeout_ms` 5,000 and `grace_ms` 10,000, with a `poll_ms` of 1,000 |
 
 ## Status
 

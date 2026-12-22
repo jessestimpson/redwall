@@ -588,6 +588,90 @@
 %%   LSN of the record before it.</li>
 %% </ul>
 %%
+%% == Runs with sessions ==
+%%
+%% With the configs `controller', `pop', `last_op' and `sessions => true',
+%% each worker holds a session, and each candidate for the
+%% ClusterController manages the sessions (see `redwall_session'). The
+%% leader reads the database through the StorageServers of the list of
+%% the coordinated state, which only a run with the pop has.
+%%
+%% The times are in milliseconds of the virtual clock:
+%%
+%% <ul>
+%% <li>A worker reads the coordinated state every 50 ms.</li>
+%% <li>`timeout_ms' is 200, and `grace_ms' is 500.</li>
+%% <li>The mean length of a run of `redwall_dst_tests' is 1044 ms without
+%%   faults, 1861 ms with cuts of worker nodes only, and 835 ms with
+%%   every fault.</li>
+%% </ul>
+%%
+%% The workload has these operations in addition:
+%%
+%% <ul>
+%% <li>`session_write': a client on a worker node writes one key of a
+%%   session in one transaction, after `redwall_session:check/2'. See
+%%   `redwall_dst_client:session_write/3'. The outcome is `acked',
+%%   `ended' or an error of the database.</li>
+%% <li>`session_audit': a client on the node `clients' reads the open
+%%   sessions and the keys of every session at one read version. See
+%%   `redwall_dst_client:session_audit/2'.</li>
+%% <li>`session_cut', in a run with faults: the harness cuts the
+%%   connections between a worker node without a ClusterController
+%%   process and each node with such a process. The worker runs, and its
+%%   registrations do not reach the leader. With `faults => sessions',
+%%   this cut is the only fault of the run.</li>
+%% </ul>
+%%
+%% After the last operation, the harness starts 2 late writes, each to a
+%% session whose end a leader has reported, and a client that performs an
+%% audit every 300 ms until the end of the run.
+%%
+%% A leader reports each committed transaction for the sessions with the
+%% event `{sessions, Result}'. The harness records the sessions that the
+%% transaction opened and ended. A transaction whose leader stops before
+%% the event has no record.
+%%
+%% The invariants of these runs, after each step (`sessions/1'):
+%%
+%% <ul>
+%% <li>`session_lease' - no worker has a lease that lasts for a session
+%%   whose end a leader has reported. The harness reads the fields
+%%   `session_id' and `lease_end' of the worker, and compares the lease
+%%   with the virtual clock.</li>
+%% <li>`session_unique' - no two workers that run have a lease that lasts
+%%   for one session, and no two transactions open one session.</li>
+%% <li>`session_keys' - in each audit, the database has no key in the key
+%%   range of a session that is not open at the read version of the
+%%   audit.</li>
+%% <li>`session_ended_open' - in each audit, no session is open whose end
+%%   a leader reported before the audit started.</li>
+%% <li>`session_range' - in each audit, the database has the key of each
+%%   write that was acknowledged before the audit started, if the session
+%%   of the key is open.</li>
+%% </ul>
+%%
+%% The check at the end of a run (`sessions_final/1'):
+%%
+%% <ul>
+%% <li>`session_final' - an audit after the last operation has succeeded,
+%%   the lease of each worker that runs lasts, and the open sessions of
+%%   the last audit are the sessions of the workers that run, each with
+%%   the node of its worker. The session of each killed worker has
+%%   therefore ended.</li>
+%% </ul>
+%%
+%% Limits of these runs:
+%%
+%% <ul>
+%% <li>The virtual clock is one clock for every node, so the clocks of
+%%   two nodes do not differ.</li>
+%% <li>No process subscribes to the events of a session.</li>
+%% <li>No run has a reset of the database.</li>
+%% <li>No client clears a key of a session, and no client writes one key
+%%   twice.</li>
+%% </ul>
+%%
 %% == Runs with two clusters ==
 %%
 %% With the configs `controller' and `second_cluster => true', a second
@@ -719,6 +803,19 @@
 %%   highest version of a StorageServer, and a LogServer discards the
 %%   records without the limit of its Known Committed Version. A recovery
 %%   then cannot copy a record that it must copy.</li>
+%% <li>`session_long_lease' - the lease of a worker lasts 3000 ms, which
+%%   is above the `grace_ms' of 500 of the ClusterController. See "Runs
+%%   with sessions".</li>
+%% <li>`session_no_check' - the transaction of a client for a key of a
+%%   session does not call `redwall_session:check/2'.</li>
+%% <li>`session_no_clear' - the end of a session does not clear the key
+%%   range of the session.</li>
+%% <li>`session_no_fence' - the transaction of a ClusterController for
+%%   the sessions does not compare the term of the database with its
+%%   term, and a leader does not step down.</li>
+%% <li>`session_clear_all' - the end of a session clears the key range of
+%%   every session.</li>
+%% <li>`session_no_end' - a leader ends no session.</li>
 %% </ul>
 %%
 %% == Limitations ==
@@ -876,7 +973,7 @@ flag(Config, Key, Default, Sentence) ->
     end.
 
 facts(Config) ->
-    maps:without([workload, history, trace], Config).
+    maps:without([workload, history, trace, session_trace], Config).
 
 %% Describes one operation for a page of `eta_explore'. `R', `R1' and `R2' are
 %% random numbers from 1 to 1000 that select a process or a key, not indexes.
@@ -957,9 +1054,16 @@ init(Seed, Config) ->
     Keys = maps:get(keys, Config, packed),
     true = Keys =:= packed orelse (Keys =:= mixed andalso Watches =:= false),
     _ = Keys =:= mixed andalso ets:insert(Tab, {keys, mixed}),
+    %% Whether the workers hold sessions. See "Runs with sessions". The
+    %% row has the planted defect of the run.
+    Sessions = maps:get(sessions, Config, false),
+    true = not Sessions orelse (Watches =:= false andalso maps:get(controller, Config, false) andalso maps:get(pop, Config, false) andalso is_integer(maps:get(last_op, Config, undefined))),
+    _ = Sessions andalso ets:insert(Tab, {sessions, Mode}),
     %% An ETS table of the caller for trace validation, of the kind
     %% `ordered_set'. See `redwall_dst_trace'.
     _ = [ets:insert(Tab, {trace, Table}) || Table <- [maps:get(trace, Config, undefined)], Table =/= undefined],
+    %% Trace validation of the sessions. See `redwall_dst_session_trace'.
+    _ = maps:get(session_trace, Config, false) andalso ets:insert(Tab, {session_trace, true}),
     Cas = #{cas => Mode =/= no_cas, elect_cas => Mode =/= no_elect_cas},
     %% The topology is declared before any process creates a monitor.
     CState =
@@ -1020,6 +1124,7 @@ init(Seed, Config) ->
         watches => Watches,
         watch_clears => WatchClears,
         late_watches => Late,
+        sessions => Sessions,
         seed => Seed,
         %% Whether ClusterControllers recruit the Sequencers of the run.
         controller => maps:get(controller, Config, false),
@@ -1138,7 +1243,7 @@ generate(#{n := 0}, Rand) ->
 %% `conflict_r/0'.
 generate(#{workload := conflict}, Rand) ->
     {{conflict, conflict_r()}, Rand};
-generate(#{faults := Faults, cstate := CState, watches := Watches, coordinator_changes := Changes, second_cluster := Second}, Rand0) ->
+generate(#{faults := Faults, cstate := CState, watches := Watches, coordinator_changes := Changes, second_cluster := Second, sessions := Sessions}, Rand0) ->
     {Roll, Rand1} = rand:uniform_s(Rand0),
     {R, Rand2} = rand:uniform_s(1000, Rand1),
     Op =
@@ -1152,8 +1257,23 @@ generate(#{faults := Faults, cstate := CState, watches := Watches, coordinator_c
             %% In a run with watches, 1 operation in 4 is a watch. Every
             %% kind of run has a transaction for these values of `Roll'.
             Watches =/= false, Roll >= 0.55, Roll < 0.80 -> {watch, R};
+            %% In a run with sessions, 1 operation in 5 writes a key of
+            %% a session, and 1 operation in 20 is an audit.
+            Sessions, Roll >= 0.55, Roll < 0.75 -> {session_write, R};
+            Sessions, Roll >= 0.75, Roll < 0.80 -> session_audit;
+            %% In a run with sessions and faults, 3 operations in 100 cut
+            %% a worker node off from the nodes with a ClusterController
+            %% process, and 2 operations in 100 remove every cut.
+            Sessions, Faults =:= true, Roll >= 0.50, Roll < 0.53 -> {session_cut, R};
+            Sessions, Faults =:= true, Roll >= 0.53, Roll < 0.55 -> heal;
             %% With `faults => storage', the only fault is the kill of a
             %% StorageServer.
+            %% With `faults => sessions', the only fault is the cut of a
+            %% worker node from the ClusterControllers.
+            Faults =:= sessions, Roll < 0.08 -> recover;
+            Faults =:= sessions, Roll < 0.16 -> {session_cut, R};
+            Faults =:= sessions, Roll < 0.19 -> heal;
+            Faults =:= sessions -> {transaction, R};
             Faults =:= storage, Roll < 0.08 -> recover;
             Faults =:= storage, Roll < 0.14 -> {kill_storage, R};
             Faults =:= storage -> {transaction, R};
@@ -1218,7 +1338,19 @@ repair(N, S00 = #{tab := Tab, cstate := CState, mode := Mode, window := Window})
         S0,
         lists:sort(ets:match(Tab, {{storage_down, '$1'}, '$2'}))
     ),
-    second_final_client(N, late_watches(N, replace_workers(N * 100, S1))).
+    session_auditor(N, second_final_client(N, late_watches(N, replace_workers(N * 100, S1)))).
+
+%% Starts 2 late writes and the audits of the end of a run with sessions,
+%% on the node `clients'.
+session_auditor(N, S0 = #{tab := Tab, sessions := true}) ->
+    S = lists:foldl(
+        fun(I, Acc) -> spawn_op(clients, fun() -> redwall_dst_client:session_late_write(Tab, N * 100 + 90 + I, I) end, Acc) end,
+        S0,
+        [1, 2]
+    ),
+    spawn_op(clients, fun() -> redwall_dst_client:session_auditor(Tab, N * 100 + 98) end, S);
+session_auditor(_N, S) ->
+    S.
 
 %% Starts the final transaction of the second cluster, in a run with two
 %% clusters, on a worker node of that cluster that runs. Without such a
@@ -1412,6 +1544,33 @@ execute({b_transaction, R}, N, S = #{tab := Tab, mode := Mode}) ->
             true = ets:insert(TabB, {{b_client, N}, lists:last(Ops)}),
             S1
     end;
+execute({session_write, R}, N, S = #{tab := Tab}) ->
+    %% A client on a worker node whose worker runs.
+    case pick(R, [Node || [Node, Pid] <- lists:sort(ets:match(Tab, {{worker, '$1'}, '$2', '_'})), is_process_alive(Pid)]) of
+        none -> S;
+        Node -> spawn_op(Node, fun() -> redwall_dst_client:session_write(Tab, N, R) end, S)
+    end;
+execute({session_cut, R}, _N, S = #{tab := Tab}) ->
+    %% A cut between a worker node without a ClusterController process
+    %% and each node with such a process that runs. The worker of the
+    %% node runs, and its registrations do not reach the leader.
+    Controllers = lists:sort([Node || [Node, Pid] <- ets:match(Tab, {{controller, '$1'}, '$2'}), is_process_alive(Pid)]),
+    Workers = [
+        Node
+     || [Node, Pid] <- lists:sort(ets:match(Tab, {{worker, '$1'}, '$2', '_'})),
+        is_process_alive(Pid),
+        not ets:member(Tab, {controller, Node})
+    ],
+    case pick(R, Workers) of
+        none ->
+            S;
+        Node ->
+            ok = lists:foreach(fun(Controller) -> eta_net:partition(Node, Controller) end, Controllers),
+            bump(session_cuts),
+            S
+    end;
+execute(session_audit, N, S = #{tab := Tab}) ->
+    spawn_op(clients, fun() -> redwall_dst_client:session_audit(Tab, N) end, S);
 execute({transaction, R1, R2}, N, S = #{tab := Tab}) ->
     Proxies = lists:keysort(2, [{Proxy, Epoch} || [Proxy, Epoch] <- ets:match(Tab, {{proxy, '_'}, '$1', '$2'}), is_process_alive(Proxy)]),
     %% The Proxy of the highest epoch in 3 of 4 cases, and any Proxy that
@@ -1576,6 +1735,7 @@ execute(heal, _N, S) ->
 check(#{tab := Tab, cstate := CState}) ->
     %% Trace validation. See `redwall_dst_trace'.
     _ = [redwall_dst_trace:record(Table, Tab, CState) || {trace, Table} <- ets:lookup(Tab, trace)],
+    _ = ets:member(Tab, session_trace) andalso redwall_dst_session_trace:record(Tab, CState),
     Storages = storages(Tab),
     Acks = [{C, Epoch, LSN} || [C, Epoch, LSN] <- ets:match(Tab, {{ack, '$1'}, '$2', '$3'})],
     Logs = logs(Tab),
@@ -1593,6 +1753,7 @@ check(#{tab := Tab, cstate := CState}) ->
         fun() -> kcv_below_dv(Logs) end,
         fun() -> chain(Logs) end,
         fun() -> one_leader(Tab) end,
+        fun() -> sessions(Tab) end,
         fun() -> select_agrees(Tab) end,
         fun() -> mapped_range_agrees(Tab) end,
         fun() -> range_options_agree(Tab) end,
@@ -1901,6 +2062,70 @@ one_leader(Tab) ->
         {_, [[Term] | _]} -> violation(one_leader, #{term => Term})
     end.
 
+%% The checks of a run with sessions, after each step. See "Runs with
+%% sessions".
+sessions(Tab) ->
+    case ets:member(Tab, sessions) of
+        false ->
+            ok;
+        true ->
+            Now = eta_time:now_ms(),
+            Held = lists:sort([
+                {Id, Node, End}
+             || {Node, #{session_id := Id, lease_end := End}} <- session_workers(Tab), is_integer(End), End > Now
+            ]),
+            first_violation([
+                fun() ->
+                    case ets:match(Tab, {{session_violation, '$1'}, '$2'}) of
+                        [] -> ok;
+                        [[Property, Detail] | _] -> violation(Property, Detail)
+                    end
+                end,
+                fun() ->
+                    case [Session || Session = {Id, _Node, _End} <- Held, ets:member(Tab, {session_ended, Id})] of
+                        [] -> ok;
+                        [{Id, Node, End} | _] -> violation(session_lease, #{id => Id, node => Node, lease_end => End, now => Now})
+                    end
+                end,
+                fun() ->
+                    case [{Id, A, B} || {Id, A, _} <- Held, {Other, B, _} <- Held, Id =:= Other, A < B] of
+                        [] -> ok;
+                        [{Id, A, B} | _] -> violation(session_unique, #{id => Id, nodes => [A, B]})
+                    end
+                end
+            ])
+    end.
+
+%% The observed state of each worker that runs, with its node.
+session_workers(Tab) ->
+    [
+        {Node, Observed}
+     || [Node, Pid] <- lists:sort(ets:match(Tab, {{worker, '$1'}, '$2', '_'})),
+        is_process_alive(Pid),
+        Observed <- [eta_observe:read(Pid)],
+        is_map(Observed)
+    ].
+
+%% The check `session_final' at the end of a run with sessions: the last
+%% audit has succeeded, the lease of each worker that runs lasts, and the
+%% open sessions of the last audit are the sessions of the workers that
+%% run, each with the node of its worker.
+sessions_final(#{sessions := false}) ->
+    ok;
+sessions_final(#{tab := Tab}) ->
+    Now = eta_time:now_ms(),
+    Workers = session_workers(Tab),
+    Held = lists:sort([{Id, Node} || {Node, #{session_id := Id, lease_end := End}} <- Workers, is_integer(End), End > Now]),
+    case ets:lookup(Tab, session_latest) of
+        [{session_latest, #{open := Open}}] when length(Held) =:= length(Workers) ->
+            case lists:sort(Open) of
+                Held -> ok;
+                _ -> violation(session_final, #{open => Open, held => Held})
+            end;
+        _ ->
+            violation(session_final, #{held => Held, workers => [Node || {Node, _} <- Workers]})
+    end.
+
 %% The checks at the end of a run with ClusterControllers
 %% (`controller_final/1'). Before the end, the harness has removed every
 %% cut and has replaced every killed worker node (`repair/2'). A run with
@@ -1922,7 +2147,7 @@ check_final(_Settled, State) ->
     final_checks(State).
 
 final_checks(State = #{controller := true, last_op := Last}) when is_integer(Last) ->
-    first_violation([fun() -> controller_final(State) end, fun() -> late_final(State) end, fun() -> coordinators_final(State) end, fun() -> second_final(State) end]);
+    first_violation([fun() -> controller_final(State) end, fun() -> late_final(State) end, fun() -> coordinators_final(State) end, fun() -> second_final(State) end, fun() -> sessions_final(State) end]);
 final_checks(#{tab := Tab, watches := live, watch_clears := true}) ->
     watch_fires(Tab, false);
 final_checks(#{tab := Tab, watches := live}) ->
@@ -2082,6 +2307,28 @@ record_run_stats(#{tab := Tab, cstate := CState}) ->
         false -> ok
     end.
 
+%% The statistics of a run with sessions: the sessions that the leaders
+%% opened and ended, the writes of the clients by their outcome, the
+%% audits that succeeded, the keys of sessions that the audits read, and
+%% the length of the run.
+record_session_stats(Tab) ->
+    Outcomes = [Outcome || [#{outcome := Outcome}] <- ets:match(Tab, {{session_write, '_'}, '$1'})],
+    %% The time of the virtual clock at the end of the run.
+    bump(session_run_ms, eta_time:now_ms()),
+    bump(sessions_opened, length(ets:match(Tab, {{session_opened, '_'}, '_'}))),
+    bump(sessions_ended, length(ets:match(Tab, {{session_ended, '_'}, '_'}))),
+    bump(session_writes_acked, length([acked || acked <- Outcomes])),
+    bump(session_writes_ended, length([ended || ended <- Outcomes])),
+    bump(session_writes_failed, length([Code || {error, Code} <- Outcomes])),
+    %% A write that the Resolver rejected. The transaction of the client
+    %% reads the key of the session and no other key.
+    bump(session_writes_conflict, length([conflict || {error, 1020} <- Outcomes])),
+    [
+        bump(Counter, case ets:lookup(Tab, Counter) of [{Counter, Count}] -> Count; [] -> 0 end)
+     || Counter <- [session_audits, session_audit_keys]
+    ],
+    ok.
+
 record_run_stats(Tab, CState) ->
     ok = record_stats(Tab),
     _ = ets:member(Tab, watch_clears) andalso record_watch_stats(Tab, CState),
@@ -2187,6 +2434,7 @@ bump(Key, N) ->
 record_stats(Tab) ->
     Epochs = [Epoch || [Epoch] <- ets:match(Tab, {{recovered, '_'}, '$1', '_', '_'})],
     bump(runs),
+    _ = ets:member(Tab, sessions) andalso record_session_stats(Tab),
     bump(selects, case ets:lookup(Tab, selects) of [{selects, Selects}] -> Selects; [] -> 0 end),
     bump(mapped_reads, case ets:lookup(Tab, mapped_reads) of [{mapped_reads, Mapped}] -> Mapped; [] -> 0 end),
     %% The counters of a run with mixed keys: the reads and the

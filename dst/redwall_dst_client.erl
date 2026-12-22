@@ -14,6 +14,7 @@
 -export([coordinators/1, coordinator_ids/0, coordinator_id/1, coordinator_node/1, coordinator/3, form_cluster/2]).
 -export([term_key/0, change_coordinators/4, replace_coordinator/3]).
 -export([b_transaction/5, b_final/3]).
+-export([session_write/3, session_late_write/3, session_audit/2, session_auditor/2]).
 
 %% Starts the process of a new epoch and waits for the end of its
 %% recovery. This is the work of a ClusterController. The runs without the
@@ -84,7 +85,7 @@ worker(Tab, CState, Mode, Class, Candidate) ->
             _ -> coordinators(CState)
         end,
     Options0 = #{name => worker_name(), coordinators => Coordinators, class => Class, roles => Roles, poll_ms => 200, cstate_timeout_ms => 500},
-    {ok, Worker} = redwall_worker:start(with_candidate(Options0, Candidate, Tab, Node, Mode)),
+    {ok, Worker} = redwall_worker:start(with_sessions(with_candidate(Options0, Candidate, Tab, Node, Mode), Tab)),
     true = ets:insert(Tab, {{worker, Node}, Worker, Class}),
     case redwall_worker:info(worker_name()) of
         #{candidate := Controller} when is_pid(Controller) -> true = ets:insert(Tab, {{controller, Node}, Controller});
@@ -120,10 +121,238 @@ with_candidate(Options, true, Tab, Node, Mode) ->
             notify => fun(Event) -> event(Tab, Node, Event) end,
             %% The planted defects of the ClusterController.
             monitor_roles => Mode =/= no_monitor_roles,
-            step_down => Mode =/= no_step_down,
+            step_down => Mode =/= no_step_down andalso Mode =/= session_no_fence,
             pop_limit => Mode =/= pop_no_limit
         }
     }.
+
+%% The times of the sessions in a run with sessions, in milliseconds of
+%% the virtual clock. A worker of such a run reads the coordinated state
+%% every 50 ms. The mean length of a run is between 835 ms and 1861 ms.
+%% See "Runs with sessions" in `redwall_dst'.
+-define(SESSION_TIMEOUT_MS, 200).
+-define(SESSION_GRACE_MS, 500).
+-define(SESSION_POLL_MS, 50).
+
+%% Adds the options of the sessions in a run with the config `sessions'.
+%% The row `sessions' of the table of the run has the planted defect:
+%%
+%% <ul>
+%% <li>`session_long_lease': the lease of a worker lasts 3000 ms, which
+%%   is above the `grace_ms' of the ClusterController.</li>
+%% <li>`session_no_fence': the transaction of a ClusterController does
+%%   not compare the term of the database with its term, and a leader
+%%   does not step down.</li>
+%% <li>`session_no_clear': the end of a session does not clear the key
+%%   range of the session.</li>
+%% <li>`session_clear_all': the end of a session clears the key range of
+%%   every session.</li>
+%% <li>`session_no_end': the `grace_ms' of the ClusterController is
+%%   1,000,000,000, so a leader ends no session.</li>
+%% </ul>
+with_sessions(Options, Tab) ->
+    case ets:lookup(Tab, sessions) of
+        [] ->
+            Options;
+        [{sessions, Mode}] ->
+            Session =
+                case Mode of
+                    session_long_lease -> #{timeout_ms => 3000, grace_ms => 4000};
+                    _ -> #{timeout_ms => ?SESSION_TIMEOUT_MS, grace_ms => ?SESSION_GRACE_MS}
+                end,
+            Sessions = #{
+                timeout_ms => ?SESSION_TIMEOUT_MS,
+                grace_ms =>
+                    case Mode of
+                        session_no_end -> 1000000000;
+                        _ -> ?SESSION_GRACE_MS
+                    end,
+                fence => Mode =/= session_no_fence,
+                clear =>
+                    case Mode of
+                        session_no_clear -> false;
+                        session_clear_all -> all;
+                        _ -> true
+                    end
+            },
+            maps:map(
+                fun
+                    (candidate, Candidate) -> Candidate#{sessions => Sessions};
+                    (_Key, Value) -> Value
+                end,
+                Options#{session => Session, poll_ms => ?SESSION_POLL_MS}
+            )
+    end.
+
+%% A client of a run with sessions, on a worker node. The client writes
+%% one key of a session in one transaction: the key with the suffix `[C]'
+%% and the value `{session, C}'. In 3 of 4 cases the session is the
+%% session of the worker of the node. In the other cases it is a
+%% session whose end a ClusterController has reported. Before the first
+%% such report it is a session that a client of the run has seen. The client records the row `{session_write, C}' with the
+%% session and the outcome: `acked', `ended' for the error
+%% `session_ended', or `{error, Code}'.
+%%
+%% With the planted defect `session_no_check', the transaction does not
+%% call `redwall_session:check/2'.
+session_write(Tab, C, R) ->
+    ?ETA_LABEL({session_client, C}),
+    [{sessions, Mode}] = ets:lookup(Tab, sessions),
+    %% 1 client in 2 also writes when the lease of the worker has ended.
+    Held =
+        case redwall_worker:session(worker_name()) of
+            {held, HeldId} -> [HeldId];
+            {lost, LostId} when R rem 2 =:= 1 -> [LostId];
+            _ -> []
+        end,
+    true = ets:insert(Tab, [{{session_seen, Id}, true} || Id <- Held]),
+    %% The sessions whose end a ClusterController has reported, or
+    %% without such a session, the sessions that a client has seen.
+    Seen =
+        case [Id || [Id] <- ets:match(Tab, {{session_ended, '$1'}, '_'})] of
+            [] -> [Id || [Id] <- ets:match(Tab, {{session_seen, '$1'}, '_'})];
+            Ended -> Ended
+        end,
+    case {R rem 4, Held, Seen} of
+        {0, _, [_ | _]} -> session_write(Tab, C, Mode, lists:nth(R div 4 rem length(Seen) + 1, Seen));
+        {_, [Id], _} -> session_write(Tab, C, Mode, Id);
+        _ -> true
+    end.
+
+session_write(Tab, C, Mode, Id) ->
+    Tx = {redwall_transaction, Table} = redwall:create_transaction(session_db(Tab)),
+    Outcome =
+        try
+            ok =
+                case Mode of
+                    session_no_check -> ok;
+                    _ -> redwall_session:check(Tx, Id)
+                end,
+            ok = redwall:set(Tx, redwall_session:key(Id, [C]), {session, C}),
+            ok = redwall:commit(Tx),
+            acked
+        catch
+            error:{session_ended, Id} -> ended;
+            error:{erlfdb_error, Code} -> {error, Code}
+        after
+            ets:delete(Table)
+        end,
+    Stamp = ets:update_counter(Tab, stamp, 1, {stamp, 0}),
+    ets:insert(Tab, {{session_write, C}, #{id => Id, outcome => Outcome, stamp => Stamp}}).
+
+%% A late write of a run with sessions, on the node `clients'. The client
+%% waits until a ClusterController has reported the end of a session, for
+%% at most 5 s of the virtual clock. It then writes a key of ended
+%% session number `I', counted in a circle, and runs the transaction
+%% again after an error of the database, at most 100 times.
+session_late_write(Tab, C, I) ->
+    ?ETA_LABEL({session_client, C}),
+    [{sessions, Mode}] = ets:lookup(Tab, sessions),
+    case session_await_end(Tab, 50) of
+        [] ->
+            true;
+        Ended ->
+            session_late_write(Tab, C, Mode, lists:nth(I rem length(Ended) + 1, Ended), 100)
+    end.
+
+session_late_write(_Tab, _C, _Mode, _Id, 0) ->
+    true;
+session_late_write(Tab, C, Mode, Id, Tries) ->
+    true = session_write(Tab, C, Mode, Id),
+    case ets:lookup(Tab, {session_write, C}) of
+        [{_, #{outcome := {error, _Code}}}] ->
+            ok = timer:sleep(100),
+            session_late_write(Tab, C, Mode, Id, Tries - 1);
+        _ ->
+            true
+    end.
+
+session_await_end(Tab, Tries) ->
+    case [Id || [Id] <- ets:match(Tab, {{session_ended, '$1'}, '_'})] of
+        [] when Tries > 0 ->
+            ok = timer:sleep(100),
+            session_await_end(Tab, Tries - 1);
+        Ended ->
+            Ended
+    end.
+
+session_db(Tab) ->
+    redwall:open(#{
+        proxy => fun() ->
+            case latest_proxy(Tab, none) of
+                {Proxy, _Epoch} -> Proxy;
+                none -> undefined
+            end
+        end,
+        storage => fun() -> storages(Tab) end,
+        direct => false
+    }).
+
+%% One audit of the sessions, on the node `clients'. See `audit/3'.
+session_audit(Tab, C) ->
+    ?ETA_LABEL({session_audit, C}),
+    audit(Tab, C, false).
+
+%% The audits after the last operation of a run with sessions: one audit
+%% every 300 ms, until the end of the run. Each audit that succeeds
+%% replaces the row `session_latest', which has the open sessions of the
+%% audit.
+session_auditor(Tab, C) ->
+    ?ETA_LABEL({session_audit, C}),
+    session_auditor_loop(Tab, C).
+
+session_auditor_loop(Tab, C) ->
+    true = audit(Tab, C, true),
+    ok = timer:sleep(300),
+    session_auditor_loop(Tab, C).
+
+%% Reads the open sessions and the keys of every session at one read
+%% version, and compares them with the rows of the run that the table had
+%% before the audit started. An audit whose read fails records nothing.
+%% The audit records the first violation of a property in the row
+%% `{session_violation, Property}':
+%%
+%% <ul>
+%% <li>`session_keys': the database has a key in the key range of a
+%%   session that is not open.</li>
+%% <li>`session_ended_open': a session is open after a ClusterController
+%%   has reported the end of the session.</li>
+%% <li>`session_range': the database does not have the key of an
+%%   acknowledged write, and the session of the key is open.</li>
+%% </ul>
+audit(Tab, C, Final) ->
+    Ended = [Id || [Id] <- ets:match(Tab, {{session_ended, '$1'}, '_'})],
+    Acked = [{Id, Client} || [Client, #{id := Id, outcome := acked}] <- ets:match(Tab, {{session_write, '$1'}, '$2'})],
+    Tx = {redwall_transaction, Table} = redwall:create_transaction(session_db(Tab)),
+    try
+        Open = redwall_session:sessions(Tx),
+        {Begin, End} = redwall_session:range(),
+        Rows = redwall:wait(redwall:get_range(Tx, Begin, End)),
+        {Open, Rows, redwall:get_read_version(Tx)}
+    of
+        {Open, Rows, Version} ->
+            Ids = [Id || {Id, _Node} <- Open],
+            Keys = [{Id, Suffix} || {{'$redwall', session_key, [Id | Suffix]}, _Value} <- Rows],
+            Detail = #{audit => C, read_version => Version, open => Ids},
+            _ = [session_violation(Tab, session_keys, Detail#{key => Key}) || Key = {Id, _} <- Keys, not lists:member(Id, Ids)],
+            _ = [session_violation(Tab, session_ended_open, Detail#{id => Id}) || Id <- Ended, lists:member(Id, Ids)],
+            _ = [
+                session_violation(Tab, session_range, Detail#{id => Id, client => Client})
+             || {Id, Client} <- Acked, lists:member(Id, Ids), not lists:member({Id, [Client]}, Keys)
+            ],
+            _ = ets:update_counter(Tab, session_audits, 1, {session_audits, 0}),
+            _ = ets:update_counter(Tab, session_audit_keys, length(Keys), {session_audit_keys, 0}),
+            _ = Final andalso ets:insert(Tab, {session_latest, #{open => Open, read_version => Version}}),
+            true
+    catch
+        error:{erlfdb_error, _Code} ->
+            true
+    after
+        ets:delete(Table)
+    end.
+
+session_violation(Tab, Property, Detail) ->
+    ets:insert_new(Tab, {{session_violation, Property}, Detail}).
 
 %% Starts the worker of the second cluster `b' on the node of the caller,
 %% with the class and the candidate of the worker of the first cluster.
@@ -315,6 +544,15 @@ event(Tab, _Node, {superseded, Epoch, _Count}) ->
 event(Tab, _Node, {role_failed, Role, _Pid}) ->
     Count = ets:update_counter(Tab, events, 1, {events, 0}),
     ets:insert(Tab, {{role_failed, Count}, Role});
+event(Tab, _Node, {sessions, #{ends := Ends, before := Before, open := Open}}) ->
+    %% A committed transaction of a leader for the sessions. A session
+    %% that two transactions open is a violation of `session_unique'.
+    true = ets:insert(Tab, [{{session_ended, Id}, true} || Id <- Ends]),
+    _ = [
+        ets:insert_new(Tab, {{session_opened, Id}, Node}) orelse session_violation(Tab, session_unique, #{id => Id})
+     || {Id, Node} <- Open -- Before
+    ],
+    true;
 event(_Tab, _Node, _Event) ->
     true.
 
