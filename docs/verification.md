@@ -240,7 +240,7 @@ operations of the 52 earlier tests are unchanged:
 | Late watches, ClusterControllers, faults | 50 seeds in 1 test | No violation. 200 late watches and 100 late changes, each change above the version of its watches. 200 late watches became ready. 131 kills of a worker node |
 | Late watches, ClusterControllers, the pop, faults | 50 seeds in 1 test | No violation. 200 late watches, 100 late changes, 200 late watches became ready. 330 LogServers with discarded records |
 | The same seed gives the same trace, the trace replays, and the audit of eta reports nothing | 12 seeds with mixed keys and 8 seeds with clears and late watches, 3 runs each | Pass |
-| Planted defect `no_equal_keys`: the Resolver compares the bounds of its rows with `=:=` | Seeds from 1, mixed keys | Found at seed 1, `no_conflict`. Not found with the packed keys in 300 seeds with faults and 100 seeds without faults |
+| Planted defect `no_equal_keys`: the Resolver compares the keys and the bounds of its rows with `=:=` | Seeds from 1, mixed keys | Found at seed 1, `no_conflict`. Not found with the packed keys in 300 seeds with faults and 100 seeds without faults |
 | Planted defect `no_push_order`: a LogServer stores a record whose previous record has not arrived | Seeds from 1, runs with faults | Found at seed 48, `chain`. Also found at seed 48 when every Proxy has a `batch_depth` of 1 |
 | Planted defect `no_copy_rows`: a StorageServer stores no row of a copy | Seeds from 1, runs with faults | Found at seed 15, `read_value` |
 | Planted defect `watch_no_trigger` with clears | Seeds from 1, runs without faults | Found at seed 1, `watch_fires` |

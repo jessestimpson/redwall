@@ -40,15 +40,27 @@
 %% transaction that reads a range and finds no value for a key therefore
 %% gets a conflict when another transaction writes that key.
 %%
-%% `lastCommit' is an ordered set of bounds. Each bound has the commit
-%% version that holds from the bound to the next bound. The version below
-%% the first bound is 0. A bound is `{Key, 0}' for the position of `Key',
-%% or `{Key, 1}' for the position directly after `Key'. The key `K' is the
-%% interval from `{K, 0}' to `{K, 1}'. The range `{Begin, End}' is the
-%% interval from `{Begin, 0}' to `{End, 0}'. FoundationDB keeps the same
-%% information in a skip list (`fdbserver/SkipList.cpp'). FoundationDB has
-%% byte strings as keys, and the key `K' is the range from `K' to `K'
-%% followed by a zero byte.
+%% `lastCommit' has two parts:
+%%
+%% <ul>
+%% <li>The written keys. Each key has the commit version of the last
+%%   transaction with the key in `writes'.</li>
+%% <li>The written ranges, as an ordered set of bounds. Each bound has the
+%%   commit version that holds from the bound to the next bound. The
+%%   version below the first bound is 0. A bound is `{Key, 0}' for the
+%%   position of `Key'. The range `{Begin, End}' is the interval from
+%%   `{Begin, 0}' to `{End, 0}'.</li>
+%% </ul>
+%%
+%% The commit version of a key is the higher one of its versions in the
+%% two parts, because the commit versions of the writes only rise. A read
+%% has a conflict if one of the parts has a version above the read version
+%% for a key of the read.
+%%
+%% FoundationDB keeps the same information in one skip list
+%% (`fdbserver/SkipList.cpp'). FoundationDB has byte strings as keys, and
+%% the key `K' is the range from `K' to `K' followed by a zero byte. In
+%% redwall, a written key is one row, and not a range with two bounds.
 %%
 %% == MVCC window ==
 %%
@@ -77,9 +89,15 @@
 %% <li>100 entries, if the oldest version rises. The oldest version rises
 %%   at most once for each batch.</li>
 %% <li>4 entries for each key and each key range that the transaction
-%%   writes. The write of a key or of a key range adds at most 2 entries,
-%%   so the number of old entries falls with each write.</li>
+%%   writes. The write of a key adds 1 entry, and the write of a key range
+%%   adds at most 2 entries, so the number of old entries falls with each
+%%   write.</li>
 %% </ul>
+%%
+%% The Resolver removes the entries of written keys first, and then the
+%% entries of written ranges. The entries of written keys are in groups of
+%% at most 100 keys, and the Resolver removes whole groups. It can
+%% therefore remove up to 99 entries more than the limit.
 %%
 %% An entry below the oldest version that is still in the tables changes
 %% no result. A transaction with read keys and a read version below the
@@ -88,16 +106,28 @@
 %%
 %% == Tables ==
 %%
-%% `lastCommit' is an ETS table of the kind `ordered_set', with a bound as
-%% the key. A second ETS table of the kind `ordered_set' has the bounds in
-%% the order of their versions. The Resolver finds the entries below the
-%% oldest version at the start of the second table, and reads no other
-%% entry for the removal. Both tables are outside the heap of the Resolver
-%% process, so a garbage collection of the process does not copy them.
+%% The history has four ETS tables of the kind `ordered_set':
 %%
-%% A benchmark on 2026-11-23 compared this structure with a `gb_trees'
-%% tree that was rebuilt at an interval. At 100,000 writes per second, the
-%% longest batch took 0.3 ms with the tables and 89 ms with the tree.
+%% <ul>
+%% <li>`keys': the commit version of each written key.</li>
+%% <li>`key_versions': the written keys in the order of their versions.
+%%   Each row has at most 100 keys of one transaction.</li>
+%% <li>`last_commit': the commit version of each bound of the written
+%%   ranges.</li>
+%% <li>`versions': the bounds in the order of their versions.</li>
+%% </ul>
+%%
+%% The Resolver finds the entries below the oldest version at the start of
+%% `key_versions' and of `versions', and reads no other entry for the
+%% removal. A key that a later transaction wrote again has a higher version
+%% in `keys', and the removal of the earlier write does not remove it. The
+%% tables are outside the heap of the Resolver process, so a garbage
+%% collection of the process does not copy them.
+%%
+%% A benchmark on 2026-11-23 compared ETS tables with a `gb_trees' tree
+%% that was rebuilt at an interval. At 100,000 writes per second, the
+%% longest batch took 0.3 ms with the tables and 89 ms with the tree. At
+%% that time, a written key was a range with two bounds.
 %%
 %% The functions `check/3' and `check_batch/3' change the tables of the
 %% history. A caller uses the history that the last call returned.
@@ -172,6 +202,8 @@
 %% documentation.
 -define(EXPIRE_AFTER_RISE, 100).
 -define(EXPIRE_FOR_EACH_WRITE, 4).
+%% The highest number of keys in a row of the table `key_versions'.
+-define(KEYS_OF_ROW, 100).
 
 %% Planted defects for the simulation. See `resolve/4'.
 -type flags() :: #{
@@ -194,7 +226,8 @@
 }.
 
 %% A position in the order of the keys: `{Key, 0}' is the position of
-%% `Key', and `{Key, 1}' is the position directly after `Key'.
+%% `Key', and `{Key, 1}' is the position directly after `Key'. A bound of a
+%% written range is `{Key, 0}'.
 -type bound() :: {term(), 0 | 1}.
 
 %% The bounds from the first bound up to the second bound, without the
@@ -203,11 +236,18 @@
 
 -type result() :: committed | conflict | too_old.
 
-%% `last_commit' is an ETS table of the kind `ordered_set' with one row
-%% `{Bound, Version}' for each bound. `versions' is an ETS table of the
-%% kind `ordered_set' with one row `{{Version, Bound}}' for each bound
-%% with a version above 0.
+%% `keys' has one row `{Key, Version}' for each written key.
+%% `key_versions' has rows `{{Version, Number}, Keys}'. `last_commit' has
+%% one row `{Bound, Version}' for each bound of a written range. `versions'
+%% has one row `{{Version, Bound}}' for each bound with a version above 0.
 -opaque history() :: #{
+    keys := ets:table(),
+    key_versions := ets:table(),
+    %% The number of the next row of `key_versions'.
+    next_row := non_neg_integer(),
+    %% Whether `versions' can have a row. If not, no written range is in
+    %% the window, and a read does not use `last_commit'.
+    ranges := boolean(),
     last_commit := ets:table(),
     versions := ets:table(),
     oldest := integer(),
@@ -216,12 +256,16 @@
     equal_keys => boolean()
 }.
 
-%% @doc A history without a transaction. The history is two ETS tables
+%% @doc A history without a transaction. The history is four ETS tables
 %% that the calling process owns. `check/3' and `check_batch/3' change
 %% the tables. A caller uses the history that the last call returned.
 -spec new(pos_integer() | infinity) -> history().
 new(Window) ->
     #{
+        keys => ets:new(redwall_resolver_keys, [ordered_set, private]),
+        key_versions => ets:new(redwall_resolver_key_versions, [ordered_set, private]),
+        next_row => 0,
+        ranges => false,
         last_commit => ets:new(redwall_resolver_last_commit, [ordered_set, private]),
         versions => ets:new(redwall_resolver_versions, [ordered_set, private]),
         oldest => 0,
@@ -233,8 +277,7 @@ new(Window) ->
 -spec check(transaction(), version(), history()) -> {result(), history()}.
 check(Transaction, Version, History) ->
     {Result, Checked} = check_reads(Transaction, Version, History),
-    ok = record_writes(Result, Transaction, Version, Checked),
-    {Result, Checked}.
+    {Result, record_writes(Result, Transaction, Version, Checked)}.
 
 %% Removes commit versions below the MVCC window, and checks the reads
 %% of the transaction. The function does not record the writes of the
@@ -245,18 +288,18 @@ check(Transaction, Version, History) ->
 %% a transaction of the time before the reset has such a read version.
 -spec check_reads(transaction(), version(), history()) -> {result(), history()}.
 check_reads(Transaction = #{read_version := ReadVersion}, Version, History) ->
-    #{last_commit := LastCommit, versions := Versions} = History,
     #{oldest := Oldest, window := Window} = History,
-    Reads = read_intervals(Transaction),
     NewOldest = new_oldest(Version, Window, Oldest),
-    ok = expire(expire_limit(Transaction, NewOldest > Oldest), NewOldest, LastCommit, Versions),
+    Expired = expire(expire_limit(Transaction, NewOldest > Oldest), NewOldest, History),
     InWindow = NewOldest =< ReadVersion andalso ReadVersion < Version,
-    {result_of_reads(Reads, ReadVersion, InWindow, History), History#{oldest := NewOldest}}.
+    Keys = maps:get(reads, Transaction),
+    Ranges = without_empty_ranges(maps:get(read_ranges, Transaction, [])),
+    {result_of_reads(Keys, Ranges, ReadVersion, InWindow, Expired), Expired}.
 
-%% The keys and the ranges that a transaction read, as intervals of bounds.
--spec read_intervals(transaction()) -> [interval()].
-read_intervals(Transaction) ->
-    intervals(maps:get(reads, Transaction), maps:get(read_ranges, Transaction, [])).
+%% A range with `Begin >= End' has no key.
+-spec without_empty_ranges([key_range()]) -> [key_range()].
+without_empty_ranges(Ranges) ->
+    [Range || Range = {Begin, End} <- Ranges, Begin < End].
 
 %% The oldest version only rises.
 new_oldest(_Version, infinity, Oldest) ->
@@ -274,17 +317,49 @@ expire_limit(Transaction, Rises) ->
         false -> ForWrites
     end.
 
-%% Removes at most `Limit' commit versions below `Oldest', the lowest
-%% version first. `Versions' has the bounds in the order of their versions,
-%% so the function reads only the bounds that it changes.
-expire(0, _Oldest, _LastCommit, _Versions) ->
+%% Removes commit versions below `Oldest', the lowest version first: the
+%% written keys, and then the written ranges. See "Removal" in the module
+%% documentation.
+expire(Limit, Oldest, History) ->
+    #{keys := Keys, key_versions := KeyVersions, ranges := HasRanges} = History,
+    Left = expire_keys(Limit, Oldest, Keys, KeyVersions),
+    History#{oldest := Oldest, ranges := HasRanges andalso expire_ranges(Left, Oldest, History)}.
+
+%% Returns the part of the limit that is left.
+expire_keys(Limit, _Oldest, _Keys, _KeyVersions) when Limit =< 0 ->
+    0;
+expire_keys(Limit, Oldest, Keys, KeyVersions) ->
+    case ets:first_lookup(KeyVersions) of
+        {Row = {Version, _Number}, [{_Row, Written}]} when Version < Oldest ->
+            ok = delete_keys(Written, Version, Keys),
+            true = ets:delete(KeyVersions, Row),
+            expire_keys(Limit - length(Written), Oldest, Keys, KeyVersions);
+        _OldestOrAboveOrEndOfTable ->
+            Limit
+    end.
+
+%% Removes the keys that no later transaction has written.
+delete_keys([], _Version, _Keys) ->
     ok;
-expire(Limit, Oldest, LastCommit, Versions) ->
+delete_keys([Key | Rest], Version, Keys) ->
+    _ = ets:lookup_element(Keys, Key, 2, 0) =:= Version andalso ets:delete(Keys, Key),
+    delete_keys(Rest, Version, Keys).
+
+%% Returns whether a version of a written range is left.
+expire_ranges(Limit, Oldest, #{last_commit := LastCommit, versions := Versions}) ->
+    ok = expire_bounds(Limit, Oldest, LastCommit, Versions),
+    ets:info(Versions, size) > 0.
+
+%% `Versions' has the bounds in the order of their versions, so the
+%% function reads only the bounds that it changes.
+expire_bounds(0, _Oldest, _LastCommit, _Versions) ->
+    ok;
+expire_bounds(Limit, Oldest, LastCommit, Versions) ->
     case ets:first(Versions) of
         {Version, Bound} when Version < Oldest ->
             true = ets:delete(Versions, {Version, Bound}),
             ok = expire_bound(Bound, LastCommit),
-            expire(Limit - 1, Oldest, LastCommit, Versions);
+            expire_bounds(Limit - 1, Oldest, LastCommit, Versions);
         _OldestOrAboveOrEndOfTable ->
             ok
     end.
@@ -311,54 +386,110 @@ expire_bound(Bound, LastCommit) ->
     end.
 
 %% A transaction without read keys is never too old.
-result_of_reads([], _ReadVersion, _InWindow, _History) ->
+result_of_reads([], [], _ReadVersion, _InWindow, _History) ->
     committed;
-result_of_reads(_Reads, _ReadVersion, false, _History) ->
+result_of_reads(_Keys, _Ranges, _ReadVersion, false, _History) ->
     too_old;
-result_of_reads(Reads, ReadVersion, true, History = #{last_commit := LastCommit}) ->
-    EqualKeys = maps:get(equal_keys, History, true),
-    case has_write_after(Reads, ReadVersion, LastCommit, EqualKeys) of
+result_of_reads(Keys, Ranges, ReadVersion, true, History) ->
+    case
+        has_written_key(Keys, ReadVersion, History) orelse
+            has_write_in_range(Ranges, ReadVersion, History)
+    of
         true ->
             conflict;
         false ->
             committed
     end.
 
-%% Whether one of the intervals has a commit version above `ReadVersion'.
-has_write_after([], _ReadVersion, _LastCommit, _EqualKeys) ->
+%% Whether one of the keys has a commit version above `ReadVersion'.
+has_written_key([], _ReadVersion, _History) ->
     false;
-has_write_after([Interval | Rest], ReadVersion, LastCommit, EqualKeys) ->
-    max_version(Interval, LastCommit, EqualKeys) > ReadVersion orelse
-        has_write_after(Rest, ReadVersion, LastCommit, EqualKeys).
+has_written_key([Key | Rest], ReadVersion, History) ->
+    key_version(Key, History) > ReadVersion orelse
+        has_range_write_after({{Key, 0}, {Key, 1}}, ReadVersion, History) orelse
+        has_written_key(Rest, ReadVersion, History).
 
-%% The highest commit version in the interval from `Begin' to `End'. The
-%% function reads the bounds of the interval only.
-max_version({Begin, End}, LastCommit, EqualKeys) ->
-    AtBegin = version_at(Begin, LastCommit, EqualKeys),
-    max_until(ets:next(LastCommit, Begin), End, LastCommit, AtBegin).
+%% The commit version of the last write of the key `Key', or 0.
+%%
+%% The table compares two keys with `==', so the key of the row can be
+%% another term than `Key': an integer and a float with the same value are
+%% one key.
+%%
+%% With the flag `equal_keys' false, the function has the planted defect
+%% `equal_keys => false' of `resolve/4'.
+key_version(Key, #{keys := Keys, equal_keys := false}) ->
+    case ets:lookup(Keys, Key) of
+        [{Stored, Version}] when Stored =:= Key ->
+            Version;
+        _NoRowOrEqualKey ->
+            0
+    end;
+key_version(Key, #{keys := Keys}) ->
+    ets:lookup_element(Keys, Key, 2, 0).
 
-max_until(Bound, End, LastCommit, Max) when Bound =/= '$end_of_table', Bound < End ->
-    Version = ets:lookup_element(LastCommit, Bound, 2),
-    max_until(ets:next(LastCommit, Bound), End, LastCommit, max(Max, Version));
-max_until(_NoBoundInTheInterval, _End, _LastCommit, Max) ->
-    Max.
+%% Whether one of the ranges has a key with a commit version above
+%% `ReadVersion'.
+has_write_in_range([], _ReadVersion, _History) ->
+    false;
+has_write_in_range([{Begin, End} | Rest], ReadVersion, History = #{keys := Keys}) ->
+    ets:lookup_element(Keys, Begin, 2, 0) > ReadVersion orelse
+        has_key_after(ets:next_lookup(Keys, Begin), End, ReadVersion, Keys) orelse
+        has_range_write_after({{Begin, 0}, {End, 0}}, ReadVersion, History) orelse
+        has_write_in_range(Rest, ReadVersion, History).
+
+%% Whether a written key below `End', from the row of the argument on, has
+%% a commit version above `ReadVersion'.
+has_key_after({Key, [{_Key, Version}]}, End, ReadVersion, Keys) when Key < End ->
+    Version > ReadVersion orelse
+        has_key_after(ets:next_lookup(Keys, Key), End, ReadVersion, Keys);
+has_key_after(_NoKeyInTheRange, _End, _ReadVersion, _Keys) ->
+    false.
+
+%% Whether a written range has a commit version above `ReadVersion' in the
+%% interval. The function reads the bounds of the interval only.
+-spec has_range_write_after(interval(), version(), history()) -> boolean().
+has_range_write_after(_Interval, _ReadVersion, #{ranges := false}) ->
+    false;
+has_range_write_after({Begin, End}, ReadVersion, History = #{last_commit := LastCommit}) ->
+    EqualKeys = maps:get(equal_keys, History, true),
+    version_at(Begin, LastCommit, EqualKeys) > ReadVersion orelse
+        has_bound_after(ets:next_lookup(LastCommit, Begin), End, ReadVersion, LastCommit).
+
+has_bound_after({Bound, [{_Bound, Version}]}, End, ReadVersion, LastCommit) when Bound < End ->
+    Version > ReadVersion orelse
+        has_bound_after(ets:next_lookup(LastCommit, Bound), End, ReadVersion, LastCommit);
+has_bound_after(_NoBoundInTheInterval, _End, _ReadVersion, _LastCommit) ->
+    false.
 
 %% Records the writes of a transaction that the Resolver admitted.
 record_writes(committed, Transaction, Version, History) ->
+    WithKeys = record_keys(maps:get(writes, Transaction), Version, History),
+    record_ranges(without_empty_ranges(maps:get(write_ranges, Transaction, [])), Version, WithKeys);
+record_writes(_NotAdmitted, _Transaction, _Version, History) ->
+    History.
+
+record_keys([], _Version, History) ->
+    History;
+record_keys(Written, Version, History) ->
+    #{keys := Keys, key_versions := KeyVersions, next_row := Number} = History,
+    {Row, Rest} = split_row(Written, ?KEYS_OF_ROW, []),
+    true = ets:insert(Keys, [{Key, Version} || Key <- Row]),
+    true = ets:insert(KeyVersions, {{Version, Number}, Row}),
+    record_keys(Rest, Version, History#{next_row := Number + 1}).
+
+%% The first keys of the list, at most `Left', and the other keys.
+split_row([Key | Rest], Left, Row) when Left > 0 ->
+    split_row(Rest, Left - 1, [Key | Row]);
+split_row(Rest, _Left, Row) ->
+    {Row, Rest}.
+
+record_ranges([], _Version, History) ->
+    History;
+record_ranges([{Begin, End} | Rest], Version, History) ->
     #{last_commit := LastCommit, versions := Versions} = History,
     EqualKeys = maps:get(equal_keys, History, true),
-    lists:foreach(
-        fun(Interval) -> set_version(Interval, Version, LastCommit, Versions, EqualKeys) end,
-        write_intervals(Transaction)
-    );
-record_writes(_NotAdmitted, _Transaction, _Version, _History) ->
-    ok.
-
-%% The keys and the ranges that a transaction wrote, as intervals of
-%% bounds.
--spec write_intervals(transaction()) -> [interval()].
-write_intervals(Transaction) ->
-    intervals(maps:get(writes, Transaction), maps:get(write_ranges, Transaction, [])).
+    ok = set_version({{Begin, 0}, {End, 0}}, Version, LastCommit, Versions, EqualKeys),
+    record_ranges(Rest, Version, History#{ranges := true}).
 
 %% Sets the commit version of the interval from `Begin' to `End'. The
 %% version from `End' on does not change.
@@ -443,13 +574,11 @@ check_batch(Transactions, Version, History) ->
 %%   earlier transactions of its batch.</li>
 %% <li>`check_write_ranges => false': the write ranges are not
 %%   recorded.</li>
-%% <li>`equal_keys => false': the Resolver uses the row of a bound only
-%%   if the bound of the row and the bound are identical (`=:='). The
-%%   table of `lastCommit' has one row for two bounds that are equal and
-%%   not identical, for example the bounds of the keys `1' and `1.0'.
-%%   With the flag, the Resolver reads the version of the bound below
-%%   such a row in the place of the version of the row. A read of the
-%%   key `1.0' then has no conflict with a write of the key `1'.</li>
+%% <li>`equal_keys => false': the Resolver uses the row of a key or of a
+%%   bound only if the key of the row and the key are identical (`=:=').
+%%   A table has one row for two keys that are equal and not identical, for
+%%   example `1' and `1.0'. With the flag, a read of the key `1.0' has no
+%%   conflict with a write of the key `1'.</li>
 %% </ul>
 -spec resolve([transaction()], version(), history(), flags()) -> {[result()], history()}.
 resolve(Transactions, Version, History, Flags) ->
@@ -515,10 +644,3 @@ result_before_batch(Transaction, Version, History) ->
 
 without_reads(Transaction) ->
     Transaction#{reads := [], read_ranges => []}.
-
-%% The keys and the ranges of a transaction as intervals of bounds. A range
-%% without a key gives no interval.
--spec intervals([term()], [key_range()]) -> [interval()].
-intervals(Keys, Ranges) ->
-    [{{Key, 0}, {Key, 1}} || Key <- Keys] ++
-        [{{Begin, 0}, {End, 0}} || {Begin, End} <- Ranges, Begin < End].

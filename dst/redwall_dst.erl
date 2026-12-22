@@ -436,7 +436,7 @@
 %%   the rows of the range reads with a key in another form than the form
 %%   of the client.</li>
 %% <li>The planted defect `no_equal_keys': the Resolver uses the row of a
-%%   bound only if the bound of the row and the bound are identical
+%%   key or of a bound only if the key of the row and the key are identical
 %%   (`equal_keys => false' of `redwall_resolver:resolve/4'). A read of
 %%   one form of a key then has no conflict with a write of the other
 %%   form. `no_conflict' finds the defect in a run with mixed keys. A run

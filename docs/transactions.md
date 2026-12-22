@@ -138,20 +138,30 @@ the range.
   version.
 - The Resolver handles the commit versions in their order. A request that
   arrives before the request with the previous version waits.
-- The commit versions of the key ranges are in an ETS table of the kind
-  `ordered_set`, with the bound of a range as the key. A second ETS table
-  of the kind `ordered_set` has the bounds in the order of their
-  versions. The Resolver removes versions below the MVCC window for
-  each transaction, and reads only the entries that it removes. A
-  benchmark on 2026-11-23 compared this structure with two structures
-  of `gb_trees`. With the ETS tables, the Resolver had no garbage
-  collection of 2 ms or more, and the p99.9 of a batch was 174 us
-  against about 6 ms.
+- The Resolver keeps the written keys and the written ranges in different
+  ETS tables of the kind `ordered_set`. The table of the written keys has
+  one row for each key, with its commit version. The table of the written
+  ranges has the bounds of the ranges, with the commit version from each
+  bound to the next bound. A read has a conflict if one of the two tables
+  has a version above the read version for a key of the read.
+- Two further ETS tables have the keys and the bounds in the order of
+  their versions. The Resolver removes versions below the MVCC window for
+  each transaction, and reads only the entries that it removes.
+- A benchmark on 2026-11-23 compared ETS tables with two structures of
+  `gb_trees`. With the ETS tables, the Resolver had no garbage collection
+  of 2 ms or more, and the p99.9 of a batch was 174 us against about
+  6 ms. At that time, a written key was a range with two bounds.
+- A benchmark on 2026-12-22 compared the table of the written keys with
+  the earlier structure, with 256 clients that wrote 10 keys in each
+  transaction and a full MVCC window. The mean of two runs rose from
+  12,262 to 26,356 transactions per second.
 - The Resolver removes at most 100 entries for each batch, and at most 4
   more for each key and each key range that a transaction writes. An
   entry below the MVCC window that is still in the tables changes no
   result. Without the limit, the first commit after a time without a
-  commit removes every entry. In a benchmark on 2026-12-22, 256 clients
+  commit removes every entry. The Resolver removes the written keys in
+  groups of at most 100, so it can remove up to 99 entries more than the
+  limit. In a benchmark on 2026-12-22, 256 clients
   wrote 10 keys in each transaction for 6 seconds, and no client
   committed in the next 6 seconds. The longest conflict check of a batch
   after that time was 1,196 ms without the limit and 0.35 ms with it.

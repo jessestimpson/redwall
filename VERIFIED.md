@@ -180,7 +180,7 @@ MVCC window of 3 versions and a `MaxStep` of 2.
 |---|---|---|---|
 | `T1` | `NoConflict`. No committed transaction read a key that another committed transaction wrote between the read version and the commit version of the first one, or at that commit version and earlier in the batch. | `TLC` | 2 epochs, 11 versions and `Gap` 3. 3 epochs, 15 versions and `Gap` 3. 2 epochs, 10 versions and `Gap` 2. |
 | `T2` | `BlindWritesCommit`. A transaction without read keys is never rejected. | `TLC` | The same. |
-| `T3` | The ordered set of bounds of `redwall_resolver` gives the same decisions as one version for each key. | `UNIT` | 3,000 random transactions over 6 keys. |
+| `T3` | The tables of `redwall_resolver`, with the written keys and the bounds of the written ranges, give the same decisions as one version for each key. | `UNIT` | 3,000 random transactions over 6 keys. |
 
 ### Watches: the model
 
@@ -592,7 +592,8 @@ Entries without a planted defect that is specific to them:
 - `Ack` in `Recovery.tla` joins the report to the Sequencer and the answer
   to the client in one step.
 - `Resolver.tla` has a key range as a set of keys. `T3` compares the
-  ordered set of bounds of the code with one version for each key.
+  tables of the code, with the written keys and the bounds of the written
+  ranges, with one version for each key.
 - In the simulation, a read that returns no value is accepted when a
   transaction without a known result cleared the key at any version.
 - 63 of the 73 simulation tests replace the peace cluster with one
@@ -610,7 +611,7 @@ Entries without a planted defect that is specific to them:
 | `UNIT` | `make test` | 40 seconds | Yes, on each push | |
 | `SIM` | `make dst` | about 10 minutes | Yes, on each push | |
 | `TRACE` | `make trace`. The command needs Java. | 17 minutes | No | 2026-12-21: 20 tests passed in 16 min 43 s, with peace at commit `2cdddf0`. |
-| `PORC` | `make porcupine`. The command needs Go. | 3 to 7 minutes | No | 2026-12-19: 17 tests passed in 3 min 49 s, with peace at commit `2cdddf0`. |
+| `PORC` | `make porcupine`. The command needs Go. | 3 to 7 minutes | No | 2026-12-22: 17 tests passed in 4 min 31 s, with peace at commit `e1a1e4f`. |
 | `TLC`, quick configs | `make tlc` | about 10 minutes | Yes, on each change in `formal/` | 2026-12-21: the 13 configs that must pass passed, and the 19 configs with a planted bug and the 26 reachability configs each produced a violation, in 9 min 27 s. |
 | `TLC`, Recovery with 3 epochs | `make tlc-long` | about 4 hours | On a manual start | Commit `1b56582` of 2026-11-22. `Recovery.tla` has changed only in comments since that commit. |
 

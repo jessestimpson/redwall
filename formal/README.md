@@ -95,9 +95,9 @@ The model assumes that a recovery keeps every record. It does not contain
 LogServers, the StorageServer or more than one Resolver in an epoch.
 
 A read range and a write range of redwall are sets of keys in the model.
-The model does not have the ordered set of bounds that
-`redwall_resolver` keeps. A unit test compares that set of bounds with one
-version for each key, for 3,000 random transactions.
+The model does not have the tables of `redwall_resolver`, which keep the
+written keys and the bounds of the written ranges. A unit test compares
+the tables with one version for each key, for 3,000 random transactions.
 
 ## Contents of Watch.tla
 

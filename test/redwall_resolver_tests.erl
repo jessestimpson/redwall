@@ -214,36 +214,75 @@ resolve_equal_keys_test() ->
     ?assertEqual([conflict, conflict, conflict], Run(#{})),
     ?assertEqual([committed, conflict, conflict], Run(#{equal_keys => false})).
 
-%% The Resolver removes the versions below the oldest version. A removed
-%% version becomes 0, and a bound with the version 0 after a bound with
-%% the version 0, or after no bound, is removed.
-expire_test() ->
-    Empty = #{read_version => 0, reads => [], writes => []},
-    Rows = fun(History, Table) -> ets:tab2list(maps:get(Table, History)) end,
+rows(History, Table) ->
+    ets:tab2list(maps:get(Table, History)).
+
+%% The Resolver removes the versions of written ranges below the oldest
+%% version. A removed version becomes 0, and a bound with the version 0
+%% after a bound with the version 0, or after no bound, is removed.
+expire_range_test() ->
+    Empty = txn(0, [], []),
     H0 = redwall_resolver:new(80),
     {committed, H1} = redwall_resolver:check(txn(0, [], [], [], [{b, f}]), 10, H0),
-    {committed, H2} = redwall_resolver:check(txn(0, [], [d]), 20, H1),
-    ?assertEqual([{{b, 0}, 10}, {{d, 0}, 20}, {{d, 1}, 10}, {{f, 0}, 0}], Rows(H2, last_commit)),
-    ?assertEqual([{{10, {b, 0}}}, {{10, {d, 1}}}, {{20, {d, 0}}}], Rows(H2, versions)),
-    %% The oldest version is 15. The bound of `b' has no bound before it
-    %% and is removed. The bound after `d' ends the version 20, so it
-    %% stays with the version 0, and the bound of `f' after it is removed.
+    {committed, H2} = redwall_resolver:check(txn(0, [], [], [], [{d, e}]), 20, H1),
+    ?assertEqual([{{b, 0}, 10}, {{d, 0}, 20}, {{e, 0}, 10}, {{f, 0}, 0}], rows(H2, last_commit)),
+    ?assertEqual([{{10, {b, 0}}}, {{10, {e, 0}}}, {{20, {d, 0}}}], rows(H2, versions)),
+    %% The oldest version is 15. The bound `b' has no bound before it and
+    %% is removed. The bound `e' ends the version 20, so it stays with the
+    %% version 0, and the bound `f' after it is removed.
     {committed, H3} = redwall_resolver:check(Empty, 95, H2),
-    ?assertEqual([{{d, 0}, 20}, {{d, 1}, 0}], Rows(H3, last_commit)),
-    ?assertEqual([{{20, {d, 0}}}], Rows(H3, versions)),
+    ?assertEqual([{{d, 0}, 20}, {{e, 0}, 0}], rows(H3, last_commit)),
+    ?assertEqual([{{20, {d, 0}}}], rows(H3, versions)),
     ?assertMatch({committed, _}, redwall_resolver:check(txn(16, [b, c, e], []), 96, H3)),
     ?assertMatch({conflict, _}, redwall_resolver:check(txn(19, [d], []), 96, H3)),
     ?assertMatch({committed, _}, redwall_resolver:check(txn(20, [d], []), 96, H3)),
     ?assertMatch({too_old, _}, redwall_resolver:check(txn(15, [d], []), 96, H3)),
     %% The oldest version is 21. Both tables are empty.
     {committed, H4} = redwall_resolver:check(Empty, 101, H3),
-    ?assertEqual([], Rows(H4, last_commit)),
-    ?assertEqual([], Rows(H4, versions)).
+    ?assertEqual([], rows(H4, last_commit)),
+    ?assertEqual([], rows(H4, versions)),
+    %% A range that is written after the tables were empty gives a
+    %% conflict.
+    {committed, H5} = redwall_resolver:check(txn(0, [], [], [], [{b, f}]), 102, H4),
+    ?assertMatch({conflict, _}, redwall_resolver:check(txn(101, [c], []), 103, H5)).
+
+%% The Resolver removes a written key when its last write is below the
+%% oldest version. The removal of an earlier write keeps the key.
+expire_key_test() ->
+    Empty = txn(0, [], []),
+    H0 = redwall_resolver:new(80),
+    {committed, H1} = redwall_resolver:check(txn(0, [], [a, b]), 10, H0),
+    {committed, H2} = redwall_resolver:check(txn(0, [], [b, c]), 20, H1),
+    ?assertEqual([{a, 10}, {b, 20}, {c, 20}], rows(H2, keys)),
+    {committed, H3} = redwall_resolver:check(Empty, 95, H2),
+    ?assertEqual([{b, 20}, {c, 20}], rows(H3, keys)),
+    ?assertMatch([{{20, _}, _}], rows(H3, key_versions)),
+    ?assertMatch({conflict, _}, redwall_resolver:check(txn(19, [b], []), 96, H3)),
+    {committed, H4} = redwall_resolver:check(Empty, 101, H3),
+    ?assertEqual([], rows(H4, keys)),
+    ?assertEqual([], rows(H4, key_versions)).
+
+%% The tables agree: `versions' has one row for each bound with a version
+%% above 0, and `key_versions' has the last write of each key.
+assert_tables(History) ->
+    ?assertEqual(
+        lists:sort([{{V, Bound}} || {Bound, V} <- rows(History, last_commit), V > 0]),
+        rows(History, versions)
+    ),
+    Writes = [{Key, V} || {{V, _Number}, Written} <- rows(History, key_versions), Key <- Written],
+    Last = lists:foldl(fun({Key, V}, Acc) -> Acc#{Key => V} end, #{}, Writes),
+    ?assertEqual(lists:sort(maps:to_list(Last)), rows(History, keys)).
+
+%% The versions above 0 of the written keys, of their queue and of the
+%% bounds.
+versions(History) ->
+    [V || {_Key, V} <- rows(History, keys)] ++
+        [V || {{V, _Number}, _Keys} <- rows(History, key_versions)] ++
+        [V || {_Bound, V} <- rows(History, last_commit), V > 0].
 
 %% `random_test/0' with an MVCC window of 8 versions. The model keeps the
 %% last version of each key and removes nothing. The tables of the
-%% Resolver stay small, and the table of the versions has one row for each
-%% bound with a version above 0.
+%% Resolver stay small and agree.
 random_window_test() ->
     Keys = [1, 2, 3, 4, 5, 6],
     Window = 8,
@@ -263,14 +302,11 @@ random_window_test() ->
                 end,
             {Result, History1} = redwall_resolver:check(Txn, Version, History),
             ?assertEqual(Expected, Result, {Version, Txn, Model}),
-            Bounds = ets:tab2list(maps:get(last_commit, History1)),
-            ?assert(length(Bounds) =< 13, Bounds),
-            ?assertEqual(
-                lists:sort([{{V, Bound}} || {Bound, V} <- Bounds, V > 0]),
-                ets:tab2list(maps:get(versions, History1))
-            ),
+            ?assert(length(rows(History1, last_commit)) =< 7),
+            ?assert(length(rows(History1, keys)) =< 6),
+            assert_tables(History1),
             %% No version is below the oldest version.
-            ?assertEqual([], [Bound || {Bound, V} <- Bounds, V > 0, V < Version - Window]),
+            ?assertEqual([], [V || V <- versions(History1), V < Version - Window]),
             Model1 =
                 case Result of
                     committed -> lists:foldl(fun(K, M) -> M#{K => Version} end, Model, Written);
@@ -289,39 +325,55 @@ random_window_test() ->
 %% conflict.
 expire_limit_test() ->
     Empty = txn(0, [], []),
-    Size = fun(History) -> ets:info(maps:get(versions, History), size) end,
+    Size = fun(History, Table) -> ets:info(maps:get(Table, History), size) end,
     H0 = redwall_resolver:new(80),
-    {committed, H1} = redwall_resolver:check(txn(0, [], lists:seq(1, 1000)), 10, H0),
-    ?assertEqual(1000, Size(H1)),
+    %% Each transaction writes one key and one range.
+    Writes = [txn(0, [], [], [K], [{{r, K}, {r, K, 1}}]) || K <- lists:seq(1, 500)],
+    {_, H1} = redwall_resolver:check_batch(Writes, 10, H0),
+    ?assertEqual({500, 500}, {Size(H1, keys), Size(H1, versions)}),
     {committed, H2} = redwall_resolver:check(Empty, 1000, H1),
-    ?assertEqual(900, Size(H2)),
+    ?assertEqual({400, 500}, {Size(H2, keys), Size(H2, versions)}),
     %% The oldest version does not rise in the same batch.
     {committed, H3} = redwall_resolver:check(Empty, 1000, H2),
-    ?assertEqual(900, Size(H3)),
-    %% 2 keys and 1 range are 3 writes, which remove 12 entries and add 3.
+    ?assertEqual({400, 500}, {Size(H3, keys), Size(H3, versions)}),
+    %% 2 keys and 1 range are 3 writes, which remove 12 entries.
     {committed, H4} = redwall_resolver:check(txn(0, [], [], [a, b], [{c, d}]), 1000, H3),
-    ?assertEqual(891, Size(H4)),
-    %% The key 1000 still has an entry with the version 10.
-    ?assertMatch([_], ets:lookup(maps:get(last_commit, H4), {1000, 0})),
-    {committed, H5} = redwall_resolver:check(txn(920, [1000], [{1, 1001}], [], []), 1000, H4),
-    {too_old, H6} = redwall_resolver:check(txn(919, [1000], []), 1000, H5),
+    ?assertEqual({390, 501}, {Size(H4, keys), Size(H4, versions)}),
+    %% The key 500 still has the version 10.
+    ?assertMatch([{500, 10}], ets:lookup(maps:get(keys, H4), 500)),
+    {committed, H5} = redwall_resolver:check(txn(920, [500], [{1, 501}, {{r, 0}, {r, 501}}], [], []), 1000, H4),
+    {too_old, H6} = redwall_resolver:check(txn(919, [500], []), 1000, H5),
     {conflict, H7} = redwall_resolver:check(txn(999, [a], []), 1000, H6),
-    %% Later batches without a write remove the other entries.
-    H8 = lists:foldl(
-        fun(Version, History) -> element(2, redwall_resolver:check(Empty, Version, History)) end,
-        H7,
-        lists:seq(1001, 1020)
-    ),
-    ?assertEqual(3, Size(H8)).
+    {conflict, H8} = redwall_resolver:check(txn(999, [c], []), 1000, H7),
+    %% The limit counts the keys and the ranges together: 388 old keys,
+    %% and then 12 of the 500 old ranges.
+    Later = fun(Version, History) -> element(2, redwall_resolver:check(Empty, Version, History)) end,
+    H9 = lists:foldl(Later, H8, lists:seq(1001, 1004)),
+    ?assertEqual({2, 489}, {Size(H9, keys), Size(H9, versions)}),
+    H10 = lists:foldl(Later, H9, lists:seq(1005, 1010)),
+    ?assertEqual({2, 1}, {Size(H10, keys), Size(H10, versions)}).
+
+%% The keys of one large transaction are in rows of 100 keys, which the
+%% Resolver removes one at a time.
+expire_large_transaction_test() ->
+    H0 = redwall_resolver:new(80),
+    {committed, H1} = redwall_resolver:check(txn(0, [], lists:seq(1, 1050)), 10, H0),
+    ?assertEqual(11, length(rows(H1, key_versions))),
+    ?assertEqual(1050, length(rows(H1, keys))),
+    {committed, H2} = redwall_resolver:check(txn(0, [], []), 1000, H1),
+    ?assertEqual(950, length(rows(H2, keys))),
+    assert_tables(H2).
 
 %% `random_window_test/0' while old entries wait for their removal, for 50
 %% histories with 40 transactions each. Each history starts with 5,000
-%% keys between the keys of the model, all below the window.
+%% keys and 1,248 ranges between the keys of the model, all below the
+%% window.
 random_backlog_test() ->
     Keys = [1, 2, 3, 4, 5, 6],
     Window = 8,
     Old = [{K, N} || K <- Keys, N <- lists:seq(1, 833)],
     OldKeys = [K + N / 1000 || {K, N} <- Old] ++ Keys,
+    OldRanges = [{K + N / 1000, K + (N + 0.5) / 1000} || {K, N} <- Old, N rem 4 =:= 0],
     Step = fun(Version, {Rand1, History, Model, Seen}) ->
         {[RV, K1, K2, K3, K4, K5, K6], Rand2} = lists:mapfoldl(fun(N, R) -> rand:uniform_s(N, R) end, Rand1, [12, 7, 7, 7, 7, 6, 6]),
         ReadVersion = Version - RV,
@@ -338,12 +390,8 @@ random_backlog_test() ->
             end,
         {Result, History1} = redwall_resolver:check(Txn, Version, History),
         ?assertEqual(Expected, Result, {Version, Txn, Model}),
-        Bounds = ets:tab2list(maps:get(last_commit, History1)),
-        ?assertEqual(
-            lists:sort([{{V, Bound}} || {Bound, V} <- Bounds, V > 0]),
-            ets:tab2list(maps:get(versions, History1))
-        ),
-        Waits = lists:any(fun({_Bound, V}) -> V > 0 andalso V < Version - Window end, Bounds),
+        assert_tables(History1),
+        Waits = lists:any(fun(V) -> V < Version - Window end, versions(History1)),
         Model1 =
             case Result of
                 committed -> lists:foldl(fun(K, M) -> M#{K => Version} end, Model, Written);
@@ -353,9 +401,9 @@ random_backlog_test() ->
     end,
     {_, Counts} = lists:foldl(
         fun(_Round, {Rand, Seen}) ->
-            {committed, H} = redwall_resolver:check(txn(0, [], OldKeys), 1, redwall_resolver:new(Window)),
+            {committed, H} = redwall_resolver:check(txn(0, [], [], OldKeys, OldRanges), 1, redwall_resolver:new(Window)),
             {Rand1, H1, _, Seen1} = lists:foldl(Step, {Rand, H, #{}, Seen}, lists:seq(100, 139)),
-            [true = ets:delete(maps:get(Table, H1)) || Table <- [last_commit, versions]],
+            [true = ets:delete(maps:get(Table, H1)) || Table <- [keys, key_versions, last_commit, versions]],
             {Rand1, Seen1}
         end,
         {rand:seed_s(exsss, {7, 8, 9}), #{}},
