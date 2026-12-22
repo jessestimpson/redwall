@@ -1,8 +1,6 @@
 # Limit of the commit rate
 
-Status: the design is of 2026-12-22. The measurement of the lag is in
-redwall (steps 1 and 2 of "Steps of the work"). The limit is not: redwall
-does not delay a commit yet.
+Status: redwall has this limit. The design is of 2026-12-22.
 
 This document describes a limit for the rate of the commits. The Proxy
 delays commits when a StorageServer applies records more slowly than the
@@ -63,11 +61,12 @@ client, and a higher capacity of the StorageServer.
 3. The sampler sends the answers to the process of the epoch.
 4. The process of the epoch computes the queue and the capacity of each
    StorageServer, and then the rate.
-5. The Proxy closes a batch only when the rate permits it.
+5. The Proxy admits a transaction to a batch only when the rate permits
+   it.
 
-The rules of step 4 are functions of the module
-[redwall_rate](../src/redwall_rate.erl), without a process, and the rules
-of step 5 will be. `redwall_sequencer` and `redwall_resolver` have the same
+The rules of step 4 and the credit of step 5 are functions of the module
+[redwall_rate](../src/redwall_rate.erl), without a process. The queue of
+step 5 is in [redwall_epoch](../src/redwall_epoch.erl). `redwall_sequencer` and `redwall_resolver` have the same
 structure. The sampler is [redwall_sampler](../src/redwall_sampler.erl).
 
 ### Measurement
@@ -123,8 +122,8 @@ Factor = (Target + Spring - Lag) / Spring
 | 290 ms or more | 0.1, the lowest value | 0.1 times the capacity |
 
 The rate of the cluster is the lowest rate of the counted StorageServers.
-The rate is never below 1,000 mutations per second, so the commits
-continue and the process can observe progress.
+The rate is never below `rate_lowest`, 1,000 mutations per second, so the
+commits continue and the process can observe progress.
 
 ### Counted StorageServers
 
@@ -155,25 +154,36 @@ The Proxy has a credit in mutations.
 
 1. The credit grows with the rate. Its highest value is the work of
    100 ms.
-2. The Proxy closes a batch only when the credit is above 0. The other
-   conditions of a batch do not change.
-3. The Proxy subtracts the work of the batch from the credit. The credit
-   can become negative, so a transaction with more mutations than the
-   highest credit can commit.
-4. If the credit is 0 or less, the Proxy starts a timer for the time at
-   which the credit is above 0.
+2. The Proxy admits a transaction to the open batch when no other
+   transaction waits and the credit is above 0. Without a limit, it admits
+   each transaction at its arrival.
+3. The Proxy subtracts the work of an admitted transaction from the
+   credit. The credit can become negative, so a transaction with more
+   mutations than the highest credit can commit.
+4. If the credit is 0 or less, the transaction waits. The Proxy starts a
+   timer for the time at which the credit is above 0, and then admits the
+   waiting transactions in the order of their arrival.
+5. The Proxy returns the work of a transaction with a conflict to the
+   credit, because no StorageServer applies it.
 
-Transactions that arrive in the meantime wait in their order. A batch
-still has at most `batch_max` transactions.
+The rules of a batch do not change. The Proxy applies them to the admitted
+transactions. A batch still has at most `batch_max` transactions.
 
 The wait has a limit of 1,000 ms. The Proxy computes the wait of a new
 transaction from the waiting work and the rate. If the wait is above the
-limit, the Proxy answers `{error, process_behind}` at once. The
-transaction has no commit version, so it is not committed. The client
-raises the error 1037 (`process_behind`). `redwall:on_error/2` already
-accepts this error, and runs the transaction again after a backoff.
+limit, the Proxy answers `{error, process_behind}` at once. The rate can
+fall while a transaction waits. The Proxy therefore also gives this answer
+to a transaction that has waited for two times the limit.
 
-The limit of 1,000 ms is below these two times:
+A transaction with this answer has no commit version, so it is not
+committed. The client raises the error 1037 (`process_behind`).
+`redwall:on_error/2` accepts this error, and runs the transaction again
+after a backoff.
+
+When the process of the epoch stops, it gives the same answer to the
+transactions that wait for the credit.
+
+Two times the limit is below these two times:
 
 - the 5 s of the MVCC window, so the wait alone does not make a read
   version too old
@@ -181,11 +191,20 @@ The limit of 1,000 ms is below these two times:
 
 ### Status
 
-`redwall_epoch:info/1` returns the rate, the number of waiting
-transactions, the number of rejected transactions, and the lag and the
-capacity of each StorageServer. `redwall_status:status/1` reports the
-problem `commit_rate_limited` with the StorageServer that has the lowest
-rate.
+`redwall_epoch:info/1` has these values:
+
+| Key | Value |
+|---|---|
+| `rate` of `rate` | The rate in mutations per second, or `infinity` |
+| `slowest` of `rate` | The StorageServer with the lowest rate, or `undefined` without a limit |
+| `delayed` of `rate` | The number of transactions that wait now |
+| `rejected` of `rate` | The number of transactions that the limit rejected |
+| `storages` of `rate` | The state, the queue, the age, the capacity and the lag of each StorageServer |
+| `delayed`, `delay_us` and `delay_max_us` of `stats` | The number of transactions that waited, the sum of their waits and the longest wait |
+
+`redwall_status:status/1` reports the problem `{commit_rate_limited, Node}`
+with the node of the slowest StorageServer. The cluster is then not
+`healthy`.
 
 ### Options
 
@@ -195,7 +214,11 @@ rate.
 | `rate_target_ms` | 200 | The target lag |
 | `rate_spring_ms` | 100 | The range of the lag in which the rate changes |
 | `rate_sample_ms` | 100 | The time between two samples |
-| `rate_max_wait_ms` | 1,000 | The highest wait of a transaction |
+| `rate_max_wait_ms` | 1,000 | The highest estimated wait of a new transaction |
+| `rate_lowest` | 1,000 | The lowest rate, in mutations per second |
+
+The options are options of the process of an epoch. A ClusterController
+gives them to the process with its option `proxy`.
 
 ## Failures
 
@@ -218,7 +241,7 @@ The source is the branch `release-7.3` of FoundationDB:
 | Subject | FoundationDB | This design |
 |---|---|---|
 | Place of the rule | The Ratekeeper, a role of its own | The process of an epoch |
-| Place of the delay | The GrvProxy delays requests for a read version | The Proxy delays batches |
+| Place of the delay | The GrvProxy delays requests for a read version | The Proxy delays transactions before their batch |
 | Unit of the queue | Bytes, with a target and a spring | Time, with a target and a spring |
 | Slow StorageServers | The Ratekeeper ignores the slowest zones, up to a limit | Every counted StorageServer limits the rate |
 | Full queue | The GrvProxy rejects the request with an error | The Proxy rejects the commit with an error |
@@ -293,33 +316,48 @@ versions rise by 1,000 per millisecond. Each run had 256 clients and 13.7 s.
 With 1 key, the process measured no capacity, because the queue was empty
 at some time of each interval. The rate was therefore `infinity`.
 
+## Results of the limit
+
+A benchmark on 2026-12-22 had 256 clients, and all Erlang nodes ran on one
+computer. The first row had 15 s without the limit
+(`rate_limit => false`), and the second row had 60 s with it. Each
+transaction set 10 keys.
+
+| Limit | Highest lag | Mean lag after 10 s | Committed transactions per second after 10 s |
+|---|---|---|---|
+| No | 5,595 ms, and growing | 4,487 ms | 34,171 |
+| Yes | 311 ms | 196 ms | 20,570 to 22,459 |
+
+With the limit, a transaction waited for 9.6 ms on average and for 23 ms
+at most, and the Proxy rejected no transaction. Without the limit, the
+StorageServer applied 20,100 transactions per second after its window was
+full, in a benchmark of the same day.
+
+With 1 key in each transaction, the process had no limit. The mean of 3
+runs of 8 s was 118,300 transactions per second with the option, and
+117,200 without it. The runs differed by up to 9%.
+
 ## Verification
 
 | Check | Content |
 |---|---|
-| Unit tests of `redwall_rate` | The queue from a version, the capacity with an empty queue, each row of the tables "Rate" and "Counted StorageServers", and the credit with a large transaction |
-| Unit tests of `redwall_epoch` | The order of waiting transactions, `batch_max`, a rejected transaction that is not in the log, and an epoch without StorageServers |
-| Simulation | Runs with a low target and a slow StorageServer. The present invariants must hold. A new check at the end of a run: every waiting transaction has an answer |
-| Planted defects | A rejected transaction that the Proxy commits, and a waiting transaction that the Proxy loses |
+| Unit tests of `redwall_rate` | The queue from a version, the capacity with an empty queue, each row of the tables "Rate" and "Counted StorageServers", and the credit |
+| Unit tests of `redwall_epoch` | The order of waiting transactions, `batch_max`, a rejected transaction that is not in the log, the end of the limit, and the stop of the process |
+| Simulation | Runs with slow StorageServers, a low target and a low rate. The invariants of every run hold. No LogServer has a write of a rejected transaction, and a Proxy that runs answers each commit |
+| Planted defects | `rate_commit`: the Proxy commits a rejected transaction. `rate_lose`: the Proxy loses a waiting transaction |
 | Porcupine | Histories with `process_behind`, which the checker treats as not committed |
 | TLA+ models | No change. The limit delays the action `Assign` and adds no state of the models |
 
-Conditions for the benchmark:
+"Runs with a limit of the commit rate" in
+[verification.md](verification.md) has the results.
 
-- With 256 clients and 10 keys, the lag stays below 1 s for 60 s.
-- In the same run, the Proxy admits at least 90% of the work that the
-  StorageServer applies without the limit after the window is full.
-- With 256 clients and 1 key, the throughput falls by at most 3%.
+The benchmark had these conditions:
 
-## Steps of the work
-
-1. Add `redwall_rate` with its unit tests.
-2. Add the sampler and the values of `redwall_epoch:info/1`, without a
-   limit. Compare the computed lag with the measured lag in the
-   benchmark.
-3. Add the admission, the error `process_behind` and the simulation runs.
-4. Add the status, and update `docs/transactions.md`,
-   `docs/limitations.md` and `VERIFIED.md`.
+| Condition | Result |
+|---|---|
+| With 256 clients and 10 keys, the lag stays below 1 s for 60 s | Met: at most 311 ms |
+| In the same run, the Proxy admits at least 90% of the work that the StorageServer applies without the limit after the window is full | Met: at least 20,570 transactions per second, against 20,100 |
+| With 256 clients and 1 key, the throughput falls by at most 3% | No decrease of the mean. The difference between two runs is larger than 3% |
 
 ## Limitations
 

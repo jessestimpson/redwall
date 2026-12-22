@@ -444,6 +444,36 @@
 %%   so no invariant finds the defect in such a run.</li>
 %% </ul>
 %%
+%% == Runs with a limit of the commit rate ==
+%%
+%% With the config `rate => true', the lag of the StorageServers limits the
+%% commits (`docs/commit-rate.md'):
+%%
+%% <ul>
+%% <li>Each StorageServer has the storage engine `redwall_dst_slow_engine',
+%%   which waits for 40 ms before it writes a record.</li>
+%% <li>The process of an epoch has the list of the StorageServers of the
+%%   run, a target of 60 ms, a sample every 20 ms, a lowest rate of 10
+%%   mutations per second, and a highest wait of 300 ms.</li>
+%% <li>7 operations in 10 are `{write, R}': a client writes 1 or 2 keys
+%%   without a read.</li>
+%% </ul>
+%%
+%% The invariants of these runs:
+%%
+%% <ul>
+%% <li>`rejected_not_in_log' - no record of a LogServer that runs has a
+%%   write of a transaction that the Proxy rejected, for any reason.</li>
+%% <li>`commit_answered' - in a run without faults, a Proxy that runs
+%%   answers each commit within the time limit of the client, 5,000
+%%   ms.</li>
+%% </ul>
+%%
+%% The planted defects are `rate_commit', with which the Proxy commits a
+%% transaction that it rejected, and `rate_lose', with which the Proxy
+%% loses a waiting transaction. The statistic `delayed' counts the
+%% transactions that waited, and `process_behind' the rejected ones.
+%%
 %% == Workload ==
 %%
 %% <ul>
@@ -778,6 +808,8 @@
 %% <li>`no_copy_rows' - a StorageServer that copies from another
 %%   StorageServer stores no row of the copy. It then has the version of
 %%   the copy without its data.</li>
+%% <li>`rate_commit' and `rate_lose' - see "Runs with a limit of the commit
+%%   rate".</li>
 %% <li>`row_before_history' - the storage engine `ets' changes the row of
 %%   a key before it stores the older version of the key. A direct read
 %%   between the two writes does not find the older version. A run finds
@@ -952,6 +984,7 @@ sentences(Config) ->
         flag(Config, faults, true, <<"Faults: LogServer, Sequencer, Proxy, Resolver and StorageServer kills, partitions.">>),
         flag(Config, controller, false, <<"ClusterControllers recruit the roles of each epoch.">>),
         flag(Config, pop, false, <<"LogServers discard records that every StorageServer has stored.">>),
+        flag(Config, rate, false, <<"The StorageServers are slow, and their lag limits the commits.">>),
         flag(Config, watches, false, <<"Clients set watches on keys.">>),
         case maps:get(cstate, Config, local) of
             peace -> <<"The coordinated state is a peace cluster of 3 servers.">>;
@@ -981,6 +1014,8 @@ describe_op(recover) ->
     <<"Recover: start a new epoch and recruit 3 LogServers">>;
 describe_op({transaction, _R1, _R2}) ->
     <<"New client runs a transaction: get a read version, read, commit">>;
+describe_op({write, _R}) ->
+    <<"New client writes 1 or 2 keys without a read, and commits">>;
 describe_op({conflict, _R}) ->
     <<"2 clients start at the same time. Each reads key k1 and writes key k1">>;
 describe_op({watch, _R1, _R2}) ->
@@ -1034,6 +1069,12 @@ init(Seed, Config) ->
     Tab = ets:new(redwall_dst, [public, ordered_set]),
     %% Whether the LogServers discard records. See "Runs with the pop".
     _ = maps:get(pop, Config, false) andalso ets:insert(Tab, {pop, true}),
+    %% Whether the lag of the StorageServers limits the commits. See "Runs
+    %% with a limit of the commit rate".
+    _ = maps:get(rate, Config, false) andalso begin
+        {module, _} = code:ensure_loaded(redwall_dst_slow_engine),
+        ets:insert(Tab, {rate, case maps:get(faults, Config, true) of false -> calm; _ -> faults end})
+    end,
     %% Whether the workload has watches: `false', `true' or `live'. See
     %% "Runs with watches".
     Watches = maps:get(watches, Config, false),
@@ -1122,6 +1163,7 @@ init(Seed, Config) ->
         window => Window,
         faults => maps:get(faults, Config, true),
         watches => Watches,
+        rate => maps:get(rate, Config, false),
         watch_clears => WatchClears,
         late_watches => Late,
         sessions => Sessions,
@@ -1204,6 +1246,11 @@ start_storage(Tab, CState, {Mode, Window}, {Slot, N}, Generation) ->
             end
         end,
         poll_ms => 100,
+        engine =>
+            case ets:member(Tab, rate) of
+                true -> redwall_dst_slow_engine;
+                false -> ets
+            end,
         mvcc_window => Window,
         rollback => Mode =/= no_rollback,
         check_window => Mode =/= no_window_check,
@@ -1252,7 +1299,7 @@ generate(#{n := 0}, Rand) ->
 %% `conflict_r/0'.
 generate(#{workload := conflict}, Rand) ->
     {{conflict, conflict_r()}, Rand};
-generate(#{faults := Faults, cstate := CState, watches := Watches, coordinator_changes := Changes, second_cluster := Second, sessions := Sessions}, Rand0) ->
+generate(#{faults := Faults, cstate := CState, watches := Watches, coordinator_changes := Changes, second_cluster := Second, sessions := Sessions, rate := Rate}, Rand0) ->
     {Roll, Rand1} = rand:uniform_s(Rand0),
     {R, Rand2} = rand:uniform_s(1000, Rand1),
     Op =
@@ -1286,6 +1333,13 @@ generate(#{faults := Faults, cstate := CState, watches := Watches, coordinator_c
             Faults =:= storage, Roll < 0.08 -> recover;
             Faults =:= storage, Roll < 0.14 -> {kill_storage, R};
             Faults =:= storage -> {transaction, R};
+            %% In a run with a limit of the commit rate, 1 operation in 50 is
+            %% a recovery, because a new epoch has no measurements.
+            %% 7 operations in 10 write without a read. A transaction with a
+            %% read waits for a StorageServer before its commit.
+            Rate, Roll >= 0.02, Roll < 0.72 -> {write, R};
+            Rate, not Faults, Roll < 0.02 -> recover;
+            Rate, not Faults -> {transaction, R};
             not Faults, Roll < 0.08 -> recover;
             not Faults -> {transaction, R};
             %% Faults are rare. A LogServer that is lost or cut off stops the
@@ -1580,6 +1634,11 @@ execute({session_cut, R}, _N, S = #{tab := Tab}) ->
     end;
 execute(session_audit, N, S = #{tab := Tab}) ->
     spawn_op(clients, fun() -> redwall_dst_client:session_audit(Tab, N) end, S);
+execute({write, R}, N, S = #{tab := Tab}) ->
+    case lists:keysort(2, [{Proxy, Epoch} || [Proxy, Epoch] <- ets:match(Tab, {{proxy, '_'}, '$1', '$2'}), is_process_alive(Proxy)]) of
+        [] -> S;
+        Proxies -> spawn_op(clients, fun() -> redwall_dst_client:write(Tab, N, lists:last(Proxies), R) end, S)
+    end;
 execute({transaction, R1, R2}, N, S = #{tab := Tab}) ->
     Proxies = lists:keysort(2, [{Proxy, Epoch} || [Proxy, Epoch] <- ets:match(Tab, {{proxy, '_'}, '$1', '$2'}), is_process_alive(Proxy)]),
     %% The Proxy of the highest epoch in 3 of 4 cases, and any Proxy that
@@ -1749,6 +1808,7 @@ check(#{tab := Tab, cstate := CState}) ->
     Acks = [{C, Epoch, LSN} || [C, Epoch, LSN] <- ets:match(Tab, {{ack, '$1'}, '$2', '$3'})],
     Logs = logs(Tab),
     _ = ets:member(Tab, pop) andalso remember_written(Tab, Logs),
+    _ = ets:member(Tab, rate) andalso remember_delayed(Tab),
     _ = ets:member(Tab, watch_clears) andalso remember_watch_records(Tab, Logs),
     first_violation([
         fun() -> no_loss(Tab) end,
@@ -1758,6 +1818,8 @@ check(#{tab := Tab, cstate := CState}) ->
         fun() -> copied(Tab, Acks, CState, Logs) end,
         fun() -> popped_stored(Tab, Logs) end,
         fun() -> transactions(Tab, Acks, Logs) end,
+        fun() -> rejected_not_in_log(Tab, Logs) end,
+        fun() -> commit_answered(Tab) end,
         fun() -> storage_rollback(Tab, Storages, CState) end,
         fun() -> kcv_below_dv(Logs) end,
         fun() -> chain(Logs) end,
@@ -1772,6 +1834,36 @@ check(#{tab := Tab, cstate := CState}) ->
         fun() -> watch_rereads(Tab, CState) end,
         fun() -> second_cluster(Tab) end
     ]).
+
+%% Keeps the number of delayed transactions of each process of an epoch for
+%% the statistics, because the harness cannot read it after a kill.
+remember_delayed(Tab) ->
+    lists:foreach(
+        fun([Pid]) ->
+            case is_process_alive(Pid) andalso eta_observe:read(Pid) of
+                #{stats := #{delayed := Count}} -> ets:insert(Tab, {{delayed, Pid}, Count});
+                _ -> true
+            end
+        end,
+        ets:match(Tab, {{sequencer, '_'}, '$1'})
+    ).
+
+%% In a run with a limit of the commit rate, no record of a LogServer has a
+%% write of a transaction that the Proxy rejected.
+rejected_not_in_log(Tab, Logs) ->
+    Rejected = [C || [C] <- ets:match(Tab, {{rejected, '$1'}, '_'})],
+    case ets:member(Tab, rate) andalso Rejected =/= [] andalso maps:to_list(maps:with(Rejected, written(Logs))) of
+        [{C, LSN} | _] -> violation(rejected_not_in_log, #{client => C, lsn => LSN});
+        _None -> ok
+    end.
+
+%% In a run with a limit of the commit rate and without faults, a Proxy
+%% that runs answered each commit in time.
+commit_answered(Tab) ->
+    case ets:match(Tab, {{commit_unanswered, '_'}, '$1'}) of
+        [] -> ok;
+        [[Detail] | _] -> violation(commit_answered, Detail)
+    end.
 
 %% The invariants of the second cluster, in a run with two clusters. See
 %% "Runs with two clusters".
@@ -2496,6 +2588,7 @@ record_stats(Tab) ->
     bump(unknown, length(ets:match(Tab, {{unknown, '_'}, '_'}))),
     bump(not_committed, length(ets:match(Tab, {{rejected, '_'}, not_committed}))),
     bump(too_old, length(ets:match(Tab, {{rejected, '_'}, transaction_too_old}))),
+    ets:member(Tab, rate) andalso record_rate_stats(Tab),
     bump(no_read_version, length(ets:match(Tab, {{no_read_version, '_'}, '_'}))),
     bump(no_read, length(ets:match(Tab, {{no_read, '_'}, '_'}))),
     %% The reads below the MVCC window of the StorageServer.
@@ -2539,6 +2632,15 @@ record_stats(Tab) ->
     ),
     bump(runs_with_three_epochs, length([x || lists:max([0 | Epochs]) >= 3])),
     ok.
+
+%% The statistics of a run with a limit of the commit rate: the commits
+%% that the Proxies rejected, and the runs in which a Proxy delayed a
+%% commit.
+record_rate_stats(Tab) ->
+    bump(process_behind, length(ets:match(Tab, {{rejected, '_'}, process_behind}))),
+    Delayed = [Count || [Count] <- ets:match(Tab, {{delayed, '_'}, '$1'})],
+    bump(delayed, lists:sum(Delayed)),
+    bump(runs_with_delay, length([x || lists:sum(Delayed) > 0])).
 
 %% The statistics of a run with the config `watch_clears':
 %%

@@ -9,6 +9,10 @@ epoch_test_() ->
         fun(Ids) -> {timeout, 30, fun() -> commit(Ids) end} end,
         fun(Ids) -> {timeout, 30, fun() -> commits_at_once(Ids) end} end,
         fun(Ids) -> {timeout, 30, fun() -> storage_lag(Ids) end} end,
+        fun(Ids) -> {timeout, 30, fun() -> delayed_commits(Ids) end} end,
+        fun(Ids) -> {timeout, 30, fun() -> delayed_batches(Ids) end} end,
+        fun(Ids) -> {timeout, 30, fun() -> delayed_at_stop(Ids) end} end,
+        fun(Ids) -> {timeout, 30, fun() -> planted_rate_defects(Ids) end} end,
         fun(Ids) -> {timeout, 30, fun() -> batches(Ids) end} end,
         fun(Ids) -> {timeout, 30, fun() -> conflict_in_batch(Ids) end} end,
         fun(Ids) -> {timeout, 30, fun() -> recovery_keeps_commits(Ids) end} end,
@@ -449,3 +453,98 @@ await_true(Condition, N) ->
             timer:sleep(10),
             await_true(Condition, N - 1)
     end.
+
+%% Starts an epoch whose rate is limited to `Rate' mutations per second.
+%% The test sends the samples of a StorageServer that does not exist: it
+%% applied `10 * Rate * Ms / 1000' mutations in `Ms' milliseconds, and
+%% its lag is above the target, so the factor is 0.1. The limit lasts 1 s
+%% after the last sample.
+limited(Ids, Rate, Options) ->
+    {Proxy, _, Logs} = epoch(Ids, maps:merge(#{storages => [], rate_sample_ms => 60000}, Options)),
+    {ok, #{recovery_transaction_version := First}} = redwall_epoch:recovered(Proxy),
+    timer:sleep(20),
+    Storage = spawn(fun() -> ok end),
+    Sample = fun(Version, Time) ->
+        gen_server:cast(Proxy, {sample, Storage, {ok, #{generation => 0, stored => Version, version => Version}}, Time})
+    end,
+    Sets = fun(Count) -> #{mutations => lists:duplicate(Count, {set, big, 0})} end,
+    {ok, One} = redwall_epoch:commit(Proxy, Sets(Rate)),
+    {ok, _} = redwall_epoch:commit(Proxy, Sets(4 * Rate)),
+    Now = erlang:monotonic_time(microsecond),
+    Sample(First, Now),
+    timer:sleep(100),
+    Sample(One, Now + 100000),
+    #{rate := #{rate := Rate, slowest := Storage}} = redwall_epoch:info(Proxy),
+    {Proxy, Logs}.
+
+%% The rate is 5,000 mutations per second, and the highest wait is 100 ms.
+%% Of 12 transactions with 100 mutations each, the Proxy rejects the ones
+%% behind more than 500 waiting mutations. The others commit in the order
+%% of their arrival, and the last one waits for about 100 ms.
+delayed_commits(Ids) ->
+    {Proxy, Logs} = limited(Ids, 5000, #{rate_max_wait_ms => 100}),
+    Start = erlang:monotonic_time(millisecond),
+    Requests = [gen_server:send_request(Proxy, {commit, #{writes => [{{N, K}, N} || K <- lists:seq(1, 100)]}}) || N <- lists:seq(1, 12)],
+    #{rate := #{delayed := Delayed, rejected := Rejected}} = redwall_epoch:info(Proxy),
+    ?assert(Delayed >= 5, Delayed),
+    ?assert(Rejected >= 3, Rejected),
+    Answers = [Answer || Request <- Requests, {reply, Answer} <- [gen_server:receive_response(Request, 5000)]],
+    Took = erlang:monotonic_time(millisecond) - Start,
+    ?assertEqual(12, length(Answers)),
+    ?assert(Took >= 60 andalso Took < 400, Took),
+    {Committed, Behind} = lists:splitwith(fun(Answer) -> element(1, Answer) =:= ok end, Answers),
+    ?assertEqual(lists:duplicate(Rejected, {error, process_behind}), Behind),
+    ?assertEqual(lists:sort(Committed), Committed),
+    %% A rejected transaction is not in the log.
+    InLog = lists:usort([N || Log <- Logs, {_LSN, [{set, {N, _}, _} | _]} <- bodies(Log)]),
+    ?assertEqual(lists:seq(1, length(Committed)), InLog),
+    #{stats := Stats, rate := Rate} = redwall_epoch:info(Proxy),
+    ?assertMatch(#{delayed := 0}, Rate),
+    ?assertMatch(#{delay_max_us := Longest} when Longest >= 60000, Stats),
+    %% The limit ends 1 s after the last sample.
+    ok = await_true(fun() -> maps:get(rate, maps:get(rate, redwall_epoch:info(Proxy))) =:= infinity end, 200),
+    ?assertMatch({ok, _}, redwall_epoch:commit(Proxy, #{writes => [{z, 1}]})),
+    ok = redwall_epoch:stop(Proxy).
+
+%% The limit ends while transactions wait. The Proxy then commits them in
+%% batches of at most `batch_max' transactions, in their order.
+delayed_batches(Ids) ->
+    {Proxy, _Logs} = limited(Ids, 1000, #{batch_max => 4, rate_max_wait_ms => 5000}),
+    Large = gen_server:send_request(Proxy, {commit, #{mutations => lists:duplicate(4000, {set, big, 1})}}),
+    Requests = [gen_server:send_request(Proxy, {commit, #{writes => [{N, N}]}}) || N <- lists:seq(1, 50)],
+    #{rate := #{delayed := Delayed}} = redwall_epoch:info(Proxy),
+    ?assert(Delayed >= 50, Delayed),
+    ?assertMatch({reply, {ok, _, _}}, gen_server:receive_response(Large, 5000)),
+    Pairs = [{LSN, Index} || Request <- Requests, {reply, {ok, LSN, Index}} <- [gen_server:receive_response(Request, 5000)]],
+    ?assertEqual(50, length(Pairs)),
+    ?assertEqual(lists:sort(Pairs), Pairs),
+    ?assertEqual(3, lists:max([Index || {_LSN, Index} <- Pairs])),
+    ok = redwall_epoch:stop(Proxy).
+
+%% The process stops after the stop of a LogServer that did not answer the
+%% record of a batch. The transactions that wait for the limit are not
+%% committed.
+delayed_at_stop(Ids) ->
+    {Proxy, Logs} = limited(Ids, 1000, #{rate_max_wait_ms => 5000}),
+    Monitor = monitor(process, Proxy),
+    ok = sys:suspend(redwall_log:ref(hd(Logs))),
+    Request = gen_server:send_request(Proxy, {commit, #{mutations => lists:duplicate(900, {set, a, 1})}}),
+    Waiting = [gen_server:send_request(Proxy, {commit, #{writes => [{N, N}]}}) || N <- [1, 2]],
+    ?assertMatch(#{waiting := 1, rate := #{delayed := 2}}, redwall_epoch:info(Proxy)),
+    exit(redwall_log:ref(hd(Logs)), kill),
+    _ = await_down(Monitor),
+    ?assertEqual({reply, {error, commit_unknown_result}}, gen_server:receive_response(Request, 5000)),
+    [?assertEqual({reply, {error, process_behind}}, gen_server:receive_response(R, 5000)) || R <- Waiting].
+
+%% The planted defects of the simulation have the stated effect.
+planted_rate_defects(Ids) ->
+    {Commits, Logs} = limited(Ids, 1000, #{rate_max_wait_ms => 100, rate_defect => commit}),
+    [First, Second] = [gen_server:send_request(Commits, {commit, #{writes => [{{N, K}, N} || K <- lists:seq(1, 150)]}}) || N <- [1, 2]],
+    _ = gen_server:receive_response(First, 5000),
+    ?assertEqual({reply, {error, process_behind}}, gen_server:receive_response(Second, 5000)),
+    ok = await_true(fun() -> [x || Log <- Logs, {_, [{set, {2, _}, _} | _]} <- bodies(Log)] =/= [] end, 200),
+    ok = redwall_epoch:stop(Commits),
+    {Loses, _} = limited(Ids, 1000, #{rate_defect => lose}),
+    Lost = [gen_server:send_request(Loses, {commit, #{writes => [{N, N}]}}) || N <- lists:seq(1, 20)],
+    ?assert(lists:member(timeout, [gen_server:receive_response(R, 300) || R <- Lost])),
+    ok = redwall_epoch:stop(Loses).

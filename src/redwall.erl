@@ -217,8 +217,10 @@
 %%   cancelled future.</li>
 %% <li>2030, 2032, 2039, 2041, 2042, 2043 and 2108: the errors of
 %%   `get_mapped_range/5'.</li>
-%% <li>1037, `process_behind': the Proxy does not answer, or no
-%%   StorageServer is alive. FoundationDB has this code for a StorageServer that is
+%% <li>1037, `process_behind': the Proxy does not answer, no
+%%   StorageServer is alive, or the Proxy rejected the commit because a
+%%   StorageServer is behind and too many transactions wait. The
+%%   transaction is not committed. FoundationDB has this code for a StorageServer that is
 %%   behind. The client of FoundationDB waits for a new Proxy instead of
 %%   raising an error.</li>
 %% </ul>

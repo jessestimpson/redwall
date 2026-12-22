@@ -284,7 +284,7 @@ seeds are the results of 2026-12-22:
 | `session_no_check` | 7 | `TxnBegin`: the session of the write is not open |
 | `session_no_clear` | 4 | `JobCommit`: the database of the code has a key of a session that the transaction of the model cleared |
 | `session_clear_all` | 4 | `JobCommit`: the database of the code does not have the keys of the other sessions |
-| `session_no_fence` | 1 | `JobCommit` of the leader of term 1, after the database has the term 2 |
+| `session_no_fence` | 10 | `JobCommit` of the leader of term 1, after the database has the term 2 |
 
 At seed 1, no invariant of the simulation is violated with
 `session_long_lease`.

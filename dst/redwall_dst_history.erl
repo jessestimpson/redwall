@@ -38,7 +38,7 @@
 %% | `read' | The client read its keys and did not start its commit. |
 %% | `unknown' | The client started its commit. The commit returned the error 1021, or the client received no answer, or the client stopped. |
 %% | `committed' | The commit returned without an error. |
-%% | `not_committed' | The commit returned the error 1020 or 1007. |
+%% | `not_committed' | The commit returned the error 1020, 1007 or 1037. |
 %%
 %% A client whose reads did not end has no row. The transactions of the
 %% watches are not in the history. They use other keys.

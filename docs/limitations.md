@@ -192,13 +192,10 @@
   `pop_storages` StorageServers. Otherwise the memory of a LogServer
   grows with every record. See [Pop](log-server.md#pop).
 - The number of records that wait in a LogServer has no limit.
-- The Proxy does not limit the rate of the commits. A StorageServer that
-  applies records more slowly than the Proxy commits them falls behind
-  without a limit, and a read at a new read version waits for it. In a
-  benchmark on 2026-12-22 with 256 clients that wrote 10 keys in each
-  transaction, the StorageServer was 2.4 s behind after 6.4 s.
-  `redwall_epoch:info/1` has the lag of each StorageServer. The limit of
-  the rate is a design: see [commit-rate.md](commit-rate.md).
+- The slowest StorageServer limits the commits of the whole cluster. The
+  target of its lag is 200 ms. A StorageServer that copies, or that has not
+  reached the target since the start of the epoch, can fall behind without
+  a limit. See "Limitations" in [commit-rate.md](commit-rate.md).
 - The model of the recovery, the model of the Resolver and the model of
   the watch are separate. No model has two of the three.
 - The models have no keys and values in the StorageServer, no tags, no

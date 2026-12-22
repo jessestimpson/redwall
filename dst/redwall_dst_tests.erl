@@ -6,7 +6,7 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
--export([opts/2, calm/1, happy_path/1, conflict/2, run/1, peace/1]).
+-export([opts/2, calm/1, happy_path/1, conflict/2, run/1, peace/1, rate/2]).
 -export([mixed_controller/1, mixed_pop/1, mixed_peace/1]).
 -export([watch_clear_live/2, watch_clear_faults/2, watch_late/2, watch_late_pop/2]).
 -export([preempt_controller/2, preempt_pop/2]).
@@ -1019,6 +1019,76 @@ no_apply_wait_is_found_test_() ->
         ?debugFmt("no_apply_wait: seed ~p, ~p", [Seed, Violation]),
         ?assert(lists:member(maps:get(property, Violation), [epoch, leader, stale_leader, coordinator_change_done]), Violation),
         ?assertEqual(ok, maps:get(outcome, run(coordinator_changes(Seed, correct))), {seed, Seed})
+    end}.
+
+%% Runs with a limit of the commit rate. See "Runs with a limit of the
+%% commit rate" in `redwall_dst'. A run has more operations than the other
+%% runs, and an operation starts more often, so that transactions wait at
+%% the Proxy.
+rate(Seed, Config) ->
+    (opts(Seed, Config#{rate => true}))#{max_ops => 160, op_p => 0.03, settle_steps => 6000}.
+
+rate_calm(Seed, Mode) ->
+    (rate(Seed, #{faults => false, mode => Mode}))#{net => true}.
+
+%% Without kills, partitions and lost messages. 60 seeds.
+rate_calm_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        ok = redwall_dst:reset_stats(),
+        sweep(lists:seq(1, 60), fun(Seed) -> rate_calm(Seed, correct) end),
+        rate_stats(rate_calm)
+    end}.
+
+%% With kills, partitions, and lost and delayed messages. 100 seeds.
+rate_faults_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        ok = redwall_dst:reset_stats(),
+        sweep(lists:seq(1, 100), fun(Seed) -> rate(Seed, #{}) end),
+        rate_stats(rate_faults)
+    end}.
+
+rate_stats(Name) ->
+    Stats = redwall_dst:stats(),
+    ?debugFmt("~p: ~p", [Name, Stats]),
+    ok = write_stats({Name, 1}, Stats),
+    %% Transactions waited for the limit, and Proxies rejected some.
+    ?assert(maps:get(acks, Stats, 0) > 50, Stats),
+    ?assert(maps:get(delayed, Stats, 0) > 50, Stats),
+    ?assert(maps:get(process_behind, Stats, 0) > 10, Stats).
+
+%% The same seed gives the same trace, and the trace replays.
+rate_determinism_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        lists:foreach(
+            fun(Seed) ->
+                Opts = rate(Seed, #{}),
+                [First | _] = Results = [run(Opts) || _ <- lists:seq(1, 3)],
+                ?assertEqual(1, length(lists:usort([maps:get(trace, R) || R <- Results])), {seed, Seed}),
+                Replayed = eta_run:replay(redwall_dst, maps:get(trace, First), Opts),
+                ?assertEqual({maps:get(outcome, First), 0}, {maps:get(outcome, Replayed), maps:get(skipped, Replayed)}, {seed, Seed})
+            end,
+            lists:seq(1, 6)
+        )
+    end}.
+
+%% The planted defect `rate_commit': the Proxy commits a transaction after
+%% it has answered `process_behind'.
+rate_commit_is_found_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        {Seed, Violation} = first_violation(lists:seq(1, 100), fun(Seed) -> rate_calm(Seed, rate_commit) end),
+        ?debugFmt("rate_commit: seed ~p, ~p", [Seed, Violation]),
+        ?assertMatch(#{property := rejected_not_in_log}, Violation),
+        ?assertEqual(ok, maps:get(outcome, run(rate_calm(Seed, correct))), {seed, Seed})
+    end}.
+
+%% The planted defect `rate_lose': the Proxy loses a transaction that
+%% waits for the limit.
+rate_lose_is_found_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        {Seed, Violation} = first_violation(lists:seq(1, 100), fun(Seed) -> rate_calm(Seed, rate_lose) end),
+        ?debugFmt("rate_lose: seed ~p, ~p", [Seed, Violation]),
+        ?assertMatch(#{property := commit_answered}, Violation),
+        ?assertEqual(ok, maps:get(outcome, run(rate_calm(Seed, correct))), {seed, Seed})
     end}.
 
 %% The options of a run with ClusterControllers and a second cluster on

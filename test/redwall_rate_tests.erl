@@ -178,3 +178,43 @@ old_rows_test() ->
     Later = redwall_rate:sample(P, at(990), 100 * ?S, Old),
     ?assertMatch(#{state := catching_up, queue := 10}, storage(P, 100 * ?S, Later)),
     ?assertMatch(#{state := counted}, storage(P, 100 * ?S, redwall_rate:sample(P, at(999), 100 * ?S, Later))).
+
+%% With a rate of 100,000 mutations per second, the credit grows by 100
+%% each ms, and is at most the work of 100 ms.
+credit_test() ->
+    R = redwall_rate:refill(?S, at_target(pid())),
+    ?assertNot(redwall_rate:is_open(R)),
+    ?assertEqual(5000, redwall_rate:wait_us(500, R)),
+    R1 = redwall_rate:refill(?S + ?MS, R),
+    ?assert(redwall_rate:is_open(R1)),
+    ?assertEqual(0, redwall_rate:wait_us(100, R1)),
+    %% A transaction with more work than the credit can commit. The
+    %% credit is then negative.
+    Large = redwall_rate:charge(20100, R1),
+    ?assertNot(redwall_rate:is_open(Large)),
+    ?assertEqual(200 * ?MS, redwall_rate:wait_us(0, Large)),
+    ?assertNot(redwall_rate:is_open(redwall_rate:refill(?S + 201 * ?MS, Large))),
+    ?assert(redwall_rate:is_open(redwall_rate:refill(?S + 202 * ?MS, Large))),
+    ?assert(redwall_rate:is_open(redwall_rate:refund(20100, Large))),
+    %% The highest credit.
+    Full = redwall_rate:refill(?S + 900 * ?MS, R),
+    ?assertEqual(?MS, redwall_rate:wait_us(10100, Full)),
+    %% The time does not run backwards.
+    ?assertEqual(?MS, redwall_rate:wait_us(10100, redwall_rate:refill(?S, Full))).
+
+%% The limit ends when the sample is older than 1 s, when the StorageServer
+%% is not in the list, and with the option `rate_limit => false'.
+limit_ends_test() ->
+    P = pid(),
+    R = redwall_rate:charge(1000000, at_target(P)),
+    ?assertNot(redwall_rate:is_open(redwall_rate:refill(2 * ?S, R))),
+    ?assert(redwall_rate:is_open(redwall_rate:refill(2 * ?S + 1, R))),
+    ?assert(redwall_rate:is_open(redwall_rate:refill(?S, redwall_rate:storages([], R)))),
+    ?assertMatch(#{slowest := P}, redwall_rate:info(?S, R)),
+    ?assertMatch(#{slowest := undefined}, redwall_rate:info(2 * ?S + 1, R)),
+    Off0 = redwall_rate:sent(1, 1000, 0, redwall_rate:new(0, #{rate_limit => false})),
+    Off1 = redwall_rate:sample(P, at(0), 0, redwall_rate:sent(2, 1000000, 0, Off0)),
+    Off2 = redwall_rate:refill(?S, redwall_rate:sample(P, at(1), ?S, Off1)),
+    ?assertMatch(#{rate := 1000}, redwall_rate:info(?S, Off2)),
+    ?assert(redwall_rate:is_open(Off2)),
+    ?assertEqual(0, redwall_rate:wait_us(1000000, Off2)).

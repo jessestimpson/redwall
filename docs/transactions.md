@@ -39,6 +39,10 @@ record.
 | The Resolver checks a transaction against the earlier admitted transactions of its batch | Yes | Yes (`checkIntraBatchConflicts` in `fdbserver/SkipList.cpp`) |
 | The writes of a rejected transaction give no conflict | Yes | Yes |
 
+- When a StorageServer is behind the commits, a transaction waits before
+  the Proxy adds it to a batch. If too many transactions wait, the Proxy
+  answers `{error, process_behind}`, and the transaction is not
+  committed. See [commit-rate.md](commit-rate.md).
 - The index of a transaction is its position in the batch, from 0.
   `redwall_epoch:commit_with_index/3` returns the LSN and the index. The
   pair of the LSN and the index gives the order of all committed

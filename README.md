@@ -135,6 +135,9 @@ end).
   as a cluster of FoundationDB is. The engine `ets` keeps the data in
   ETS tables in memory. A module with the behaviour
   `redwall_storage_engine` is another engine.
+- **Limit of the commit rate.** The Proxy delays commits when a
+  StorageServer is behind them. See
+  [docs/commit-rate.md](docs/commit-rate.md).
 - **Status.** `redwall_status:status/1` returns the health of a cluster,
   the number of nodes that can fail, and the nodes that are safe to
   stop.
@@ -191,9 +194,9 @@ Each module also has its design in its module documentation.
 
 | Level | What it checks | Command | Time |
 |---|---|---|---|
-| Unit tests | Each module, and clusters on one node and on two Erlang nodes. 150 tests | `make test` | 40 seconds |
-| Simulation | The whole system under the scheduler and the simulated network of [eta](https://github.com/jessestimpson/eta), with kills, partitions, and lost and delayed messages. 95 tests with about 3,060 seeds and 38 planted defects | `make dst` | about 10 minutes |
-| Strict serializability | The client histories of 360 simulation runs, with [Porcupine](https://github.com/anishathalye/porcupine), a checker that shares no code with redwall. 17 tests with 9 planted defects | `make porcupine` | 3 to 7 minutes |
+| Unit tests | Each module, and clusters on one node and on two Erlang nodes. 174 tests | `make test` | 40 seconds |
+| Simulation | The whole system under the scheduler and the simulated network of [eta](https://github.com/jessestimpson/eta), with kills, partitions, and lost and delayed messages. 100 tests with about 3,230 seeds and 40 planted defects | `make dst` | about 10 minutes |
+| Strict serializability | The client histories of 400 simulation runs, with [Porcupine](https://github.com/anishathalye/porcupine), a checker that shares no code with redwall. 18 tests with 9 planted defects | `make porcupine` | 3 to 7 minutes |
 | Trace validation | 220 simulation runs are behaviours of the TLA+ model of the logging protocol, the recovery, the read versions and the StorageServer, and 280 simulation runs with sessions are behaviours of the TLA+ model of the sessions, checked with TLC. 20 tests with 12 planted defects | `make trace` | 17 minutes |
 | Model checking | Four TLA+ models with TLC: the logging protocol, the recovery, the read versions and the StorageServer; the Resolver; the watch; and the sessions. 19 planted bugs | `make tlc` | about 10 minutes |
 | Model checking | The recovery with 3 epochs | `make tlc-long` | about 4 hours |

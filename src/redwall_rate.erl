@@ -4,9 +4,8 @@
 %% ({@link redwall_epoch}) owns the value of this module. It records each
 %% record that it sends to the LogServers (`sent/4'), and the version of
 %% each StorageServer that {@link redwall_sampler} reads (`sample/4').
-%% `rate/2' is the rate that the measurements give. The process does not
-%% limit the commits yet: it only reports the values
-%% (`redwall_epoch:info/1').
+%% `rate/2' is the rate that the measurements give. The process admits
+%% transactions at that rate. See "Credit".
 %%
 %% == Values ==
 %%
@@ -43,6 +42,20 @@
 %% A StorageServer without a sample in the last second has no effect on the
 %% rate either.
 %%
+%% == Credit ==
+%%
+%% The credit is the work that the process can admit now. It grows with the
+%% rate, up to the work of 100 ms. `is_open/1' is true while the credit is
+%% above 0, or without a limit. `charge/2' subtracts the work of an admitted
+%% transaction, so the credit can become negative and a transaction with
+%% more work than the highest credit can commit. `refund/2' returns the work
+%% of a transaction that the Resolver did not admit. `refill/2' brings the
+%% limit and the credit to the present time. The process calls it before the
+%% other functions.
+%%
+%% The limit is `infinity' with the option `rate_limit => false'. The rate
+%% of `info/2' is then still the rate that the measurements give.
+%%
 %% == Rows ==
 %%
 %% An ETS table has a row `{LSN, Before, SentAt}' for each record that a
@@ -58,6 +71,7 @@
 -include("redwall_eta.hrl").
 
 -export([new/2, sent/4, storages/2, sample/4, rate/2, info/2]).
+-export([refill/2, is_open/1, charge/2, refund/2, wait_us/2]).
 
 -export_type([rate/0, info/0]).
 
@@ -69,6 +83,8 @@
 -define(FRESH_US, 1000000).
 -define(STUCK_US, 5000000).
 -define(ROW_US, 10000000).
+%% The highest credit is the work of this time.
+-define(CREDIT_US, 100000).
 
 %% The lowest factor of the capacity, the factor while a StorageServer
 %% catches up, and the lowest rate in mutations per second.
@@ -105,7 +121,16 @@
     %% The rows at or below this version are removed. The first value is
     %% the first version of the epoch.
     removed :: version(),
-    storages = #{} :: #{pid() => #storage{}}
+    storages = #{} :: #{pid() => #storage{}},
+    %% Whether the measurements limit the commits.
+    enabled = true :: boolean(),
+    lowest = ?LOWEST_RATE :: pos_integer(),
+    %% The rate since the last sample, and the time at which a sample that
+    %% gave it becomes too old.
+    limit = infinity :: infinity | number(),
+    limit_until = infinity :: infinity | expired | integer(),
+    credit = 0 :: number(),
+    credit_at :: integer() | undefined
 }).
 
 -opaque rate() :: #rate{}.
@@ -113,6 +138,9 @@
 %% `rate' is in mutations per second. The times are in milliseconds.
 -type info() :: #{
     rate := infinity | non_neg_integer(),
+    %% The StorageServer that gives the rate, or `undefined' without a
+    %% limit.
+    slowest := pid() | undefined,
     storages := #{
         pid() => #{
             state := storage_state(),
@@ -127,15 +155,19 @@
 }.
 
 %% @doc The value at the start of an epoch with the first commit version
-%% `First'. The options are `rate_target_ms' (default 200) and
-%% `rate_spring_ms' (default 100). The caller owns the table.
+%% `First'. The options are `rate_target_ms' (default 200),
+%% `rate_spring_ms' (default 100), `rate_lowest' (default 1,000 mutations
+%% per second) and `rate_limit' (default `true'). The caller owns the
+%% table.
 -spec new(version(), map()) -> rate().
 new(First, Options) ->
     #rate{
         target = maps:get(rate_target_ms, Options, ?TARGET_MS) * 1000,
         spring = maps:get(rate_spring_ms, Options, ?SPRING_MS) * 1000,
         rows = ets:new(redwall_rate_rows, [ordered_set, private]),
-        removed = First
+        removed = First,
+        enabled = maps:get(rate_limit, Options, true),
+        lowest = maps:get(rate_lowest, Options, ?LOWEST_RATE)
     }.
 
 %% @doc The process sent the record `LSN' with the work `Work' at `Now'.
@@ -162,16 +194,20 @@ remove_old(Left, Now, Rate = #rate{rows = Rows}) ->
 %% the measurements of every other StorageServer.
 -spec storages([pid()], rate()) -> rate().
 storages(Pids, Rate = #rate{storages = Storages}) ->
-    Rate#rate{storages = maps:with(Pids, Storages)}.
+    %% `refill/2' computes the limit again.
+    Rate#rate{storages = maps:with(Pids, Storages), limit_until = expired}.
 
 %% @doc Records the result of `redwall_storage:stored/2' of the
 %% StorageServer `Pid', which arrived at `Now'.
 -spec sample(pid(), {ok, #{version := version(), _ => _}} | {error, term()}, integer(), rate()) -> rate().
-sample(Pid, {ok, #{version := Version}}, Now, Rate = #rate{storages = Storages}) ->
+sample(Pid, Result, Now, Rate) ->
+    set_limit(Now, sampled(Pid, Result, Now, earn(Now, Rate))).
+
+sampled(Pid, {ok, #{version := Version}}, Now, Rate = #rate{storages = Storages}) ->
     Before = maps:get(Pid, Storages, #storage{sampled = Now, progress = Now}),
     Measured = measure(Version, Now, Before, Rate),
     remove_applied(Rate#rate{storages = Storages#{Pid => Measured}});
-sample(Pid, {error, _NotReady}, Now, Rate = #rate{storages = Storages}) ->
+sampled(Pid, {error, _NotReady}, Now, Rate = #rate{storages = Storages}) ->
     Rate#rate{storages = Storages#{Pid => #storage{sampled = Now, progress = Now}}}.
 
 measure(Version, Now, Before, Rate = #rate{total = Total, removed = Removed}) ->
@@ -246,18 +282,18 @@ remove_up_to(Version, Rate = #rate{rows = Rows}) ->
 %% @doc The rate in mutations per second, or `infinity' without a limit.
 %% See "Rate" and "Counted StorageServers" in `docs/commit-rate.md'.
 -spec rate(integer(), rate()) -> infinity | float() | pos_integer().
-rate(Now, Rate = #rate{storages = Storages}) ->
+rate(Now, Rate = #rate{storages = Storages, lowest = Lowest}) ->
     Fresh = [Storage || Storage = #storage{sampled = At} <- maps:values(Storages), Now - At =< ?FRESH_US],
     Counted = [Storage || Storage = #storage{state = counted, capacity = Capacity} <- Fresh, Capacity =/= undefined],
     CatchesUp = lists:keymember(catching_up, #storage.state, Fresh),
     %% An atom is above every number in the order of Erlang terms.
     lists:min([infinity] ++ [rate_of(Storage, Rate) || Storage <- Counted] ++
-        [max(?LOWEST_RATE, ?CATCH_UP_FACTOR * Capacity) || CatchesUp, #storage{capacity = Capacity} <- Counted]).
+        [max(Lowest, ?CATCH_UP_FACTOR * Capacity) || CatchesUp, #storage{capacity = Capacity} <- Counted]).
 
-rate_of(Storage = #storage{capacity = Capacity}, #rate{target = Target, spring = Spring}) ->
+rate_of(Storage = #storage{capacity = Capacity}, #rate{target = Target, spring = Spring, lowest = Lowest}) ->
     case (Target + Spring - lag(Storage)) / Spring of
         Factor when Factor >= 2 -> infinity;
-        Factor -> max(?LOWEST_RATE, max(?LOWEST_FACTOR, Factor) * Capacity)
+        Factor -> max(Lowest, max(?LOWEST_FACTOR, Factor) * Capacity)
     end.
 
 %% The lag in microseconds. A StorageServer that applied nothing in the
@@ -267,10 +303,72 @@ lag(#storage{capacity = Capacity, queue = Queue}) when Capacity >= 1 ->
 lag(#storage{age = Age}) ->
     Age.
 
+%% @doc Brings the limit and the credit to the time `Now'.
+-spec refill(integer(), rate()) -> rate().
+refill(Now, Rate = #rate{limit_until = Until}) ->
+    Earned = earn(Now, Rate),
+    case Until of
+        infinity -> Earned;
+        _ when is_integer(Until), Now =< Until -> Earned;
+        _Expired -> set_limit(Now, Earned)
+    end.
+
+%% The time of a sample can be before the time of the last call, because
+%% another process reads it.
+earn(Now, Rate = #rate{limit = infinity}) ->
+    Rate#rate{credit = 0, credit_at = Now};
+earn(Now, Rate = #rate{limit = Limit, credit = Credit, credit_at = At}) ->
+    Earned = Credit + Limit * max(0, Now - At) / 1000000,
+    Rate#rate{credit = min(Limit * ?CREDIT_US / 1000000, Earned), credit_at = max(At, Now)}.
+
+set_limit(_Now, Rate = #rate{enabled = false}) ->
+    Rate;
+set_limit(Now, Rate = #rate{storages = Storages}) ->
+    Ends = [At + ?FRESH_US || #storage{sampled = At} <- maps:values(Storages), Now - At =< ?FRESH_US],
+    Rate#rate{limit = rate(Now, Rate), limit_until = lists:min([infinity | Ends])}.
+
+%% @doc Whether the process can admit a transaction now.
+-spec is_open(rate()) -> boolean().
+is_open(#rate{limit = Limit, credit = Credit}) ->
+    Limit =:= infinity orelse Credit > 0.
+
+%% @doc The process admitted a transaction with the work `Work'.
+-spec charge(non_neg_integer(), rate()) -> rate().
+charge(Work, Rate = #rate{credit = Credit}) ->
+    Rate#rate{credit = Credit - Work}.
+
+%% @doc The process charged `Work' more than it sent to the LogServers. A
+%% negative number is work that it sent and did not charge.
+-spec refund(integer(), rate()) -> rate().
+refund(Work, Rate = #rate{credit = Credit}) ->
+    Rate#rate{credit = Credit + Work}.
+
+%% @doc The time in microseconds until the process can admit a transaction
+%% behind waiting transactions with the work `Work'.
+-spec wait_us(non_neg_integer(), rate()) -> non_neg_integer().
+wait_us(_Work, #rate{limit = infinity}) ->
+    0;
+wait_us(Work, #rate{limit = Limit, credit = Credit}) ->
+    max(0, ceil((Work - Credit) * 1000000 / Limit)).
+
 %% @doc The rate and the measurements of each StorageServer.
 -spec info(integer(), rate()) -> info().
 info(Now, Rate = #rate{storages = Storages}) ->
-    #{rate => rounded(rate(Now, Rate)), storages => maps:map(fun(_Pid, Storage) -> info_of(Now, Storage) end, Storages)}.
+    #{
+        rate => rounded(rate(Now, Rate)),
+        slowest => slowest(Now, Rate),
+        storages => maps:map(fun(_Pid, Storage) -> info_of(Now, Storage) end, Storages)
+    }.
+
+slowest(Now, Rate = #rate{storages = Storages}) ->
+    Alone = [{rate(Now, Rate#rate{storages = #{Pid => Storage}}), Pid} || Pid := Storage <- Storages],
+    Limiting = [{Limit, Pid} || {Limit, Pid} <- Alone, Limit =/= infinity],
+    case {rate(Now, Rate), lists:sort(Limiting)} of
+        {infinity, _} -> undefined;
+        {_, [{_Lowest, Pid} | _]} -> Pid;
+        %% Only a StorageServer that catches up reduces the rate.
+        {_, []} -> undefined
+    end.
 
 info_of(Now, Storage = #storage{capacity = Capacity}) ->
     #{

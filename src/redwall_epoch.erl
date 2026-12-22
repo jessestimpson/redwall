@@ -205,9 +205,31 @@
 %% The process measures how far each StorageServer is behind the commits.
 %% {@link redwall_sampler} reads the versions of the StorageServers in a
 %% process of its own, and {@link redwall_rate} has the rules. `info/1' has
-%% the result in the key `rate'. The process does not limit the commits
-%% yet. If the sampler stops, the process starts another one. See
-%% `docs/commit-rate.md'.
+%% the result in the key `rate'. If the sampler stops, the process starts
+%% another one. A process without the option `worker' or `storages'
+%% measures nothing and has no limit.
+%%
+%% == Limit of the commit rate ==
+%%
+%% The process admits a transaction to the open batch at the rate that the
+%% lag allows. The rest of the commit does not change. Without an
+%% overload, the process admits each transaction at its arrival.
+%%
+%% <ul>
+%% <li>A transaction that the process does not admit at once waits. The
+%%   process admits the waiting transactions in the order of their
+%%   arrival.</li>
+%% <li>If the estimated wait of a new transaction is above
+%%   `rate_max_wait_ms' (default 1,000), the process answers
+%%   `{error, process_behind}' at once.</li>
+%% <li>The rate can fall while a transaction waits. After two times
+%%   `rate_max_wait_ms', the process answers `{error, process_behind}'.</li>
+%% <li>A transaction with the answer `process_behind' has no commit
+%%   version and is not committed.</li>
+%% <li>The option `rate_limit => false' removes the limit.</li>
+%% </ul>
+%%
+%% `docs/commit-rate.md' has the design.
 %%
 %% == Departures from the paper ==
 %%
@@ -286,8 +308,28 @@
     storages => [pid()] | fun(() -> [pid()] | undefined),
     worker => atom(),
     %% The time in milliseconds between two samples. The default is 100.
-    rate_sample_ms => pos_integer()
+    rate_sample_ms => pos_integer(),
+    %% Whether the lag limits the commits (default `true'), the target
+    %% of the lag, the range of the lag in which the rate changes, and the
+    %% highest estimated wait of a transaction, in milliseconds. The
+    %% defaults are 200, 100 and 1,000. See "Limit of the commit rate".
+    rate_limit => boolean(),
+    rate_target_ms => pos_integer(),
+    rate_spring_ms => pos_integer(),
+    rate_max_wait_ms => non_neg_integer(),
+    %% The lowest rate in mutations per second. The default is 1,000.
+    rate_lowest => pos_integer(),
+    %% Planted defects: `commit' puts a rejected transaction among the
+    %% waiting transactions, and `lose' removes the first waiting
+    %% transaction without an answer.
+    rate_defect => none | commit | lose
 }.
+
+-type commit_error() ::
+    not_committed | transaction_too_old | process_behind | commit_unknown_result.
+
+%% The client, the part for the Resolver and the entry of a transaction.
+-type item() :: {gen_server:from(), redwall_resolver:transaction(), term()}.
 
 %% A transaction. `reads' are the keys that the transaction read at
 %% `read_version'. `read_ranges' are the key ranges that the transaction
@@ -324,7 +366,7 @@
 %% `prev' of a `commit' record and the fields `version' and `needed' of a
 %% `read' record by their positions, so the order of the fields of the two
 %% records is fixed.
--eta_observe({state, [epoch, last, live, kcv, commits, reads, next_read]}).
+-eta_observe({state, [epoch, last, live, kcv, commits, reads, next_read, stats]}).
 
 %% A batch that the Proxy has closed and has not finished.
 -record(commit, {
@@ -383,7 +425,7 @@
     push_timeout_ms = 1000 :: pos_integer(),
     %% The open batch: the client, the part for the Resolver and the entry
     %% of each transaction, with the last transaction first.
-    batch = [] :: [{gen_server:from(), redwall_resolver:transaction(), term()}],
+    batch = [] :: [item()],
     batch_timer :: reference() | undefined,
     batch_idle = true :: boolean(),
     batch_depth = 1 :: pos_integer(),
@@ -411,7 +453,16 @@
     %% The measurements of the StorageServers, and the monitor of the
     %% sampler. Both are `undefined' without a list of StorageServers.
     rate :: redwall_rate:rate() | undefined,
-    sampler :: reference() | undefined
+    sampler :: reference() | undefined,
+    %% The transactions that wait for the limit of the commit rate, each
+    %% with its work and the time of its arrival, and the sum of their
+    %% work.
+    delayed = queue:new() :: queue:queue({item(), non_neg_integer(), integer()}),
+    delayed_work = 0 :: non_neg_integer(),
+    release_timer :: reference() | undefined,
+    %% The work of the open batch that the process has charged.
+    charged = 0 :: non_neg_integer(),
+    max_wait = 1000000 :: non_neg_integer()
 }).
 
 -define(TIMEOUT_MS, 5000).
@@ -434,7 +485,7 @@ stop(Proxy) ->
 
 %% @equiv commit(Proxy, Transaction, 5000)
 -spec commit(gen_server:server_ref(), transaction() | term()) ->
-    {ok, version()} | {error, not_committed | transaction_too_old | commit_unknown_result}.
+    {ok, version()} | {error, commit_error()}.
 commit(Proxy, Transaction) ->
     commit(Proxy, Transaction, ?TIMEOUT_MS).
 
@@ -447,6 +498,9 @@ commit(Proxy, Transaction) ->
 %%   read version wrote a key that this transaction read.</li>
 %% <li>`{error, transaction_too_old}': the read version is below the MVCC
 %%   window.</li>
+%% <li>`{error, process_behind}': the transaction is not committed, because
+%%   a StorageServer is behind and too many transactions wait. See "Limit
+%%   of the commit rate".</li>
 %% <li>`{error, commit_unknown_result}': the transaction is committed or is
 %%   not committed.</li>
 %% </ul>
@@ -455,7 +509,7 @@ commit(Proxy, Transaction) ->
 %% read keys and without write keys. It has no conflict with any
 %% transaction.
 -spec commit(gen_server:server_ref(), transaction() | term(), timeout()) ->
-    {ok, version()} | {error, not_committed | transaction_too_old | commit_unknown_result}.
+    {ok, version()} | {error, commit_error()}.
 commit(Proxy, Transaction, Timeout) ->
     case commit_with_index(Proxy, Transaction, Timeout) of
         {ok, LSN, _Index} ->
@@ -469,7 +523,7 @@ commit(Proxy, Transaction, Timeout) ->
 %% the transaction with the lower index is the earlier one.
 -spec commit_with_index(gen_server:server_ref(), transaction() | term(), timeout()) ->
     {ok, version(), non_neg_integer()}
-    | {error, not_committed | transaction_too_old | commit_unknown_result}.
+    | {error, commit_error()}.
 commit_with_index(Proxy, Transaction, Timeout) ->
     try
         gen_server:call(Proxy, {commit, Transaction}, Timeout)
@@ -517,14 +571,19 @@ read_version(Proxy, Timeout) ->
 %%
 %% The key `rate' has the lag of each StorageServer and the rate of the
 %% commits that the lag allows. It is there only when the process has a
-%% list of StorageServers. See {@link redwall_rate}.
+%% list of StorageServers. See {@link redwall_rate}. It also has the number
+%% of transactions that wait for the limit now (`delayed'), and the number
+%% of transactions that the limit rejected (`rejected'). `stats' has the
+%% number of transactions that waited (`delayed') and their waits
+%% (`delay_us').
 -spec info(gen_server:server_ref()) ->
     #{
         epoch := redwall_cstate:epoch(),
         kcv := version(),
         waiting := non_neg_integer(),
         stats := #{atom() => non_neg_integer()},
-        rate => redwall_rate:info()
+        %% `redwall_rate:info()' with the keys `delayed' and `rejected'.
+        rate => map()
     }.
 info(Proxy) ->
     gen_server:call(Proxy, info).
@@ -560,6 +619,7 @@ init(Options) ->
         batch_idle = maps:get(batch_idle, Options, true),
         batch_depth = maps:get(batch_depth, Options, 1),
         read_version_share = maps:get(read_version_share, Options, true),
+        max_wait = maps:get(rate_max_wait_ms, Options, 1000) * 1000,
         requests = gen_server:reqids_new()
     },
     {ok, State, {continue, recover}}.
@@ -665,11 +725,10 @@ start_epoch(Recovered, First, State = #state{options = Options}) ->
     }.
 
 %% @private
-handle_call({commit, Transaction}, From, State = #state{batch = Batch}) ->
+handle_call({commit, Transaction}, From, State) ->
     {ResolverPart, Entry} = split_transaction(Transaction),
     Idempotent = State#state.idempotent orelse is_idempotent(Transaction),
-    Added = State#state{batch = [{From, ResolverPart, Entry} | Batch], idempotent = Idempotent},
-    close_or_wait(length(Batch) + 1, Added);
+    arrived({From, ResolverPart, Entry}, State#state{idempotent = Idempotent});
 handle_call(read_version, From, State = #state{read_round = undefined}) ->
     confirm([From], State);
 handle_call(read_version, From, State = #state{read_queue = Queue}) ->
@@ -689,37 +748,158 @@ handle_call(info, _From, State = #state{epoch = Epoch, kcv = KCV, commits = Comm
 
 with_rate(Info, #state{rate = undefined}) ->
     Info;
-with_rate(Info, #state{rate = Rate}) ->
-    Info#{rate => redwall_rate:info(now_us(), Rate)}.
+with_rate(Info, #state{rate = Rate, delayed = Delayed, stats = Stats}) ->
+    Measured = redwall_rate:info(now_us(), Rate),
+    Info#{
+        rate => Measured#{
+            delayed => queue:len(Delayed),
+            rejected => maps:get(rejected, Stats, 0)
+        }
+    }.
 
 is_idempotent(Transaction) when is_map(Transaction) ->
     maps:get(idempotent, Transaction, false);
 is_idempotent(_Entry) ->
     false.
 
-%% The open batch has `Size' transactions. See "Batch" in the module
-%% documentation.
-close_or_wait(Size, State = #state{batch_max = Max}) when Size =:= Max ->
-    close_batch(State);
-close_or_wait(1, State = #state{batch_ms = BatchMs}) ->
-    Opened = State#state{batch_opened = now_us()},
-    case is_idle(Opened) of
+%% A transaction arrived. It waits if the limit of the commit rate does not
+%% admit it now, or if other transactions wait. See "Limit of the commit
+%% rate" in the module documentation.
+arrived(Item, State = #state{rate = undefined}) ->
+    add_to_batch([Item], State);
+arrived(Item = {_From, _ResolverPart, Entry}, State = #state{delayed = Delayed}) ->
+    Now = now_us(),
+    Work = mutations([Entry], 0),
+    Rate = redwall_rate:refill(Now, State#state.rate),
+    Refilled = State#state{rate = Rate},
+    case queue:is_empty(Delayed) andalso redwall_rate:is_open(Rate) of
+        true -> add_to_batch([Item], charge(Work, Refilled));
+        false -> delay_or_reject({Item, Work, Now}, Refilled)
+    end.
+
+charge(Work, State = #state{rate = Rate, charged = Charged}) ->
+    State#state{rate = redwall_rate:charge(Work, Rate), charged = Charged + Work}.
+
+delay_or_reject(Waiting, State = #state{rate = Rate, delayed_work = DelayedWork, max_wait = MaxWait}) ->
+    case redwall_rate:wait_us(DelayedWork, Rate) > MaxWait of
         true ->
-            close_batch(Opened);
+            Rejected = reject(Waiting, State),
+            case defect(State) of
+                commit -> delay(Waiting, Rejected);
+                _ -> {noreply, Rejected}
+            end;
+        false ->
+            delay(Waiting, State)
+    end.
+
+delay(Waiting = {_Item, Work, _Arrived}, State = #state{delayed = Delayed, delayed_work = DelayedWork}) ->
+    {noreply, start_release_timer(State#state{delayed = queue:in(Waiting, Delayed), delayed_work = DelayedWork + Work})}.
+
+%% The transaction has no commit version, so it is not committed.
+reject({{From, _ResolverPart, _Entry}, _Work, _Arrived}, State) ->
+    ok = reply_client(From, {error, process_behind}),
+    add_stats(#{rejected => 1}, State).
+
+defect(#state{options = Options}) ->
+    maps:get(rate_defect, Options, none).
+
+%% The timer ends when the credit is above 0. It also ends when the first
+%% waiting transaction has reached its highest wait.
+start_release_timer(State = #state{release_timer = undefined, rate = Rate, delayed = Delayed}) ->
+    case queue:peek(Delayed) of
+        empty ->
+            State;
+        {value, {_Item, _Work, Arrived}} ->
+            Expires = Arrived + highest_wait(State) - now_us(),
+            WaitMs = max(0, min(redwall_rate:wait_us(0, Rate), Expires)) div 1000 + 1,
+            State#state{release_timer = erlang:send_after(WaitMs, self(), release)}
+    end;
+start_release_timer(State) ->
+    State.
+
+%% The rate can fall while a transaction waits, so its wait can be longer
+%% than the estimate at its arrival.
+highest_wait(#state{max_wait = MaxWait}) ->
+    2 * MaxWait.
+
+%% Adds the waiting transactions that the limit admits now to the open
+%% batch, in their order.
+release(State = #state{release_timer = Timer, rate = Rate}) ->
+    _ = is_reference(Timer) andalso erlang:cancel_timer(Timer),
+    Now = now_us(),
+    Refilled = State#state{release_timer = undefined, rate = redwall_rate:refill(Now, Rate)},
+    {Items, Released} = take_delayed(Now, [], lose_first(Refilled)),
+    add_to_batch(Items, start_release_timer(Released)).
+
+take_delayed(Now, Items, State = #state{delayed = Delayed, rate = Rate}) ->
+    case {queue:peek(Delayed), redwall_rate:is_open(Rate)} of
+        {empty, _IsOpen} ->
+            {lists:reverse(Items), State};
+        {{value, {Item, Work, Arrived}}, true} ->
+            Sums = #{delayed => 1, delay_us => Now - Arrived},
+            Admitted = add_stats(Sums, charge(Work, drop_delayed(State))),
+            take_delayed(Now, [Item | Items], Admitted);
+        {{value, First = {_Item, _Work, Arrived}}, false} ->
+            case Now - Arrived >= highest_wait(State) of
+                true -> take_delayed(Now, Items, reject(First, drop_delayed(State)));
+                false -> {lists:reverse(Items), State}
+            end
+    end.
+
+drop_delayed(State = #state{delayed = Delayed, delayed_work = DelayedWork}) ->
+    {{value, {_Item, Work, _Arrived}}, Rest} = queue:out(Delayed),
+    State#state{delayed = Rest, delayed_work = DelayedWork - Work}.
+
+%% The planted defect `lose'.
+lose_first(State = #state{delayed = Delayed}) ->
+    case defect(State) =:= lose andalso not queue:is_empty(Delayed) of
+        true -> drop_delayed(State);
+        false -> State
+    end.
+
+%% Adds the transactions to the open batch, and closes each batch that has
+%% `batch_max' transactions.
+add_to_batch([], State) ->
+    {noreply, State};
+add_to_batch(Items, State = #state{batch = Batch, batch_max = Max}) ->
+    Size = length(Batch),
+    {Added, Rest} = lists:split(min(Max - Size, length(Items)), Items),
+    Filled = opened(Size, State#state{batch = lists:reverse(Added, Batch)}),
+    case close_or_wait(Size, Size + length(Added), Filled) of
+        {noreply, Next} ->
+            add_to_batch(Rest, Next);
+        Stop ->
+            lists:foreach(fun({From, _, _}) -> reply_client(From, {error, process_behind}) end, Rest),
+            Stop
+    end.
+
+opened(0, State) ->
+    State#state{batch_opened = now_us()};
+opened(_Size, State) ->
+    State.
+
+%% The open batch had `Before' transactions and has `Size' transactions.
+%% See "Batch" in the module documentation.
+close_or_wait(_Before, Size, State = #state{batch_max = Max}) when Size =:= Max ->
+    close_batch(State);
+close_or_wait(0, _Size, State = #state{batch_ms = BatchMs}) ->
+    case is_idle(State) of
+        true ->
+            close_batch(State);
         false ->
             Timer = erlang:send_after(BatchMs, self(), close_batch),
-            {noreply, Opened#state{batch_timer = Timer}}
+            {noreply, State#state{batch_timer = Timer}}
     end;
-close_or_wait(_Size, State) ->
+close_or_wait(_Before, _Size, State) ->
     {noreply, State}.
 
 %% @private
 handle_cast({expire, Keys}, State = #state{expired = Expired}) ->
     {noreply, State#state{expired = Keys ++ Expired}};
 handle_cast({sample, Storage, Result, Time}, State = #state{rate = Rate}) when Rate =/= undefined ->
-    {noreply, State#state{rate = redwall_rate:sample(Storage, Result, Time, Rate)}};
+    release(State#state{rate = redwall_rate:sample(Storage, Result, Time, Rate)});
 handle_cast({storages, Storages}, State = #state{rate = Rate}) when Rate =/= undefined ->
-    {noreply, State#state{rate = redwall_rate:storages(Storages, Rate)}};
+    release(State#state{rate = redwall_rate:storages(Storages, Rate)});
 handle_cast(_Message, State) ->
     {noreply, State}.
 
@@ -730,6 +910,8 @@ handle_info(close_batch, State = #state{batch = []}) ->
     {noreply, State};
 handle_info(close_batch, State) ->
     close_batch(State);
+handle_info(release, State) ->
+    release(State);
 handle_info({push_timeout, LSN}, State = #state{commits = Commits}) ->
     case Commits of
         #{LSN := #commit{left = Left}} when Left > 0 ->
@@ -857,14 +1039,18 @@ resolve_batch(LSN, Batch, ClosedAt, State = #state{options = Options, last = Las
         last_time = ClosedAt,
         history = History,
         commits = (State#state.commits)#{LSN => Commit},
-        rate = record_sent(LSN, Entries, ResolvedAt, State#state.rate)
+        rate = record_sent(LSN, Entries, ResolvedAt, State),
+        charged = 0
     },
     push(LSN, add_stats(#{resolve_us => ResolvedAt - ClosedAt}, Resolved)).
 
-record_sent(_LSN, _Entries, _Now, undefined) ->
+%% The process charged the work of every transaction of the batch. The
+%% record has no work of a transaction that the Resolver did not admit.
+record_sent(_LSN, _Entries, _Now, #state{rate = undefined}) ->
     undefined;
-record_sent(LSN, Entries, Now, Rate) ->
-    redwall_rate:sent(LSN, mutations(Entries, 0), Now, Rate).
+record_sent(LSN, Entries, Now, #state{rate = Rate, charged = Charged}) ->
+    Work = mutations(Entries, 0),
+    redwall_rate:sent(LSN, Work, Now, redwall_rate:refund(Charged - Work, Rate)).
 
 %% The number of mutations. An entry that is not a list has no
 %% transaction.
@@ -1147,13 +1333,15 @@ reply_client(From, Reply) ->
 fail(Reason, State) ->
     {stop, Reason, reply_unknown_result(State)}.
 
-%% Answers every client that waits: the clients of the closed batches and
-%% the clients of the open batch.
-reply_unknown_result(State = #state{commits = Commits, batch = Batch}) ->
+%% Answers every client that waits: the clients of the closed batches, the
+%% clients of the open batch, and the clients of the transactions that wait
+%% for the limit. The last ones are not committed.
+reply_unknown_result(State = #state{commits = Commits, batch = Batch, delayed = Delayed}) ->
+    lists:foreach(fun({{From, _, _}, _, _}) -> reply_client(From, {error, process_behind}) end, queue:to_list(Delayed)),
     ok = reply_unknown_result_of_commits(maps:values(Commits)),
     Froms = [From || {From, _ResolverPart, _Entry} <- Batch],
     lists:foreach(fun(From) -> reply_client(From, {error, commit_unknown_result}) end, Froms),
-    State#state{commits = #{}, batch = []}.
+    State#state{commits = #{}, batch = [], delayed = queue:new(), delayed_work = 0}.
 
 reply_unknown_result_of_commits([]) ->
     ok;
@@ -1193,5 +1381,7 @@ max_key(report_us) ->
     report_max_us;
 max_key(read_us) ->
     read_max_us;
+max_key(delay_us) ->
+    delay_max_us;
 max_key(_Count) ->
     none.

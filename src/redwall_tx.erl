@@ -563,6 +563,8 @@ commit_to_proxy(Table, Mutations, Id) ->
             error({erlfdb_error, ?NOT_COMMITTED});
         {error, transaction_too_old} ->
             error({erlfdb_error, ?TRANSACTION_TOO_OLD});
+        {error, process_behind} ->
+            error({erlfdb_error, ?PROCESS_BEHIND});
         {error, commit_unknown_result} ->
             commit_without_answer(Table, Id)
     end.

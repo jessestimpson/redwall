@@ -119,6 +119,15 @@ watch_faults_test_() ->
 mixed_pop_test_() ->
     {timeout, ?TIMEOUT, fun() -> exercised(sweep("mixed-pop", lists:seq(1, 30), fun redwall_dst_tests:mixed_pop/1)) end}.
 
+%% The lag of slow StorageServers limits the commits, with faults. A client
+%% with the error 1037 has the outcome `not_committed'. A run has 80
+%% operations. With 160 operations, Porcupine had no verdict for one history
+%% after 60 seconds.
+rate_faults_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        exercised(sweep("rate-faults", lists:seq(1, 40), fun(Seed) -> (redwall_dst_tests:rate(Seed, #{}))#{max_ops := 80} end))
+    end}.
+
 %% The following tests show that Porcupine can reject a history. Each test
 %% plants a defect and searches for a seed whose history Porcupine rejects.
 

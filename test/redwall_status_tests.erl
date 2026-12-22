@@ -78,6 +78,21 @@ one_node() ->
         ),
         ?assertMatch(#{Node := #{coordinator := up, worker := true, logs := 3, storage := #{current := true, copying := false}}}, maps:get(nodes, Healthy)),
         ?assertEqual([Node], maps:keys(maps:get(nodes, Healthy))),
+        %% The lag of the StorageServer limits the commits. The test sends
+        %% the samples of the StorageServer to the process of the epoch:
+        %% 1,000 mutations in 100 ms, and a queue of 5,000.
+        Proxy = hd(maps:get(proxies, redwall_worker:db_info(?WORKER))),
+        Sets = fun(Count) -> #{mutations => lists:duplicate(Count, {set, b, 0})} end,
+        {ok, First} = redwall_epoch:commit(Proxy, Sets(1000)),
+        {ok, _} = redwall_epoch:commit(Proxy, Sets(5000)),
+        Now = erlang:monotonic_time(microsecond),
+        Sample = fun(Version, Time) -> gen_server:cast(Proxy, {sample, Storage, {ok, #{version => Version}}, Time}) end,
+        ok = Sample(First - 1, Now),
+        timer:sleep(100),
+        ok = Sample(First, Now + 100000),
+        ?assertMatch(#{healthy := false, problems := [{commit_rate_limited, Node}]}, redwall_status:status(Options)),
+        %% The limit ends 1 s after the last sample.
+        ok = await(fun() -> maps:get(healthy, redwall_status:status(Options)) end, 100),
         %% Without the option `storages', the StorageServers are the
         %% StorageServers of the coordinated state, which has none.
         ?assertMatch(#{healthy := true, storages := #{total := 0}, storage_engine := undefined}, redwall_status:status(#{coordinators => Ids})),

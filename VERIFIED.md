@@ -241,7 +241,14 @@ leader is one atomic step.
 | `X3` | `read_value`. A read of a key at a read version returns the write of the acknowledged transaction with the highest commit version at or below the read version, or a later write at or below the read version whose client received no answer. | `SIM` | Every run. |
 | `X4` | `own_writes`. Before the commit, the reads of a transaction return its sets and its clears. After a failed commit, `on_error/2` leaves a transaction without a read version and without a mutation. | `SIM` | Every run. |
 | `X5` | `X1` to `X4`, `G1`, `G2`, `C1` and the options `reverse` and `limit` of `C2` hold with keys of 4 types: a number, an atom, a tuple and a binary. They hold when two clients use two forms of one key that are equal and not identical: `1` and `1.0`, and `{k, 3}` and `{k, 3.0}`. | `SIM` | 210 runs with mixed keys: 40 without faults, 70 with faults, 40 with ClusterControllers and faults, 30 with the pop and kills of StorageServers, and 30 with a peace cluster and faults. These runs have no mapped range read, no `redwall:get_key/2` and no watch. No key is a list or a map. |
-| `X6` | The client history of a run is strictly serializable: the transactions have an order in which each transaction reads the values of the transactions before it, and a transaction that ended before another one started is before it. The check uses only what the clients observed, and not the commit versions. | `PORC` | 360 runs in 8 tests of [dst/redwall_dst_porcupine_tests.erl](dst/redwall_dst_porcupine_tests.erl), with 12,838 operations: 40 seeds without faults, 100 with faults, 40 with ClusterControllers and faults, 30 with the pop and kills of StorageServers, 40 with mixed keys and faults, 40 with a peace cluster and faults, 40 with watches and faults, and 30 with mixed keys and the pop. The history has the transactions on the 4 keys of the workload. A transaction without a known result is in the order only if a client read its value or if it cleared a key. |
+| `X6` | The client history of a run is strictly serializable: the transactions have an order in which each transaction reads the values of the transactions before it, and a transaction that ended before another one started is before it. The check uses only what the clients observed, and not the commit versions. | `PORC` | 400 runs in 9 tests of [dst/redwall_dst_porcupine_tests.erl](dst/redwall_dst_porcupine_tests.erl), with 14,251 operations: 40 seeds without faults, 100 with faults, 40 with ClusterControllers and faults, 30 with the pop and kills of StorageServers, 40 with mixed keys and faults, 40 with a peace cluster and faults, 40 with watches and faults, 30 with mixed keys and the pop, and 40 with a limit of the commit rate, faults and 80 operations each. The history has the transactions on the 4 keys of the workload. A transaction without a known result is in the order only if a client read its value or if it cleared a key. |
+
+### Limit of the commit rate: the code
+
+| Id | Property | Method | Bound |
+|---|---|---|---|
+| `Q1` | `rejected_not_in_log`. No LogServer that runs has a write of a transaction that the Proxy rejected: for the limit of the commit rate (`process_behind`), for a conflict or for a read version below the MVCC window. | `SIM` | 160 runs with slow StorageServers: 60 without faults and 100 with faults. |
+| `Q2` | `commit_answered`. A Proxy that runs answers each commit within 5,000 ms, also a commit that waits for the limit. | `SIM` | The 60 runs without faults of `Q1`. |
 
 ### StorageServers: the code
 
@@ -313,7 +320,7 @@ leader is one atomic step.
 
 | Id | Property | Method | Bound |
 |---|---|---|---|
-| `N1` | The same seed gives the same trace, the trace replays, and the audit of eta reports nothing. | `SIM` | 114 seeds in 8 tests, 3 runs each: 8 seeds of the runs with sessions, 20 seeds of the basic runs, 24 with ClusterControllers, of which 6 with two clusters, 18 with a peace cluster, of which 6 with changes of the coordinators, 12 with the pop, 12 with watches, 12 with mixed keys and 8 with clears of the keys of the watches and with late watches. |
+| `N1` | The same seed gives the same trace, the trace replays, and the audit of eta reports nothing. | `SIM` | 120 seeds in 9 tests, 3 runs each: 8 seeds of the runs with sessions, 6 with a limit of the commit rate, 20 seeds of the basic runs, 24 with ClusterControllers, of which 6 with two clusters, 18 with a peace cluster, of which 6 with changes of the coordinators, 12 with the pop, 12 with watches, 12 with mixed keys and 8 with clears of the keys of the watches and with late watches. |
 
 ### Other unit tests
 
@@ -322,7 +329,7 @@ leader is one atomic step.
 | `U1` | On one Erlang node, the application starts without a cluster, and `redwall:open/0` raises `no_cluster`. `redwall:start_cluster/2` starts a cluster, a second call returns `{error, {already_started, Pid}}`, and `redwall:open/0` returns a database of that cluster. The database writes and reads before and after the stop of the process of an epoch. `redwall:stop_cluster/1` stops the worker, the candidate and the StorageServer of the cluster, and a second call returns `{error, not_found}`. The cluster starts again after the stop, and the stop of the application stops it. A coordinator that `start_cluster/2` starts keeps the coordinated state over a stop of the cluster and a stop of the application. On two Erlang nodes, a database with the Proxy of one node and the StorageServers of both nodes writes and reads on both nodes, and the worker of each node receives the same information about the database from the ClusterController. | `UNIT` | `application_test_` in `test/redwall_cluster_controller_tests.erl` and `application_test_` in `test/redwall_coordinator_tests.erl` on one node. `two_nodes_test_` and `controller_test_` in `test/redwall_nodes_tests.erl` on two nodes: these tests start the application without a cluster and start the roles with their own functions. No test cuts the connection between the two nodes. |
 | `U2` | One LogServer keeps the order of the LSNs, the Known Committed Version, repeated records and the lock. | `UNIT` | |
 | `U3` | The Proxy handles commits in sequence, 50 commits at the same time, a recovery after commits, a LogServer down and the Sequencer down. With a LogServer that runs and does not answer, the Proxy answers `{error, commit_unknown_result}` and stops with `{shutdown, {log, LSN, push_timeout}}`. | `UNIT` | `log_silent` in `test/redwall_epoch_tests.erl`: one Erlang node, a suspended LogServer, `push_timeout_ms` of 100. The test fails when the Proxy has no time limit for a record. |
-| `U4` | `redwall_status:status/1` reports the epoch, the ClusterController, the storage engine, the counts of coordinators, LogServers, workers and StorageServers, and these problems: no coordinated state, a coordinator down, no epoch, no ClusterController, too few workers, a StorageServer down and a LogServer down. With 2 nodes, the fault tolerance in nodes follows from the replication degree, the StorageServers and `min_workers`. Without the option `min_workers`, the value is the `min_workers` of the candidate in the configuration of the cluster, or 1. | `UNIT` | Two tests in `test/redwall_status_tests.erl`: one Erlang node, and two Erlang nodes on one computer. `status_min_workers_test_` in `test/redwall_cluster_controller_tests.erl`: one Erlang node, a candidate with `min_workers` of 3 and a candidate without it. The test fails when the status does not read the configuration. No test has the problems `epoch_not_recruited`, `storage_copying` or `storage_behind`, and no test has more than 2 nodes. The test `engine` of `test/redwall_storage_tests.erl` has the problem `storage_engines_differ`. |
+| `U4` | `redwall_status:status/1` reports the epoch, the ClusterController, the storage engine, the counts of coordinators, LogServers, workers and StorageServers, and these problems: no coordinated state, a coordinator down, no epoch, no ClusterController, too few workers, a StorageServer down, a LogServer down and a StorageServer that limits the commits. With 2 nodes, the fault tolerance in nodes follows from the replication degree, the StorageServers and `min_workers`. Without the option `min_workers`, the value is the `min_workers` of the candidate in the configuration of the cluster, or 1. | `UNIT` | Two tests in `test/redwall_status_tests.erl`: one Erlang node, and two Erlang nodes on one computer. `status_min_workers_test_` in `test/redwall_cluster_controller_tests.erl`: one Erlang node, a candidate with `min_workers` of 3 and a candidate without it. The test fails when the status does not read the configuration. No test has the problems `epoch_not_recruited`, `storage_copying` or `storage_behind`, and no test has more than 2 nodes. The test `engine` of `test/redwall_storage_tests.erl` has the problem `storage_engines_differ`. |
 | `U5` | The second application of a value of the coordinated state gives the same reply. It does not change the state for the values `lock`, `write`, `elect`, `storage`, `forget_storage` and `coordinators`. For the value `reset`, it raises the generation again and changes nothing else. | `UNIT` | `values_are_idempotent_test`, `elect_is_compare_and_set_test`, `coordinators_is_compare_and_set_test` and `second_application_test` in `test/redwall_cstate_tests.erl`, on the function `redwall_cstate:apply/3`. |
 | `U6` | `redwall_coordinator:change/2` changes the coordinators from c1, c2 and c3 to c2, c3 and c4. After the change, the peace cluster has the new members, the coordinated state has the new list, and the `persistent_term` of the caller has the new list. The term of another process learns the list with its next read, and a lower number of changes does not replace a higher one. A process that names c1, c2 and c3 reads the coordinated state while c1 runs and after c1 stops. A list without a coordinator of the present list is refused. A second call with the same list changes nothing. A call after a change that stopped between the change of the members of peace and the write of the list completes the change. `redwall_coordinator:replace/2` makes a coordinator that lost its directory a member again. | `UNIT` | `change_test_` in `test/redwall_coordinator_tests.erl` and `learn_test` in `test/redwall_cstate_tests.erl`: two changes, 3 to 3 coordinators and 3 to 2 coordinators, on a peace cluster of 3 servers on one Erlang node, without faults. The reads of the test are repeated until they succeed. |
 | `U7` | The application starts two clusters on one node, `a` with the engine `ets` and `b` with `redwall_storage_test_engine`. Each cluster has its worker and StorageServer under the names of `redwall_cluster`. A write to one cluster is not visible in the other. `redwall_status:status/1` reports the engine and the durability of each cluster. A recovery of one cluster does not change the epoch of the other. `redwall:open/0` raises `{several_clusters, [a, b]}`. After `redwall:stop_cluster(a)`, cluster `b` keeps its epoch and its data, and `redwall:open/0` opens cluster `b`. | `UNIT` | `two_clusters_test_` in `test/redwall_cluster_controller_tests.erl`: one Erlang node, each cluster with a `redwall_cstate_local` process as its coordinated state. |
@@ -332,7 +339,7 @@ leader is one atomic step.
 ## Simulation runs
 
 The entries with the method `SIM` and the bound "every run" refer to the
-53 tests of [dst/redwall_dst_tests.erl](dst/redwall_dst_tests.erl) without
+56 tests of [dst/redwall_dst_tests.erl](dst/redwall_dst_tests.erl) without
 a planted defect.
 
 | Runs | Seeds |
@@ -352,7 +359,8 @@ a planted defect.
 | ClusterControllers and two clusters: with the `redwall_cstate_local` process, and with a peace cluster and changes of the coordinators | 100 and 50 |
 | Preemption points (`G4`): ClusterControllers with faults, and the pop with kills of StorageServers | 80 and 80 |
 | Sessions with ClusterControllers and the pop: no faults, cuts of a worker node only, every fault, and partitions between ClusterController nodes | 30, 100, 100 and 50 |
-| Determinism | 117 |
+| A limit of the commit rate: no faults, and faults | 60 and 100 |
+| Determinism | 123 |
 
 A sweep of 24,900 further seeds on 2026-12-14 found no violation after
 the change of `recovered/3`. The sweep is a single run, and the entries
@@ -363,7 +371,7 @@ change.
 
 Every run has:
 
-- 80 operations
+- 80 operations, and 160 in the runs with a limit of the commit rate
 - 3 LogServers for each epoch, with a replication degree of 2
 - 1 LogServer in 2 with one record in each answer to a StorageServer
   (`tail_bytes` of 1)
@@ -380,11 +388,11 @@ Every run has:
 |---|---|---|
 | `TLC` | Configs with a planted bug. Each config produces a counterexample. | 19: 7 of Recovery, 3 of Resolver, 3 of Watch, 6 of Session |
 | `TLC` | Reachability configs. Each config reaches a state that the properties depend on. | 26 |
-| `SIM` | Planted defects in the code or in the harness. Each one is found by an invariant or by a check at the end of a run. `watch_no_trigger` and `watch_no_verify` are also found in the runs with clears, and `watch_no_trigger` in the runs of `H6`. `row_before_history` is found only in a run with preemption points: at seed 22 of the runs with the pop of `G4`, and in none of the 60 runs of seeds 1 to 60 without the option. The 6 planted defects of the sessions are found in the runs of `S1`: `session_long_lease` and `session_no_fence` by `session_lease`, `session_no_check` and `session_no_clear` by `session_keys`, `session_clear_all` by `session_range`, and `session_no_end` by `session_final`. | 38 |
+| `SIM` | Planted defects in the code or in the harness. Each one is found by an invariant or by a check at the end of a run. `watch_no_trigger` and `watch_no_verify` are also found in the runs with clears, and `watch_no_trigger` in the runs of `H6`. `row_before_history` is found only in a run with preemption points: at seed 22 of the runs with the pop of `G4`, and in none of the 60 runs of seeds 1 to 60 without the option. The 6 planted defects of the sessions are found in the runs of `S1`: `session_long_lease` and `session_no_fence` by `session_lease`, `session_no_check` and `session_no_clear` by `session_keys`, `session_clear_all` by `session_range`, and `session_no_end` by `session_final`. `rate_commit` is found by `rejected_not_in_log`, and `rate_lose` by `commit_answered`. | 40 |
 | `SIM` | Defects that were planted in the source on 2026-11-23 and are not in the repository | 6 |
 | `PORC` | Planted defects of the simulation whose history Porcupine rejects: `no_check`, `no_range_check`, `no_batch_check`, `no_write_range`, `no_equal_keys`, `no_confirm`, `no_report`, `no_clear` and `no_copy_rows`. For each one, Porcupine accepts the history of the same seed without the defect. Porcupine rejects `no_copy_rows` at seed 11, where no invariant of the simulation is violated. | 9 |
 | `TRACE` | Planted defects of the simulation whose trace TLC rejects: `ack_replicas`, `no_cas`, `no_report`, `no_push_order`, `no_copy`, `no_confirm` and `no_rollback`. For each one, TLC accepts the trace of the same seed without the defect. TLC rejects `ack_replicas` and `no_confirm` at seed 1, where no invariant of the simulation is violated. | 7 |
-| `TRACE` | Planted defects of the sessions whose trace TLC rejects against `Session.tla`: `session_long_lease` at the `Receive` action of seed 1, `session_no_check` at a `TxnBegin` action of seed 7, `session_no_clear` and `session_clear_all` at a `JobCommit` action of seed 4, and `session_no_fence` at a `JobCommit` action of seed 1. For each one, TLC accepts the trace of the same seed without the defect. At seed 1, no invariant of the simulation is violated with `session_long_lease`. | 5 |
+| `TRACE` | Planted defects of the sessions whose trace TLC rejects against `Session.tla`: `session_long_lease` at the `Receive` action of seed 1, `session_no_check` at a `TxnBegin` action of seed 7, `session_no_clear` and `session_clear_all` at a `JobCommit` action of seed 4, and `session_no_fence` at a `JobCommit` action of seed 10. For each one, TLC accepts the trace of the same seed without the defect. At seed 1, no invariant of the simulation is violated with `session_long_lease`. | 5 |
 
 Entries without a planted defect that is specific to them:
 
@@ -397,8 +405,10 @@ Entries without a planted defect that is specific to them:
 - `B1` and `B2`. The planted defect `wrong_cluster` is found by
   `b_serial` and by `isolation`. No planted defect is recorded for
   `b_live` or `b_counter`.
-- `K2`, `K3`, `K4` and `K8`. No planted defect is recorded as found by
-  `unique_versions`, `no_loss`, `body_available` or `popped_stored`.
+- `K2` and `K8`. No planted defect is recorded as found by
+  `unique_versions` or `popped_stored`. On 2026-12-22, `no_loss` of `K3`
+  found the planted defect `no_copy`, and `body_available` of `K4` found
+  `no_cas`, both at seed 1.
 - `C2`, `C3`, `X4` and `H2`. The planted defects of `mapped_range_agrees`
   and `own_writes` are the 6 defects that are not in the repository. No
   planted defect is recorded for `range_options_agree` or `watch_error`.
@@ -427,12 +437,12 @@ Entries without a planted defect that is specific to them:
   - The StorageServer publishes a new oldest version before it removes
     the versions below it, and a reset changes its count before the data
     is removed. No defect was planted for these two.
-- **The lag of the StorageServers.** The process of an epoch measures the
-  lag of each StorageServer (`redwall_rate`, `redwall_sampler`), and
-  reports it in `redwall_epoch:info/1`. Unit tests check the rules for
-  named cases. The sampler runs in the simulation runs with
-  ClusterControllers, and no invariant checks its values. No commit
-  depends on the values.
+- **The effect of the limit of the commit rate.** `Q1` and `Q2` are about
+  the result of a commit. No check supports a bound of the lag or a lowest
+  throughput. Unit tests check the rules of `redwall_rate` for named
+  cases, and no invariant checks the measured lag. A benchmark on
+  2026-12-22 has the lag and the throughput for two loads
+  ([docs/commit-rate.md](docs/commit-rate.md)).
 - **A yield at a call that is not a preemption point.** Only the calls of
   `ets` in `redwall_storage_ets` and of `atomics` in `redwall_storage`
   are preemption points. The tables of `redwall_log` and
@@ -620,8 +630,8 @@ Entries without a planted defect that is specific to them:
 |---|---|---|---|---|
 | `UNIT` | `make test` | 40 seconds | Yes, on each push | |
 | `SIM` | `make dst` | about 10 minutes | Yes, on each push | |
-| `TRACE` | `make trace`. The command needs Java. | 17 minutes | No | 2026-12-22: 20 tests passed in 10 min 2 s, with peace at commit `e1a1e4f`. |
-| `PORC` | `make porcupine`. The command needs Go. | 3 to 7 minutes | No | 2026-12-22: 17 tests passed in 10 min 23 s, at the same time as `make dst`, with peace at commit `e1a1e4f`. |
+| `TRACE` | `make trace`. The command needs Java. | 17 minutes | No | 2026-12-22: 20 tests passed in 22 min 4 s, at the same time as `make dst` and `make porcupine`, with peace at commit `e1a1e4f`. |
+| `PORC` | `make porcupine`. The command needs Go. | 3 to 7 minutes | No | 2026-12-22: 18 tests passed in 4 min 57 s, at the same time as `make trace`, with peace at commit `e1a1e4f`. |
 | `TLC`, quick configs | `make tlc` | about 10 minutes | Yes, on each change in `formal/` | 2026-12-21: the 13 configs that must pass passed, and the 19 configs with a planted bug and the 26 reachability configs each produced a violation, in 9 min 27 s. |
 | `TLC`, Recovery with 3 epochs | `make tlc-long` | about 4 hours | On a manual start | Commit `1b56582` of 2026-11-22. `Recovery.tla` has changed only in comments since that commit. |
 

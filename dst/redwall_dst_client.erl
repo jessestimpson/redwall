@@ -8,7 +8,7 @@
 
 -include("redwall_eta.hrl").
 
--export([recover/4, transaction/5, watch/3, late_watch/3, late_change/4, watch_key/1, join/2, start_log/3]).
+-export([recover/4, transaction/5, write/4, watch/3, late_watch/3, late_change/4, watch_key/1, join/2, start_log/3]).
 -export([worker/5, force_recovery/1, worker_node/1, register_storage/4]).
 -export([sequencer_node/1, log_node/1, storage_node/1, keys/0, canon/1]).
 -export([coordinators/1, coordinator_ids/0, coordinator_id/1, coordinator_node/1, coordinator/3, form_cluster/2]).
@@ -47,7 +47,7 @@ recover(Tab, N, CState, Mode) ->
             Class:Reason -> {error, {Class, Reason}}
         end
     end,
-    Options = (proxy_options(N, Mode))#{
+    Options = (maps:merge(proxy_options(N, Mode), rate_options(Tab, Mode)))#{
         coordinators => coordinators(CState),
         logs => 3,
         replication => 2,
@@ -495,7 +495,7 @@ start_role(Tab, Node, Mode, Role, Options0) ->
         case {Role, Mode} of
             {log, no_copy} -> Options0#{records := []};
             {log, no_push_order} -> Options0#{order => false};
-            {proxy, _} -> maps:merge(Options0, proxy_options(Count, Mode));
+            {proxy, _} -> maps:merge(maps:merge(Options0, proxy_options(Count, Mode)), rate_options(Tab, Mode));
             _ -> Options0
         end,
     Start =
@@ -593,6 +593,31 @@ proxy_options(Count, Mode) ->
         %% Recovery Version plus 1, inside the MVCC window.
         no_gap -> Options#{epoch_gap => 1};
         _ -> Options
+    end.
+
+%% The options of the process of an epoch in a run with a limit of the
+%% commit rate. A run has a few mutations per second of the virtual clock,
+%% so the times and the lowest rate are below the defaults. See "Runs with
+%% a limit of the commit rate" in `redwall_dst'.
+rate_options(Tab, Mode) ->
+    case ets:member(Tab, rate) of
+        false ->
+            #{};
+        true ->
+            #{
+                storages => fun() -> storages(Tab) end,
+                rate_sample_ms => 20,
+                rate_target_ms => 60,
+                rate_spring_ms => 30,
+                rate_lowest => 10,
+                rate_max_wait_ms => 300,
+                rate_defect =>
+                    case Mode of
+                        rate_commit -> commit;
+                        rate_lose -> lose;
+                        _ -> none
+                    end
+            }
     end.
 
 %% Records the node of the caller in the table of the run. The workload
@@ -727,6 +752,29 @@ transaction(Tab, C, {Reader, ReaderEpoch}, Chosen, R) ->
         {error, _Reason} ->
             true = ets:insert(Tab, {{no_read_version, C}, ReaderEpoch})
     end.
+
+%% Runs a transaction that reads nothing and writes 1 or 2 keys, through the
+%% Proxy `Proxy' of the epoch `Epoch'. The Resolver admits it, and no
+%% StorageServer delays the client. A run with a limit of the commit rate has
+%% this operation.
+write(Tab, C, {Proxy, Epoch}, R) ->
+    ?ETA_LABEL({client, C}),
+    {_Kind, Keys, _Bound} = key_space(Tab, R),
+    Writes = lists:usort([lists:nth(R rem 4 + 1, Keys), lists:nth(R div 4 rem 4 + 1, Keys)]),
+    Tx = redwall:create_transaction(redwall:open(#{proxy => Proxy, storage => fun() -> storages(Tab) end})),
+    Start = ets:update_counter(Tab, stamp, 1, {stamp, 0}),
+    %% Porcupine accepts only a history in which the reads end after the
+    %% start.
+    ReadEnd = ets:update_counter(Tab, stamp, 1, {stamp, 0}),
+    lists:foreach(fun(Key) -> ok = redwall:set(Tx, Key, {client, C}) end, Writes),
+    true = ets:insert(Tab, [
+        {{invoked, C}, Epoch},
+        {{commit_proxy, C}, Proxy},
+        {{attempt, C}, []},
+        {{history, C}, #{start => Start, read_end => ReadEnd, reads => [], writes => canon(Writes), clears => [], outcome => unknown}}
+    ]),
+    Txn = #{read_version => 0, reader_epoch => Epoch, reads => [], writes => canon(Writes), clears => [], cleared => [], ranges => [], start => Start},
+    commit(Tab, C, Tx, {Proxy, Epoch}, Txn, fun() -> ok end).
 
 %% Creates one watch, and waits for its future. `C' is the number of the
 %% client, and `R' selects the key and the kind of the transaction. See
@@ -1468,34 +1516,46 @@ commit(Tab, C, Tx, #{read_version := ReadVersion, reader_epoch := ReaderEpoch, s
     %% From here, the client does not know whether the transaction is
     %% committed, until the commit returns.
     ok = history(Tab, C, #{writes => canon(Writes), clears => canon(Clears), outcome => unknown}),
+    Txn = #{
+        read_version => ReadVersion,
+        reader_epoch => ReaderEpoch,
+        %% The read keys and the keys of the read ranges.
+        reads => lists:usort(canon(Reads ++ lists:append([keys_in(Range, Space) || Range <- Ranges]))),
+        writes => canon(Writes),
+        %% The keys that the transaction cleared and did not write.
+        clears => canon(Clears),
+        cleared => Cleared,
+        ranges => Ranges,
+        start => Start
+    },
+    commit(Tab, C, Tx, {Proxy, Epoch}, Txn, fun() -> count_forms(Tab, write, Writes, Space) end).
+
+%% Commits the transaction, and records the outcome. With an
+%% acknowledgement, the function records the row `Txn' with the index of
+%% the transaction in its batch and the stamp of the end.
+commit(Tab, C, Tx, {Proxy, Epoch}, Txn, Acknowledged) ->
+    Sent = erlang:monotonic_time(millisecond),
     try redwall:wait(redwall:commit(Tx)) of
         ok ->
             LSN = redwall:get_committed_version(Tx),
             <<LSN:64, Index:16>> = redwall:get_versionstamp(Tx),
             End = ets:update_counter(Tab, stamp, 1, {stamp, 0}),
             ok = history(Tab, C, #{outcome => committed, 'end' => End}),
-            true = ets:insert(Tab, {{txn, C}, #{
-                read_version => ReadVersion,
-                reader_epoch => ReaderEpoch,
-                %% The read keys and the keys of the read ranges.
-                reads => lists:usort(canon(Reads ++ lists:append([keys_in(Range, Space) || Range <- Ranges]))),
-                writes => canon(Writes),
-                %% The keys that the transaction cleared and did not write.
-                clears => canon(Clears),
-                cleared => Cleared,
-                ranges => Ranges,
-                %% The position of the transaction in its batch.
-                index => Index,
-                start => Start,
-                'end' => End
-            }}),
-            ok = count_forms(Tab, write, Writes, Space),
+            true = ets:insert(Tab, {{txn, C}, Txn#{index => Index, 'end' => End}}),
+            ok = Acknowledged(),
             true = ets:insert(Tab, {{ack, C}, Epoch, LSN})
     catch
         %% The error codes of FoundationDB. See `redwall'.
         error:{erlfdb_error, 1021} ->
             true = ets:insert(Tab, {{unknown, C}, Epoch}),
+            ok = unanswered(Tab, C, Proxy, erlang:monotonic_time(millisecond) - Sent),
             after_error(Tab, Tx, 1021);
+        error:{erlfdb_error, 1037} ->
+            %% The Proxy rejected the commit, because too many
+            %% transactions wait for the limit of the commit rate.
+            ok = history(Tab, C, #{outcome => not_committed}),
+            true = ets:insert(Tab, {{rejected, C}, process_behind}),
+            after_error(Tab, Tx, 1037);
         error:{erlfdb_error, 1020} ->
             ok = history(Tab, C, #{outcome => not_committed}),
             true = ets:insert(Tab, {{rejected, C}, not_committed}),
@@ -1505,6 +1565,15 @@ commit(Tab, C, Tx, #{read_version := ReadVersion, reader_epoch := ReaderEpoch, s
             true = ets:insert(Tab, {{rejected, C}, transaction_too_old}),
             after_error(Tab, Tx, 1007)
     end.
+
+%% In a run without faults, a Proxy that runs answers each commit before
+%% the time limit of the client, 5,000 ms. See `commit_answered' in
+%% `redwall_dst'.
+unanswered(Tab, C, Proxy, WaitedMs) ->
+    _ =
+        ets:lookup(Tab, rate) =:= [{rate, calm}] andalso WaitedMs >= 5000 andalso is_process_alive(Proxy) andalso
+            ets:insert(Tab, {{commit_unanswered, C}, #{client => C, waited_ms => WaitedMs}}),
+    ok.
 
 %% Adds `Fields' to the row of the client `C' for the external checker.
 %% See `redwall_dst_history'.

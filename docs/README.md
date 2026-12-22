@@ -18,7 +18,7 @@ documents state where redwall departs from the two sources.
 | [transactions.md](transactions.md) | The Proxy, the batches, the read versions and the Resolver |
 | [storage-server.md](storage-server.md) | The StorageServer, its store, the copy from another StorageServer, select and the mapped range read |
 | [client.md](client.md) | The client, the kinds of key and the idempotency ids |
-| [commit-rate.md](commit-rate.md) | The measurement of the lag of the StorageServers, and the design of the limit of the commit rate |
+| [commit-rate.md](commit-rate.md) | The limit of the commit rate by the lag of the StorageServers |
 | [cluster.md](cluster.md) | The ClusterController, the start of a node, the coordinators and the status |
 | [verification.md](verification.md) | The unit tests, the simulation with its invariants and results, and the planted defects |
 | [limitations.md](limitations.md) | The complete list of limitations |

@@ -615,6 +615,41 @@ a leader whose process stops after the commit. Trace validation checks
 the 280 runs against the model. See "Trace validation" below, and
 [formal/README.md](../formal/README.md), "Contents of Session.tla".
 
+### Runs with a limit of the commit rate
+
+The config `rate => true` makes the lag of the StorageServers limit the
+commits. See [commit-rate.md](commit-rate.md). A run has 160 operations,
+and 7 operations in 10 are transactions that write 1 or 2 keys without a
+read.
+
+| Setting | Value |
+|---|---|
+| Storage engine | `redwall_dst_slow_engine`, which waits for 40 ms before it writes a record |
+| Target and spring of the lag | 60 ms and 30 ms |
+| Time between two samples | 20 ms |
+| Lowest rate | 10 mutations per second |
+| Highest wait of a transaction | 300 ms |
+
+The runs have two checks in addition to the invariants of every run:
+
+| Check | Content |
+|---|---|
+| `rejected_not_in_log` | No LogServer that runs has a write of a rejected transaction |
+| `commit_answered` | In a run without faults, a Proxy that runs answers each commit within 5,000 ms |
+
+Results of 2026-12-22:
+
+| Test | Runs | Result |
+|---|---|---|
+| `rate_calm_test_` | 60 seeds without faults | No violation. 5,652 acknowledged transactions, 839 delayed transactions and 950 transactions with `process_behind` |
+| `rate_faults_test_` | 100 seeds with faults | No violation. 2,804 acknowledged transactions, 76 delayed transactions and 301 transactions with `process_behind` |
+| Planted defect `rate_commit`: the Proxy commits a transaction that it rejects | Seeds from 1 | Found at seed 4, `rejected_not_in_log` |
+| Planted defect `rate_lose`: the Proxy loses a waiting transaction | Seeds from 1 | Found at seed 4, `commit_answered` |
+
+The number of delayed transactions is a lower bound. The harness reads the
+number at each check, and does not count the delays between the last check
+and a kill of the process.
+
 ### Wider sweep of 2026-12-14
 
 A sweep outside `make dst` ran each test without a planted defect with 10
@@ -697,20 +732,25 @@ One operation of the model is one transaction. The state is the value of
 each of the 4 keys. A transaction of the client `C` sets a key to the
 value `{client, C}`, so each value is written at most once.
 
-Results of 2026-11-26. 17 tests pass in 6 min 26 s at the same time as
-`make dst`. 14 of them passed in 2 min 36 s alone. The seeds of the
-planted defects are the results of 2026-12-22.
+Results of 2026-12-22. The 18 tests pass in 4 min 57 s at the same time as
+`make trace`.
 
 | Runs | Seeds | Operations | Verdict |
 |---|---|---|---|
-| No faults | 40 | 2,663 | ok |
-| Faults | 100 | 2,771 | ok |
-| ClusterControllers and faults | 40 | 966 | ok |
-| The pop and kills of StorageServers | 30 | 1,769 | ok |
-| Mixed keys and faults | 40 | 1,197 | ok |
-| A peace cluster and faults | 40 | 967 | ok |
-| Watches and faults | 40 | 740 | ok |
-| Mixed keys, the pop and kills of StorageServers | 30 | 1,765 | ok |
+| No faults | 40 | 2,665 | ok |
+| Faults | 100 | 2,773 | ok |
+| ClusterControllers and faults | 40 | 1,055 | ok |
+| The pop and kills of StorageServers | 30 | 1,766 | ok |
+| Mixed keys and faults | 40 | 1,226 | ok |
+| A peace cluster and faults | 40 | 1,141 | ok |
+| Watches and faults | 40 | 789 | ok |
+| Mixed keys, the pop and kills of StorageServers | 30 | 1,803 | ok |
+| A limit of the commit rate and faults, with 80 operations in each run | 40 | 1,033 | ok |
+
+In the runs with a limit of the commit rate, the Proxy rejected 112
+transactions with `process_behind`. A run with 160 operations has more
+transactions at the same time, and Porcupine had no verdict for one
+history after 60 seconds.
 
 | Planted defect | First seed that Porcupine rejects | Invariants of the simulation at that seed |
 |---|---|---|
@@ -719,10 +759,15 @@ planted defects are the results of 2026-12-22.
 | `no_batch_check` | 1 | violation |
 | `no_write_range` | 8 | violation |
 | `no_equal_keys`, with mixed keys | 1 | violation |
-| `no_confirm` | 44 | violation |
+| `no_confirm` | 58 | violation |
 | `no_report` | 2 | violation |
 | `no_clear` | 2 | violation |
 | `no_copy_rows` | 11 | ok |
+
+The harness copies the history after eta has released the processes of the
+run. A client can write one more row in that time, so two histories of one
+seed can differ. On 2026-12-22, `no_clear` was found at seed 6 in one run of
+the suite and at seed 2 in the next run.
 
 Limitations of this check:
 
