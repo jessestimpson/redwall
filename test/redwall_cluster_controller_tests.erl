@@ -745,6 +745,49 @@ status_min_workers_test_() ->
         end
     end}.
 
+%% A cluster whose coordinated state is in a backend
+%% (`redwall_cstate_backend'), without a peace cluster and without a
+%% `redwall_cstate_local' process. The key `coordinators' of the
+%% configuration is `{backend, Module, Arg}'.
+backend_cluster_test_() ->
+    {timeout, 60, fun() ->
+        Tab = redwall_cstate_test_backend:new(),
+        Coordinators = {backend, redwall_cstate_test_backend, Tab},
+        Config = #{
+            coordinators => Coordinators,
+            worker => #{poll_ms => 20, candidate => maps:remove(coordinators, options(Coordinators))},
+            storage => #{poll_ms => 5}
+        },
+        Worker = redwall_cluster:worker(main),
+        try
+            {ok, _} = application:ensure_all_started(redwall),
+            %% A coordinator is a server of peace.
+            ?assertError({badarg, {coordinator, Coordinators}}, redwall:start_cluster(main, Config#{coordinator => #{id => {c1, node()}}})),
+            {ok, _} = redwall:start_cluster(main, Config),
+            ?assertEqual(Coordinators, redwall_cluster:servers(main)),
+            #{epoch := 1} = await_epoch(Worker, 1),
+            Db = redwall:open(),
+            ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, a, 1) end),
+            ?assertEqual(1, redwall:transactional(Db, fun(Tx) -> redwall:get(Tx, a) end)),
+            %% The backend has the ClusterController and the log system.
+            #{candidate := Leader} = redwall_worker:info(Worker),
+            ?assertMatch({ok, #{controller := {1, Leader}, current := #{epoch := 1}}}, redwall_cstate_test_backend:read(Tab, 1000)),
+            %% The process of the epoch stops. The next epoch is written
+            %% to the backend, and the data stays.
+            exit(hd(maps:get(proxies, redwall_worker:db_info(Worker))), kill),
+            #{epoch := 2} = await_epoch(Worker, 2),
+            ?assertMatch({ok, #{count := 2, current := #{epoch := 2}}}, redwall_cstate_test_backend:read(Tab, 1000)),
+            ?assertEqual(1, redwall:transactional(Db, fun(Tx) -> redwall:get(Tx, a) end)),
+            %% The status has no coordinators for a backend.
+            Healthy = fun() -> maps:get(healthy, redwall_status:status(#{cluster => main})) end,
+            ok = await(Healthy, 200),
+            ?assertMatch(#{epoch := 2, coordinators := #{total := 0}}, redwall_status:status(#{cluster => main}))
+        after
+            _ = application:stop(redwall),
+            redwall_cstate_test_backend:delete(Tab)
+        end
+    end}.
+
 %% Two clusters of the application on one node, with two storage engines.
 %% The clusters share no data: a write in one cluster is not in the other.
 %% The process of an epoch of one cluster stops, and the other cluster

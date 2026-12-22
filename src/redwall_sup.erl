@@ -74,6 +74,10 @@ init({cluster, Name, Config}) ->
     Storage = storage_children(Name, Config, Servers),
     {ok, {#{strategy => one_for_one}, Coordinator ++ Worker ++ Storage}}.
 
+%% A coordinator is a server of peace. A backend of the coordinated state
+%% (`redwall_cstate_backend') has none.
+cluster_child(_Name, #{coordinator := _Options, coordinators := Backend = {backend, _Module, _Arg}}) ->
+    error({badarg, {coordinator, Backend}});
 cluster_child(Name, Config) when is_atom(Name), is_map(Config) ->
     #{
         id => {cluster, Name},

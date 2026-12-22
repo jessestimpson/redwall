@@ -289,12 +289,14 @@ servers(#{}) ->
 
 %% The coordinators of the list of the coordinated state, or the servers
 %% of the option before `redwall_coordinator:form/1' has written a list.
-%% A `redwall_cstate_local' process is no coordinator.
+%% A `redwall_cstate_local' process and a backend
+%% (`redwall_cstate_backend') are no coordinators.
 coordinator_list(_Servers, #{coordinators := {Change, Coordinators}}) when Change > 0 ->
     Coordinators;
 coordinator_list(Servers, _CState) ->
     case redwall_cstate:server_list(Servers) of
         {local, _Server} -> [];
+        {backend, _Module, _Arg} -> [];
         Coordinators -> Coordinators
     end.
 

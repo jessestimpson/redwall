@@ -51,6 +51,7 @@ documents state where redwall departs from the two sources.
 | [src/redwall_worker.erl](../src/redwall_worker.erl) | The worker of one node, which starts roles for the ClusterController |
 | [src/redwall_coordinator.erl](../src/redwall_coordinator.erl) | A coordinator: a server of the peace cluster with the coordinated state on a disk |
 | [src/redwall_cstate_local.erl](../src/redwall_cstate_local.erl) | The coordinated state in one process, for tests and for the simulation |
+| [src/redwall_cstate_backend.erl](../src/redwall_cstate_backend.erl) | The behaviour of a module that keeps the coordinated state in a system other than peace |
 | [include/redwall_eta.hrl](../include/redwall_eta.hrl) | The header that puts a module under the parse transform of eta in the `dst` profile |
 | [dst/redwall_dst.erl](../dst/redwall_dst.erl) | The eta harness: the workload and the invariants |
 | [dst/redwall_dst_client.erl](../dst/redwall_dst_client.erl) | The processes that perform the operations of the simulation |

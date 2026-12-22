@@ -94,7 +94,7 @@ storage(Name) when is_atom(Name) ->
 %% configuration, this is the `persistent_term' with the key `term_key/1',
 %% which `redwall:start_cluster/2' writes from the list. The `id' of the
 %% key `coordinator' is the first server of that list. Another value of the key,
-%% for example `{local, Server}', is returned unchanged. See "Servers" in
+%% for example `{local, Server}' or `{backend, Module, Arg}', is returned unchanged. See "Servers" in
 %% `redwall_cstate'.
 -spec servers(name()) -> redwall_cstate:servers().
 servers(Name) when is_atom(Name) ->

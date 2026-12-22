@@ -52,7 +52,9 @@ model contains two of the four subjects.
   Each `lock`, `write` and `elect` value takes effect at most once in one
   order, an acknowledged value is not lost, and a read returns the result
   of every acknowledged value. peace provides the register. See
-  "Dependencies".
+  "Dependencies". With a backend of another application
+  (`redwall_cstate_backend`), the backend provides the register, and no
+  check of redwall covers it.
 - **A2. The assumptions of peace.** redwall inherits the assumptions `A1`
   to `A4`, `A6` and `A8` of the `VERIFIED.md` of peace. redwall does not
   use read leases or sessions, so `A5` and `A7` of peace do not apply.
@@ -325,6 +327,7 @@ leader is one atomic step.
 | `U6` | `redwall_coordinator:change/2` changes the coordinators from c1, c2 and c3 to c2, c3 and c4. After the change, the peace cluster has the new members, the coordinated state has the new list, and the `persistent_term` of the caller has the new list. The term of another process learns the list with its next read, and a lower number of changes does not replace a higher one. A process that names c1, c2 and c3 reads the coordinated state while c1 runs and after c1 stops. A list without a coordinator of the present list is refused. A second call with the same list changes nothing. A call after a change that stopped between the change of the members of peace and the write of the list completes the change. `redwall_coordinator:replace/2` makes a coordinator that lost its directory a member again. | `UNIT` | `change_test_` in `test/redwall_coordinator_tests.erl` and `learn_test` in `test/redwall_cstate_tests.erl`: two changes, 3 to 3 coordinators and 3 to 2 coordinators, on a peace cluster of 3 servers on one Erlang node, without faults. The reads of the test are repeated until they succeed. |
 | `U7` | The application starts two clusters on one node, `a` with the engine `ets` and `b` with `redwall_storage_test_engine`. Each cluster has its worker and StorageServer under the names of `redwall_cluster`. A write to one cluster is not visible in the other. `redwall_status:status/1` reports the engine and the durability of each cluster. A recovery of one cluster does not change the epoch of the other. `redwall:open/0` raises `{several_clusters, [a, b]}`. After `redwall:stop_cluster(a)`, cluster `b` keeps its epoch and its data, and `redwall:open/0` opens cluster `b`. | `UNIT` | `two_clusters_test_` in `test/redwall_cluster_controller_tests.erl`: one Erlang node, each cluster with a `redwall_cstate_local` process as its coordinated state. |
 | `U8` | `redwall:start_cluster/2` puts the `id` of the key `coordinator` first in the list of the coordinators, also when the key `coordinators` does not have it. With the list `[Down]`, where `Down` is a server on a node that does not run, the list of the node is `[Id, Down]`, and a read of the coordinated state succeeds and replaces the list with the list of the coordinated state. A read through `[Down, Id]` succeeds, and a read through `[Down]` returns `{error, nodedown}`. | `UNIT` | `local_coordinator_test_` in `test/redwall_coordinator_tests.erl`: one Erlang node, a peace cluster of 1 server. The test fails when `start_cluster/2` does not add the coordinator of the node. |
+| `U9` | The functions of `redwall_cstate` with `{backend, Module, Arg}` call `read/2` and `propose/3` of `Module`. With a backend that keeps the coordinated state as a binary in an ETS table and replaces it by a compare-and-set, `lock`, `write`, `elect` and `storage` give the replies of `redwall_cstate:apply/3`, a second application does not write, and `coordinators/4` returns `{error, {backend, Module}}`. A cluster with that backend in the key `coordinators` reaches epoch 1, commits and reads a key, and reaches epoch 2 with the key after a kill of the process of the epoch. `redwall:start_cluster/2` raises `badarg` for the key `coordinator` with a backend. | `UNIT` | `backend_test` and `transition_test` in `test/redwall_cstate_tests.erl`, and `backend_cluster_test_` in `test/redwall_cluster_controller_tests.erl`: one Erlang node, with `redwall_cstate_test_backend`. |
 
 ## Simulation runs
 
@@ -486,6 +489,14 @@ Entries without a planted defect that is specific to them:
   does. No check runs redwall on real Erlang nodes of which one does not
   run, and no check covers a connection that is lost after a request was
   sent.
+- **A backend of the coordinated state, outside `U9`.** `U9` covers the
+  calls of redwall to a backend, with a backend of the unit tests on
+  one node. No check covers a backend of another application: whether
+  its read is linearizable, whether its `propose/3` is atomic, and its
+  behaviour under faults. The simulation, the trace validation and the
+  Porcupine runs use a `redwall_cstate_local` process or a peace
+  cluster. Every entry that assumes `A1` holds for a backend only if the
+  backend provides the register of `A1`.
 - **Two clusters outside the bounds of `U7`, `B1` and `B2`.** The
   simulation runs a second cluster only with ClusterControllers, with a
   `redwall_cstate_local` process as its coordinated state, and with the

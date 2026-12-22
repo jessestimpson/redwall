@@ -76,7 +76,7 @@
 %% == Servers ==
 %%
 %% Each function of the client takes the servers of the coordinated state
-%% (`servers()') in one of three forms:
+%% (`servers()') in one of four forms:
 %%
 %% <ul>
 %% <li>A server of peace, or a list of servers of peace.</li>
@@ -85,6 +85,10 @@
 %%   reads the list of servers from the term at each call.</li>
 %% <li>`{local, Server}': a `redwall_cstate_local' process, for the
 %%   simulation and the unit tests.</li>
+%% <li>`{backend, Module, Arg}': a module with the behaviour
+%%   `redwall_cstate_backend', which keeps the coordinated state in
+%%   another system. `{local, Server}' is equal to
+%%   `{backend, redwall_cstate_local, Server}'.</li>
 %% </ul>
 %%
 %% With `{persistent_term, Key}', a read of the coordinated state compares
@@ -114,8 +118,15 @@
 -export([storage/4, forget_storage/3, reset/4, coordinators/4]).
 -export([put_servers/2, server_list/1, learn/2]).
 -export([init/1, apply/3]).
+-export([initial/0, transition/2]).
 
--export_type([state/0, log_system/0, old_log_system/0, epoch/0, version/0, owner/0]).
+-export_type([state/0, value/0, reply/0, log_system/0, old_log_system/0, epoch/0, version/0, owner/0]).
+
+%% A value that a client proposes, and the reply of its application. See
+%% "Values". A backend (`redwall_cstate_backend') does not interpret
+%% them.
+-type value() :: tuple().
+-type reply() :: term().
 
 -type epoch() :: pos_integer().
 -type version() :: non_neg_integer().
@@ -173,7 +184,8 @@
     peace:server_id()
     | [peace:server_id()]
     | {persistent_term, term()}
-    | {local, gen_server:server_ref()}.
+    | {local, gen_server:server_ref()}
+    | {backend, module(), term()}.
 
 -export_type([servers/0, coordinators/0]).
 
@@ -195,6 +207,8 @@ read(Servers) ->
 -spec read(servers(), timeout()) -> {ok, state()} | {error, term()}.
 read({local, Server}, Timeout) ->
     redwall_cstate_local:read(Server, Timeout);
+read({backend, Module, Arg}, Timeout) ->
+    Module:read(Arg, Timeout);
 read(Servers = {persistent_term, _Key}, Timeout) ->
     case read(server_list(Servers), Timeout) of
         {ok, State = #{coordinators := Coordinators}} ->
@@ -283,11 +297,15 @@ forget_storage(Servers, Node, Timeout) ->
 %% number of changes from `Change' to `Change + 1'. The function does not
 %% change the members of the peace cluster: `redwall_coordinator:change/3'
 %% does both. The result `{error, {change, Actual, Current}}' means that
-%% the number is not `Change'.
+%% the number is not `Change'. The result `{error, {backend, Module}}'
+%% means that `Servers' is a backend: the list of the coordinators is a
+%% list of servers of peace.
 -spec coordinators(servers(), non_neg_integer(), [peace:server_id()], timeout()) ->
     {ok, pos_integer()}
     | {error, {change, non_neg_integer(), [peace:server_id()]}}
     | {error, term()}.
+coordinators({backend, Module, _Arg}, _Change, _Coordinators, _Timeout) ->
+    {error, {backend, Module}};
 coordinators(Servers, Change, Coordinators, Timeout) ->
     propose(Servers, {coordinators, Change, Coordinators}, Timeout).
 
@@ -301,12 +319,15 @@ put_servers(Key, Coordinators) when is_list(Coordinators) ->
 
 %% @doc The list of the servers of peace that `Servers' names. A
 %% `persistent_term' that does not exist raises `badarg'.
--spec server_list(servers()) -> [peace:server_id()] | {local, gen_server:server_ref()}.
+-spec server_list(servers()) ->
+    [peace:server_id()] | {local, gen_server:server_ref()} | {backend, module(), term()}.
 server_list({persistent_term, Key}) ->
     {_Change, Coordinators} = persistent_term:get(Key),
     Coordinators;
 server_list(Local = {local, _Server}) ->
     Local;
+server_list(Backend = {backend, _Module, _Arg}) ->
+    Backend;
 server_list(Servers) when is_list(Servers) ->
     Servers;
 server_list(Server) ->
@@ -337,6 +358,8 @@ put_if_changed(Key, Term) ->
 
 propose({local, Server}, Value, Timeout) ->
     redwall_cstate_local:propose(Server, Value, Timeout);
+propose({backend, Module, Arg}, Value, Timeout) ->
+    Module:propose(Arg, Value, Timeout);
 propose(Servers = {persistent_term, _Key}, Value, Timeout) ->
     propose(server_list(Servers), Value, Timeout);
 propose(Servers, Value, Timeout) ->
@@ -348,6 +371,21 @@ propose(Servers, Value, Timeout) ->
         {error, Reason} ->
             {error, Reason}
     end.
+
+%% @doc The first coordinated state, for a backend
+%% (`redwall_cstate_backend').
+-spec initial() -> state().
+initial() ->
+    init([]).
+
+%% @doc Applies the value `Value' to the coordinated state `State', for a
+%% backend. The result is the new state and the reply to the client that
+%% proposed the value. A value that is not valid leaves the state
+%% unchanged, with the reply `{error, badarg}'.
+-spec transition(value(), state()) -> {state(), reply()}.
+transition(Value, State) ->
+    %% `apply/3' does not read the metadata of peace.
+    ?MODULE:apply(#{index => 1}, Value, State).
 
 %% @private
 -spec init(term()) -> state().

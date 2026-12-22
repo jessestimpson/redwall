@@ -184,6 +184,55 @@ coordinators_is_compare_and_set_test() ->
     %% An empty list is not a list of coordinators.
     ?assertEqual({S2, {error, badarg}}, redwall_cstate:apply(?META, {coordinators, 2, []}, S2)).
 
+%% The functions of `redwall_cstate' with a backend
+%% (`redwall_cstate_backend'): `{backend, Module, Arg}' calls `read/2' and
+%% `propose/3' of `Module'. The test uses `redwall_cstate_test_backend',
+%% which has no process, and `redwall_cstate_local'.
+backend_test() ->
+    Tab = redwall_cstate_test_backend:new(),
+    Servers = {backend, redwall_cstate_test_backend, Tab},
+    try
+        ?assertEqual({ok, redwall_cstate:initial()}, redwall_cstate:read(Servers)),
+        {ok, 1, _} = redwall_cstate:lock(Servers, 0, a),
+        ok = redwall_cstate:write(Servers, 1, a, logs(1), undefined),
+        ?assertEqual({error, {count, 1}}, redwall_cstate:lock(Servers, 0, b)),
+        {ok, 1} = redwall_cstate:elect(Servers, 0, self()),
+        ?assertEqual({error, {term, 1, self()}}, redwall_cstate:elect(Servers, 0, spawn(fun() -> ok end))),
+        ok = redwall_cstate:storage(Servers, node(), self(), 1000),
+        {ok, State} = redwall_cstate:read(Servers, 1000),
+        ?assertMatch(#{count := 1, owner := a, current := #{epoch := 1}, controller := {1, _}}, State),
+        ?assertEqual(#{node() => self()}, maps:get(storages, State)),
+        ?assertEqual(4, redwall_cstate_test_backend:version(Tab)),
+        %% A second application gives the same reply and does not write.
+        ?assertMatch({ok, 1, _}, redwall_cstate:lock(Servers, 0, a)),
+        ?assertEqual({ok, 1}, redwall_cstate:elect(Servers, 0, self())),
+        ?assertEqual(4, redwall_cstate_test_backend:version(Tab)),
+        %% The list of the coordinators is a list of servers of peace.
+        ?assertEqual({error, {backend, redwall_cstate_test_backend}}, redwall_cstate:coordinators(Servers, 0, [{c1, n1}], 1000)),
+        ?assertMatch({ok, #{coordinators := {0, []}}}, redwall_cstate:read(Servers)),
+        ?assertEqual(Servers, redwall_cstate:server_list(Servers))
+    after
+        redwall_cstate_test_backend:delete(Tab)
+    end,
+    %% The backend returns an error after the loss of its table.
+    ?assertEqual({error, noproc}, redwall_cstate:read(Servers)),
+    ?assertEqual({error, noproc}, redwall_cstate:lock(Servers, 1, b)),
+    %% `redwall_cstate_local' is a backend.
+    {ok, Local} = redwall_cstate_local:start(#{}),
+    try
+        {ok, 1, _} = redwall_cstate:lock({backend, redwall_cstate_local, Local}, 0, a),
+        ?assertMatch({ok, #{count := 1, owner := a}}, redwall_cstate:read({local, Local}))
+    after
+        redwall_cstate_local:stop(Local)
+    end.
+
+%% `transition/2' is `apply/3' without the metadata of peace.
+transition_test() ->
+    S0 = redwall_cstate:initial(),
+    ?assertEqual(redwall_cstate:init([]), S0),
+    ?assertEqual(redwall_cstate:apply(?META, {lock, 0, a}, S0), redwall_cstate:transition({lock, 0, a}, S0)),
+    ?assertEqual({S0, {error, badarg}}, redwall_cstate:transition(unknown, S0)).
+
 %% A read through a `persistent_term' writes a list of the coordinated state
 %% with a higher number of changes to the term, and no other list.
 learn_test() ->

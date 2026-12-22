@@ -153,6 +153,11 @@
 - The simulation changes and replaces coordinators one at a time, in a
   peace cluster of 3 servers. No simulation test changes the number of
   coordinators.
+- A backend of the coordinated state (`redwall_cstate_backend`) has no
+  coordinators: `redwall_coordinator` and the change of the
+  coordinators do not work with it. redwall contains no backend for a
+  system other than peace, and no check covers a backend of another
+  application.
 - The coordinators of two clusters on one node are two servers of peace
   with two ids. The clusters share no coordinator.
 - The simulation runs two clusters on the same nodes only with

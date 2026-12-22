@@ -127,13 +127,14 @@ Example, for a node that runs every role of the cluster `main`:
 ### Servers of the coordinated state
 
 A process names the coordinated state with the option `coordinators`
-(`redwall_cstate:servers()`). The option has one of three forms:
+(`redwall_cstate:servers()`). The option has one of four forms:
 
 | Form | Meaning |
 |---|---|
 | A list of servers of peace | The process uses this list at each call |
 | `{persistent_term, Key}` | The process reads the list from a `persistent_term` of its node at each call |
 | `{local, Server}` | A `redwall_cstate_local` process, for the simulation and the unit tests |
+| `{backend, Module, Arg}` | A module with the behaviour `redwall_cstate_backend`, which keeps the coordinated state in another system. See "Backend of the coordinated state" |
 
 `start_cluster/2` writes the list of the key `coordinators` to the
 `persistent_term` `redwall_cluster:term_key(Name)`, and `stop_cluster/1`
@@ -153,8 +154,8 @@ that time. The term is written once for each change, because a write of a
 `persistent_term` starts a global garbage collection.
 
 A value of `coordinators` that is not a list, for example
-`{local, Server}`, is given to the worker and the StorageServer
-unchanged.
+`{local, Server}` or `{backend, Module, Arg}`, is given to the worker
+and the StorageServer unchanged.
 
 peace sends a request to the servers of a list in order:
 
@@ -183,6 +184,56 @@ the node to a member:
   runs, and was removed after it applied the change, names the leader. A
   server on a node that does not run delays each read by the attempt to
   connect.
+
+### Backend of the coordinated state
+
+redwall keeps the coordinated state in a peace cluster by default. An
+application can keep the coordinated state in another system that has a
+linearizable register, with a module that has the behaviour
+[`redwall_cstate_backend`](../src/redwall_cstate_backend.erl). redwall
+has no dependency on such a system and contains no such module, except
+`redwall_cstate_local` for the tests and the simulation.
+
+The behaviour has two callbacks:
+
+| Callback | Requirement |
+|---|---|
+| `read(Arg, Timeout)` | Returns `{ok, State}` or `{error, Reason}`. The read is linearizable |
+| `propose(Arg, Value, Timeout)` | Replaces the state `State` with the first element of `redwall_cstate:transition(Value, State)` in one atomic step, and returns the second element, or `{error, Reason}` |
+
+The first state is `redwall_cstate:initial()`. The backend does not
+interpret a value or a state. Both contain process identifiers, so the
+backend stores them as Erlang terms, for example with
+`term_to_binary/1`.
+
+`propose/3` can apply a value and return an error, for example after a
+timeout. redwall proposes the value again, and each value gives the same
+reply at a second application for the same owner.
+
+A cluster uses a backend through the key `coordinators`:
+
+```erlang
+{ok, _} = redwall:start_cluster(main, #{
+    coordinators => {backend, my_backend, Arg},
+    worker => #{candidate => #{}},
+    storage => #{}
+}).
+```
+
+Every node of the cluster names the same backend, and `Arg` is sent to
+the nodes on which the ClusterController recruits a role. `Arg` is
+therefore a term that has the same meaning on every node.
+
+Limitations of a backend:
+
+- The key `coordinator` is not allowed with a backend. `start_cluster/2`
+  raises `{badarg, {coordinator, Backend}}`.
+- `redwall_coordinator` and `redwall_cstate:coordinators/4` do not work
+  with a backend. `coordinators/4` returns `{error, {backend, Module}}`.
+- `redwall_status:status/1` reports 0 coordinators.
+- The safety of redwall depends on the two requirements of the
+  callbacks. The checks of redwall do not cover a backend of another
+  application.
 
 ### Coordinators
 

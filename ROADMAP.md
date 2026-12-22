@@ -70,6 +70,10 @@ before the commit path is complete.
 - [ ] Simulate two clusters that both have a peace cluster as the
       coordinated state, and change the coordinators of the second
       cluster.
+- [x] Accept a backend of the coordinated state that another
+      application defines (`redwall_cstate_backend`), so that a cluster
+      can keep the coordinated state in a system other than peace.
+      redwall contains no such backend and has no dependency on one.
 - [ ] Decide whether a node keeps the list of the coordinators that it
       learned over its stop, as FoundationDB keeps the cluster file, so
       that the configuration of a node need not change after a change of

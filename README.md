@@ -16,7 +16,9 @@ transaction system of FoundationDB, and follows this paper:
   [erlfdb](https://github.com/foundationdb-beam/erlfdb), the Erlang
   client of FoundationDB.
 - A [peace](https://github.com/jessestimpson/peace) cluster has the role
-  of the Coordinators.
+  of the Coordinators. Another application can keep the coordinated
+  state in another system, with a module that has the behaviour
+  `redwall_cstate_backend`. redwall contains no such module.
 - A cluster is configured with a storage engine. redwall has one
   engine, `ets`, which keeps the data in memory. See "Limitations".
 
@@ -189,7 +191,7 @@ Each module also has its design in its module documentation.
 
 | Level | What it checks | Command | Time |
 |---|---|---|---|
-| Unit tests | Each module, and clusters on one node and on two Erlang nodes. 147 tests | `make test` | 40 seconds |
+| Unit tests | Each module, and clusters on one node and on two Erlang nodes. 150 tests | `make test` | 40 seconds |
 | Simulation | The whole system under the scheduler and the simulated network of [eta](https://github.com/jessestimpson/eta), with kills, partitions, and lost and delayed messages. 95 tests with about 3,060 seeds and 38 planted defects | `make dst` | about 10 minutes |
 | Strict serializability | The client histories of 360 simulation runs, with [Porcupine](https://github.com/anishathalye/porcupine), a checker that shares no code with redwall. 17 tests with 9 planted defects | `make porcupine` | 3 to 7 minutes |
 | Trace validation | 220 simulation runs are behaviours of the TLA+ model of the logging protocol, the recovery, the read versions and the StorageServer, and 280 simulation runs with sessions are behaviours of the TLA+ model of the sessions, checked with TLC. 20 tests with 12 planted defects | `make trace` | 17 minutes |

@@ -5,7 +5,9 @@
 %% register with atomic operations of `formal/Recovery.tla'.
 %%
 %% The functions of `redwall_cstate' accept `{local, Server}' in the place
-%% of the servers of a peace cluster, where `Server' is this process.
+%% of the servers of a peace cluster, where `Server' is this process. The
+%% module has the behaviour `redwall_cstate_backend', so
+%% `{backend, redwall_cstate_local, Server}' selects the same process.
 %%
 %% The coordinated state of this process is lost when the process stops.
 %%
@@ -21,6 +23,7 @@
 -module(redwall_cstate_local).
 
 -behaviour(gen_server).
+-behaviour(redwall_cstate_backend).
 
 -include("redwall_eta.hrl").
 -eta_observe(all).
@@ -72,14 +75,13 @@ call(Server, Request, Timeout) ->
 -spec init(options()) -> {ok, state()}.
 init(Options) ->
     Cas = {maps:get(cas, Options, true), maps:get(elect_cas, Options, true)},
-    {ok, {redwall_cstate:init([]), Cas}}.
+    {ok, {redwall_cstate:initial(), Cas}}.
 
 %% @private
 handle_call(read, _From, State = {CState, _Cas}) ->
     {reply, {ok, CState}, State};
 handle_call({propose, Value}, _From, {CState, Cas}) ->
-    %% `redwall_cstate:apply/3' does not read the metadata of peace.
-    {Applied, Reply} = redwall_cstate:apply(#{index => 1}, Value, without_cas(Value, CState, Cas)),
+    {Applied, Reply} = redwall_cstate:transition(Value, without_cas(Value, CState, Cas)),
     {reply, Reply, {Applied, Cas}}.
 
 %% @private
