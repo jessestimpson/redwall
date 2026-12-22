@@ -365,6 +365,8 @@ Every run has:
 
 - 80 operations
 - 3 LogServers for each epoch, with a replication degree of 2
+- 1 LogServer in 2 with one record in each answer to a StorageServer
+  (`tail_bytes` of 1)
 - 1, 2 or 3 StorageServers
 - a network that loses 0.1% of the messages between nodes and delays 20%
   of them, in the runs with faults
@@ -378,7 +380,7 @@ Every run has:
 | `TLC` | Reachability configs. Each config reaches a state that the properties depend on. | 26 |
 | `SIM` | Planted defects in the code or in the harness. Each one is found by an invariant or by a check at the end of a run. `watch_no_trigger` and `watch_no_verify` are also found in the runs with clears, and `watch_no_trigger` in the runs of `H6`. `row_before_history` is found only in a run with preemption points: at seed 25 of the runs with the pop of `G4`, and in none of the 60 runs of seeds 1 to 60 without the option. The 6 planted defects of the sessions are found in the runs of `S1`: `session_long_lease` and `session_no_fence` by `session_lease`, `session_no_check` and `session_no_clear` by `session_keys`, `session_clear_all` by `session_range`, and `session_no_end` by `session_final`. | 38 |
 | `SIM` | Defects that were planted in the source on 2026-11-23 and are not in the repository | 6 |
-| `PORC` | Planted defects of the simulation whose history Porcupine rejects: `no_check`, `no_range_check`, `no_batch_check`, `no_write_range`, `no_equal_keys`, `no_confirm`, `no_report`, `no_clear` and `no_copy_rows`. For each one, Porcupine accepts the history of the same seed without the defect. Porcupine rejects `no_copy_rows` at seed 10, where no invariant of the simulation is violated. | 9 |
+| `PORC` | Planted defects of the simulation whose history Porcupine rejects: `no_check`, `no_range_check`, `no_batch_check`, `no_write_range`, `no_equal_keys`, `no_confirm`, `no_report`, `no_clear` and `no_copy_rows`. For each one, Porcupine accepts the history of the same seed without the defect. Porcupine rejects `no_copy_rows` at seed 11, where no invariant of the simulation is violated. | 9 |
 | `TRACE` | Planted defects of the simulation whose trace TLC rejects: `ack_replicas`, `no_cas`, `no_report`, `no_push_order`, `no_copy`, `no_confirm` and `no_rollback`. For each one, TLC accepts the trace of the same seed without the defect. TLC rejects `ack_replicas` and `no_confirm` at seed 1, where no invariant of the simulation is violated. | 7 |
 | `TRACE` | Planted defects of the sessions whose trace TLC rejects against `Session.tla`: `session_long_lease` at the `Receive` action of seed 1, `session_no_check` at a `TxnBegin` action of seed 4, `session_no_clear` and `session_clear_all` at a `JobCommit` action of seed 2, and `session_no_fence` at a `JobCommit` action of seed 9. For each one, TLC accepts the trace of the same seed without the defect. At seed 1, no invariant of the simulation is violated with `session_long_lease`. | 5 |
 
@@ -610,8 +612,8 @@ Entries without a planted defect that is specific to them:
 |---|---|---|---|---|
 | `UNIT` | `make test` | 40 seconds | Yes, on each push | |
 | `SIM` | `make dst` | about 10 minutes | Yes, on each push | |
-| `TRACE` | `make trace`. The command needs Java. | 17 minutes | No | 2026-12-21: 20 tests passed in 16 min 43 s, with peace at commit `2cdddf0`. |
-| `PORC` | `make porcupine`. The command needs Go. | 3 to 7 minutes | No | 2026-12-22: 17 tests passed in 4 min 31 s, with peace at commit `e1a1e4f`. |
+| `TRACE` | `make trace`. The command needs Java. | 17 minutes | No | 2026-12-22: 20 tests passed in 17 min 46 s, with peace at commit `e1a1e4f`. |
+| `PORC` | `make porcupine`. The command needs Go. | 3 to 7 minutes | No | 2026-12-22: 17 tests passed in 7 min 42 s, at the same time as `make dst`, with peace at commit `e1a1e4f`. |
 | `TLC`, quick configs | `make tlc` | about 10 minutes | Yes, on each change in `formal/` | 2026-12-21: the 13 configs that must pass passed, and the 19 configs with a planted bug and the 26 reachability configs each produced a violation, in 9 min 27 s. |
 | `TLC`, Recovery with 3 epochs | `make tlc-long` | about 4 hours | On a manual start | Commit `1b56582` of 2026-11-22. `Recovery.tla` has changed only in comments since that commit. |
 

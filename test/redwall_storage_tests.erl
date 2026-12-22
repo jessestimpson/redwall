@@ -15,6 +15,7 @@ storage_test_() ->
         fun(Ids) -> {timeout, 30, fun() -> epochs(Ids) end} end,
         fun(Ids) -> {timeout, 30, fun() -> rollback(Ids) end} end,
         fun(Ids) -> {timeout, 30, fun() -> starts_late(Ids) end} end,
+        fun(Ids) -> {timeout, 30, fun() -> small_tail_answers(Ids) end} end,
         fun(Ids) -> {timeout, 30, fun() -> many_versions(Ids) end} end,
         fun(Ids) -> {timeout, 60, fun() -> copy(Ids) end} end,
         fun(Ids) -> {timeout, 60, fun() -> pop(Ids) end} end,
@@ -478,6 +479,22 @@ starts_late(Ids) ->
     ?assertEqual({ok, 1}, redwall_storage:read(Storage, y, 2005)),
     ?assertEqual({ok, 3}, redwall_storage:read(Storage, z, 2005)),
     ?assertEqual({ok, 1}, redwall_storage:read(Storage, x, 3)).
+
+%% A StorageServer that is behind applies every record of an ended epoch
+%% and of the current epoch, when each answer of a LogServer has one
+%% record.
+small_tail_answers(Ids) ->
+    Recruit = fun(LogOptions) -> redwall_log:start(LogOptions#{tail_bytes => 1}) end,
+    Options = #{coordinators => Ids, logs => 3, replication => 2, lock_timeout_ms => 200, versions_per_second => 0, recruit => Recruit},
+    Commit = fun(Proxy, Keys) -> lists:last([element(2, {ok, _} = redwall_epoch:commit(Proxy, #{writes => [{K, K}]})) || K <- Keys]) end,
+    {ok, P1} = redwall_epoch:start(Options),
+    _ = Commit(P1, lists:seq(1, 50)),
+    {ok, P2} = redwall_epoch:start(Options),
+    Last = Commit(P2, lists:seq(51, 100)),
+    Storage = storage(Ids),
+    ok = await_version(Storage, Last),
+    ?assertEqual({ok, [{K, K} || K <- lists:seq(1, 100)]}, redwall_storage:read_range(Storage, 0, 101, Last)),
+    [exit(Pid, kill) || Pid <- [Storage, P1, P2]].
 
 %% A StorageServer with peers copies the data from a peer that has data,
 %% and reads the log from the version of the copy.

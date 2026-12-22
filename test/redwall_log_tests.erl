@@ -190,3 +190,30 @@ tail_test() ->
     ?assertEqual({ok, [], true, 3}, answer(R4)),
     ?assertEqual({ok, [{4, 3, {body, d}}], true, 3}, redwall_log:tail(Log, 3)),
     redwall_log:stop(Log).
+
+%% An answer to a tail request ends when the size of its bodies reaches
+%% `tail_bytes', and has at least one record. The flag of a stopped
+%% LogServer is `true' only with the last record.
+tail_bytes_test() ->
+    Body = {body, <<0:8000>>},
+    %% 2 bodies of 1,000 bytes reach the limit, and 1 body does not.
+    Log = start(#{epoch => 1, tail_bytes => 1500}),
+    [{ok, LSN} = redwall_log:push(Log, 1, LSN - 1, LSN, 0, Body) || LSN <- lists:seq(1, 5)],
+    LSNs = fun({ok, Records, Stopped, 0}) -> {[LSN || {LSN, _Prev, _Body} <- Records], Stopped} end,
+    ?assertEqual({[1, 2], false}, LSNs(redwall_log:tail(Log, 0))),
+    ?assertEqual({[3, 4], false}, LSNs(redwall_log:tail(Log, 2))),
+    ?assertEqual({[5], false}, LSNs(redwall_log:tail(Log, 4))),
+    {ok, _} = redwall_log:lock(Log, 2),
+    ?assertEqual({[1, 2], false}, LSNs(redwall_log:tail(Log, 0))),
+    ?assertEqual({[3, 4], false}, LSNs(redwall_log:tail(Log, 2))),
+    %% The answer has the last record, and the limit is reached with it.
+    ?assertEqual({[4, 5], true}, LSNs(redwall_log:tail(Log, 3))),
+    ?assertEqual({[5], true}, LSNs(redwall_log:tail(Log, 4))),
+    ?assertEqual({[], true}, LSNs(redwall_log:tail(Log, 5))),
+    redwall_log:stop(Log),
+    %% A body above the limit is in an answer of its own.
+    Small = start(#{epoch => 1, tail_bytes => 1}),
+    [{ok, LSN} = redwall_log:push(Small, 1, LSN - 1, LSN, 0, Body) || LSN <- [1, 2]],
+    ?assertEqual({[1], false}, LSNs(redwall_log:tail(Small, 0))),
+    ?assertEqual({[2], false}, LSNs(redwall_log:tail(Small, 1))),
+    redwall_log:stop(Small).

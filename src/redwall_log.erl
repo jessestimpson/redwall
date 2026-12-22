@@ -49,7 +49,7 @@
 %% == Tail ==
 %%
 %% A StorageServer reads the records with the request `{tail, After}'
-%% (`tail/2'). The LogServer answers with the stored records above `After'
+%% (`tail/2'). The LogServer answers with the stored records above `After',
 %% with a flag that tells whether the LogServer is stopped, and with the
 %% Known Committed Version of the LogServer. No recovery discards a record
 %% at or below that version, because the Recovery Version is at or above
@@ -60,8 +60,20 @@
 %% request of the same process replaces the waiting one, which gets no
 %% answer.
 %%
-%% The peek of FoundationDB waits for new records in the same way. This
-%% part is not in the paper.
+%% An answer has a limit in bytes, the option `tail_bytes'. The LogServer
+%% adds records to the answer in the order of the LSNs until the size of
+%% their bodies reaches the limit, so an answer has at least one record.
+%% The size is that of the external term format. The StorageServer asks for
+%% the next records after each answer. The flag of a stopped LogServer is
+%% `true' only in an answer with the last record.
+%%
+%% Without the limit, the answer to a StorageServer that is behind has
+%% every record that it has not received. The LogServer stores no record
+%% while it builds and sends the answer. In a benchmark on 2026-12-22,
+%% one answer took up to 303 ms, and the commits waited for that time.
+%%
+%% The peek of FoundationDB waits for new records in the same way, and
+%% also has a limit in bytes. This part is not in the paper.
 %%
 %% == Pop ==
 %%
@@ -177,7 +189,10 @@
     %% default is `true'. `false' is a planted defect for the simulation:
     %% the LogServer stores a record whose previous record it does not
     %% have.
-    order => boolean()
+    order => boolean(),
+    %% The size in bytes at which the LogServer ends an answer to a tail
+    %% request. The default is 500,000. See "Tail".
+    tail_bytes => pos_integer()
 }.
 
 -type info() :: #{
@@ -201,6 +216,11 @@
 
 -type tail_answer() :: {ok, [record()], boolean(), version()} | {popped, version()}.
 
+%% The default of the option `tail_bytes'. The value is below the default
+%% size of the buffer of a connection between two nodes (1 MB). The VM
+%% suspends a process that sends to a connection with a full buffer.
+-define(TAIL_BYTES, 500000).
+
 -record(state, {
     epoch :: epoch(),
     dv :: version(),
@@ -216,6 +236,7 @@
     waiting = #{} :: #{version() => waiting_push()},
     %% The option `order'.
     order = true :: boolean(),
+    tail_bytes = ?TAIL_BYTES :: pos_integer(),
     %% Caller -> {From, After}: the tail requests that wait for a record.
     tails = #{} :: #{pid() => {gen_server:from(), version()}},
     stopped_by :: epoch() | undefined,
@@ -405,12 +426,13 @@ peek(Log, After, UpTo, Timeout) ->
 tail(Log, After) ->
     tail(Log, After, ?TIMEOUT_MS).
 
-%% @doc Returns the stored records above `After', whether the LogServer is
+%% @doc Returns stored records above `After', whether the LogServer is
 %% stopped, and the Known Committed Version of the LogServer. The call
 %% waits while the LogServer has no record above `After' and is not
 %% stopped. The result is `{popped, Popped}' if `After' is below the
 %% popped version `Popped' of the LogServer: the LogServer has discarded
-%% records above `After'.
+%% records above `After'. The result has a limit in bytes. If the result
+%% does not have the last record, its flag is `false'.
 -spec tail(gen_server:server_ref(), version(), timeout()) -> tail_answer().
 tail(Log, After, Timeout) ->
     gen_server:call(Log, {tail, After}, Timeout).
@@ -447,6 +469,7 @@ init(Options = #{epoch := Epoch}) ->
                 dv = Start,
                 kcv = maps:get(kcv, Options, 0),
                 order = maps:get(order, Options, true),
+                tail_bytes = maps:get(tail_bytes, Options, ?TAIL_BYTES),
                 records = table_of_copied_records(Copied)
             }};
         Above ->
@@ -621,8 +644,24 @@ handle_tail(After, From = {Caller, _Tag}, State = #state{tails = Tails}) ->
     end.
 
 -spec tail_answer(version(), #state{}) -> tail_answer().
-tail_answer(After, #state{kcv = KCV, stopped_by = StoppedBy, records = Records}) ->
-    {ok, records_between(Records, After, infinity), StoppedBy =/= undefined, KCV}.
+tail_answer(After, State = #state{kcv = KCV, stopped_by = StoppedBy, records = Records}) ->
+    {Answered, IsLast} = tail_records(Records, After, State#state.tail_bytes),
+    {ok, Answered, IsLast andalso StoppedBy =/= undefined, KCV}.
+
+%% The records above `After' until the size of their bodies reaches
+%% `Bytes', and whether the last record of the LogServer is among them.
+-spec tail_records(ets:table(), version(), integer()) -> {[record()], boolean()}.
+tail_records(Records, After, Bytes) ->
+    case ets:next(Records, After) of
+        '$end_of_table' ->
+            {[], true};
+        _LSN when Bytes =< 0 ->
+            {[], false};
+        LSN ->
+            [Record = {LSN, _Prev, Body}] = ets:lookup(Records, LSN),
+            {Rest, IsLast} = tail_records(Records, LSN, Bytes - erlang:external_size(Body)),
+            {[Record | Rest], IsLast}
+    end.
 
 -spec info_of_state(#state{}) -> info().
 info_of_state(State) ->

@@ -1292,13 +1292,19 @@ no_push_order_is_found_test_() ->
 
 %% A planted defect: a StorageServer that copies from another
 %% StorageServer stores no row of the copy. A client then reads a key from
-%% it that an earlier transaction wrote.
+%% it that an earlier transaction wrote. `replicas_agree' can find the
+%% defect at an earlier seed: a clear of a key adds no version to a
+%% StorageServer without the row of the key.
 no_copy_rows_is_found_test_() ->
-    {timeout, ?TIMEOUT, fun() ->
-        {Seed, Violation} = first_violation(lists:seq(1, 300), fun(Seed) -> opts(Seed, #{mode => no_copy_rows}) end),
-        ?debugFmt("no_copy_rows: seed ~p, ~p", [Seed, Violation]),
-        ?assertMatch(#{property := read_value}, Violation)
-    end}.
+    {timeout, ?TIMEOUT, fun() -> no_copy_rows_is_found(lists:seq(1, 300)) end}.
+
+no_copy_rows_is_found(Seeds) ->
+    {Seed, Violation = #{property := Property}} = first_violation(Seeds, fun(Seed) -> opts(Seed, #{mode => no_copy_rows}) end),
+    ?debugFmt("no_copy_rows: seed ~p, ~p", [Seed, Violation]),
+    case Property of
+        read_value -> ok;
+        replicas_agree -> no_copy_rows_is_found([Later || Later <- Seeds, Later > Seed])
+    end.
 
 %% The workload `conflict': 2 clients read and write key 1 at the same time.
 %% Without a defect the run passes, so the Resolver rejects one of the 2

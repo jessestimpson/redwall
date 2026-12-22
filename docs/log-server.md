@@ -15,6 +15,12 @@ A LogServer stores the log records of one epoch (paper, section 2.4.3).
 - A locked LogServer does not answer the lock of a lower epoch.
 - A LogServer discards the records that every StorageServer of the
   cluster has stored. See "Pop".
+- A LogServer answers a StorageServer with the records that the
+  StorageServer has not received. The LogServer ends the answer when the
+  size of the bodies reaches 500,000 bytes (`tail_bytes`). The
+  StorageServer asks for the next records after each answer. The LogServer
+  stores no record while it builds and sends an answer, so an answer
+  without a limit delays every commit.
 
 The first four rules are the actions `Persist` and `LockLog` of the
 model.

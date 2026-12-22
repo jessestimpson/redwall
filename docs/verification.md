@@ -242,7 +242,7 @@ operations of the 52 earlier tests are unchanged:
 | The same seed gives the same trace, the trace replays, and the audit of eta reports nothing | 12 seeds with mixed keys and 8 seeds with clears and late watches, 3 runs each | Pass |
 | Planted defect `no_equal_keys`: the Resolver compares the keys and the bounds of its rows with `=:=` | Seeds from 1, mixed keys | Found at seed 1, `no_conflict`. Not found with the packed keys in 300 seeds with faults and 100 seeds without faults |
 | Planted defect `no_push_order`: a LogServer stores a record whose previous record has not arrived | Seeds from 1, runs with faults | Found at seed 48, `chain`. Also found at seed 48 when every Proxy has a `batch_depth` of 1 |
-| Planted defect `no_copy_rows`: a StorageServer stores no row of a copy | Seeds from 1, runs with faults | Found at seed 15, `read_value` |
+| Planted defect `no_copy_rows`: a StorageServer stores no row of a copy | Seeds from 1, runs with faults | Found at seed 9, `replicas_agree`, and at seed 15, `read_value` |
 | Planted defect `watch_no_trigger` with clears | Seeds from 1, runs without faults | Found at seed 1, `watch_fires` |
 | Planted defect `watch_no_verify` with clears | Seeds from 1, runs with faults | Found at seed 1, `watch_change` |
 | Planted defect `watch_no_trigger` with late watches | Seeds from 1, with and without the pop | Found at seed 1 in both kinds of run, `watch_fires` of a late watch |
@@ -267,6 +267,9 @@ after that run and passes in 22 s. The checks of the client in that run:
 
 The process of an epoch has `batch_depth` 1 in 1 epoch of 2, and 3 in
 the others.
+
+1 LogServer in 2 has a `tail_bytes` of 1. Each of its answers to a
+StorageServer has one record.
 
 On 2026-11-23, six defects were planted in the source one at a time, to
 check that the invariants of the client fail. The defects are not part
@@ -712,7 +715,7 @@ Results of 2026-11-26. 17 tests pass in 6 min 26 s at the same time as
 | `no_confirm` | 58 | violation |
 | `no_report` | 2 | violation |
 | `no_clear` | 2 | violation |
-| `no_copy_rows` | 10 | ok |
+| `no_copy_rows` | 11 | ok |
 
 Limitations of this check:
 

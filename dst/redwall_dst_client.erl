@@ -604,10 +604,20 @@ join(Tab, _Mode) ->
 
 %% Starts a LogServer on the node of the caller. `erpc' calls this
 %% function on the node of the LogServer.
-start_log(Tab, Log = #{id := Id}, Mode) ->
+%%
+%% 1 LogServer in 2 has a limit of 1 byte for the answer to a tail request.
+%% Each of its answers has one record. The records of a run are too small
+%% for the default limit.
+start_log(Tab, Log = #{id := Id = {Epoch, Index}}, Mode) ->
     ?ETA_LABEL(log_starter),
     ok = join(Tab, Mode),
-    case redwall_log:start(Log#{order => Mode =/= no_push_order}) of
+    Order = Log#{order => Mode =/= no_push_order},
+    Options =
+        case (Epoch + Index) rem 2 of
+            0 -> Order#{tail_bytes => 1};
+            1 -> Order
+        end,
+    case redwall_log:start(Options) of
         {ok, Pid} ->
             true = ets:insert(Tab, {{log, Id}, Pid}),
             {ok, Pid};
