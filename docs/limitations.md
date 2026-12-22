@@ -80,6 +80,10 @@
 - A request for a read version waits until the timeout of the client
   when a message to a LogServer or its answer is lost. The Proxy does not
   send the message again.
+- The Resolver removes old entries only during a commit, and at most 100
+  for each batch and 4 for each write. After many writes and a time
+  without a commit, the memory of the old entries is free only after many
+  later commits.
 - A Resolver that stops is not started again. The commits of its epoch
   stop until the next recovery.
 - A Proxy that stops between the assignment of an LSN and the push leaves

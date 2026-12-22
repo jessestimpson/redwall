@@ -74,13 +74,15 @@
 %% </ul>
 -module(redwall_bench).
 
--export([main/0, main/1, depth/1, conflicts/1]).
--export([run/4, client/5, watch/0]).
+-export([main/0, main/1, depth/1, conflicts/1, epoch/1]).
+-export([run/4, client/5, watch/0, probe/3, scheduler_time/0, hold_scheduler_time/0]).
 
 -define(KEYS, 1000000).
 -define(WARMUP_US, 500000).
 -define(BUCKETS, 14056).
 -define(PROXY, {?MODULE, proxy}).
+%% The registered name of the worker of each node.
+-define(WORKER, redwall_bench_worker).
 
 %% @doc Runs the benchmark with a run time of 3 seconds for each row.
 main() ->
@@ -194,6 +196,241 @@ conflicts(Options) ->
         stop_cluster(Cluster)
     end.
 
+%% @doc Measures the load of the process of the epoch. The options are:
+%%
+%% <ul>
+%% <li>`seconds': the run time of each row. The default is 2.</li>
+%% <li>`rows': a list of `{Operation, Clients}'. The operations
+%%   `write_10_keys' (a transaction that sets 10 keys) and `write_10_kb'
+%%   (a transaction that sets one key to 10,000 bytes) are only in this
+%%   function.</li>
+%% <li>`clusters': the number of clusters that run at the same time, each
+%%   with a process of the epoch of its own. The clients of a row are
+%%   divided among the clusters. The default is 1.</li>
+%% <li>`client_nodes': the number of further Erlang nodes that run the
+%%   clients. The default is 0: the node of the benchmark runs them.</li>
+%% <li>`proxy': further options of the process of the epoch.</li>
+%% <li>`probe': `run' measures the run time of the process, `calls' also
+%%   measures the time of each function, and `none' measures neither. The
+%%   default is `run'.</li>
+%% </ul>
+%%
+%% The columns of the table are:
+%%
+%% <ul>
+%% <li>`Epoch busy': the part of the time for which a scheduler thread
+%%   ran the process of the epoch, from the trace flag `running'. The
+%%   time includes garbage collection. With 100 percent, the process
+%%   limits the throughput.</li>
+%% <li>`Epoch GC': the part of the time for garbage collection.</li>
+%% <li>`Conflict check': the part of the time for the conflict check of
+%%   the batches, from `redwall_epoch:info/1'. `Longest check' is the
+%%   time of the longest check of one batch, and `Longest log wait' is the
+%%   longest time from the end of a check to the last answer of a
+%%   LogServer. The three columns include the warm-up.</li>
+%% <li>`us per operation': the run time of the process for each
+%%   operation. Its inverse is the throughput at 100 percent.</li>
+%% <li>`Queue': the mean and the highest length of the message queue of
+%%   the process, from a sample every 5 ms.</li>
+%% <li>`Active schedulers': the number of scheduler threads of every node
+%%   that ran, as a mean. Near the number of cores, the computer limits
+%%   the throughput.</li>
+%% </ul>
+epoch(Options) ->
+    Ms = round(1000 * maps:get(seconds, Options, 2)),
+    Mode = maps:get(probe, Options, run),
+    Default = [{write, N} || N <- [1, 16, 64, 256, 1024]] ++ [{Op, N} || Op <- [read_write, read_version], N <- [16, 64, 256]],
+    Controller = #{proxy => maps:get(proxy, Options, #{})},
+    Clusters = [start_cluster(Controller) || _ <- lists:seq(1, maps:get(clusters, Options, 1))],
+    ClientPeers = [start_peer() || _ <- lists:seq(1, maps:get(client_nodes, Options, 0))],
+    try
+        Targets = [
+            begin
+                #{proxies := [Proxy]} = db_info(Cluster),
+                Db = redwall:open(#{proxy => Proxy, storage => maps:get(storage, Cluster), direct => false}),
+                ok = preload(Db),
+                {Proxy, Db}
+            end
+         || Cluster <- Clusters
+        ],
+        Nodes = [node() | [Node || #{peers := Peers} <- [#{peers => ClientPeers} | Clusters], {_Peer, Node} <- Peers]],
+        ClientNodes =
+            case ClientPeers of
+                [] -> [node()];
+                _ -> [Node || {_Peer, Node} <- ClientPeers]
+            end,
+        Holders = [spawn_link(Node, ?MODULE, hold_scheduler_time, []) || Node <- Nodes],
+        ok = timer:sleep(200),
+        io:format("~n~b cluster(s), options of the process of the epoch ~0p, probe `~s`, ~b ms for each row:~n~n", [
+            length(Clusters), maps:get(proxy, Options, #{}), Mode, Ms
+        ]),
+        io:format("| Operation | Clients | Operations per second | p50 (us) | p99 (us) | Epoch busy (%) | Epoch GC (%) | Conflict check (%) | Longest check (us) | Longest log wait (us) | us per operation | Queue mean | Queue max | Batch size | Active schedulers |~n"),
+        io:format("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|~n"),
+        [epoch_row(Op, N, Ms, Mode, Targets, Nodes, ClientNodes) || {Op, N} <- maps:get(rows, Options, Default)],
+        [begin unlink(Holder), exit(Holder, kill) end || Holder <- Holders],
+        ok
+    after
+        [stop_cluster(Cluster) || Cluster <- [#{peers => ClientPeers} | Clusters]]
+    end.
+
+epoch_row(Op, Clients, Ms, Mode, Targets, Nodes, ClientNodes) ->
+    Share = Clients div (length(Targets) * length(ClientNodes)),
+    [ok = redwall_epoch:reset_stats(Proxy) || {Proxy, _Db} <- Targets],
+    Runs = [erpc:send_request(Node, ?MODULE, run, [Op, Db, Share, Ms]) || {_Proxy, Db} <- Targets, Node <- ClientNodes],
+    %% The probe starts after the warm-up and ends before the clients do.
+    ok = timer:sleep(?WARMUP_US div 1000),
+    ProbeMs = Ms - ?WARMUP_US div 1000 - 100,
+    Before = [scheduler_time(Node) || Node <- Nodes],
+    Requests = [erpc:send_request(node(Proxy), ?MODULE, probe, [Proxy, ProbeMs, Mode]) || {Proxy, _Db} <- Targets],
+    Probes = [erpc:receive_response(Request) || Request <- Requests],
+    Active = lists:sum([active_schedulers(B, scheduler_time(Node)) || {B, Node} <- lists:zip(Before, Nodes)]),
+    Results = [erpc:receive_response(Run) || Run <- Runs],
+    Stats = [maps:get(stats, redwall_epoch:info(Proxy)) || {Proxy, _Db} <- Targets],
+    Count = lists:sum([maps:get(count, Result) || Result <- Results]),
+    PerSecond = Count * 1000000 / maps:get(us, hd(Results)),
+    Latencies = merge_latencies([maps:get(latencies, Result) || Result <- Results]),
+    Mean = fun(Key) -> lists:sum([maps:get(Key, Probe) || Probe <- Probes]) / length(Probes) end,
+    Batches = lists:sum([maps:get(batches, Stat, 0) || Stat <- Stats]),
+    Transactions = lists:sum([maps:get(transactions, Stat, 0) || Stat <- Stats]),
+    io:format("| `~s` | ~b | ~b | ~b | ~b | ~.1f | ~.1f | ~.1f | ~b | ~b | ~.2f | ~.1f | ~b | ~.1f | ~.1f |~n", [
+        Op,
+        Clients,
+        round(PerSecond),
+        percentile(Latencies, Count, 0.5),
+        percentile(Latencies, Count, 0.99),
+        100 * Mean(busy),
+        100 * Mean(gc),
+        lists:sum([maps:get(resolve_us, Stat, 0) || Stat <- Stats]) / (10 * Ms * length(Stats)),
+        lists:max([maps:get(resolve_max_us, Stat, 0) || Stat <- Stats]),
+        lists:max([maps:get(push_max_us, Stat, 0) || Stat <- Stats]),
+        1000000 * Mean(busy) * length(Probes) / max(1, PerSecond),
+        float(Mean(queue_mean)),
+        lists:max([maps:get(queue_max, Probe) || Probe <- Probes]),
+        Transactions / max(1, Batches),
+        Active
+    ]),
+    [print_calls(Calls) || #{calls := Calls = [_ | _]} <- Probes],
+    ok.
+
+merge_latencies(Lists) ->
+    Merged = lists:foldl(
+        fun({Us, Count}, Acc) -> maps:update_with(Us, fun(Sum) -> Sum + Count end, Count, Acc) end,
+        #{},
+        lists:append(Lists)
+    ),
+    lists:sort(maps:to_list(Merged)).
+
+%% The functions with the most time of their own, in a part of the sum.
+print_calls(Calls) ->
+    Sum = lists:sum([Us || {Us, _Count, _MFA} <- Calls]),
+    io:format("~n| Function | Calls | Own time (us) | Part of the traced time (%) |~n|---|---|---|---|~n"),
+    [
+        io:format("| `~s:~s/~b` | ~b | ~b | ~.1f |~n", [M, F, A, Count, Us, 100 * Us / max(1, Sum)])
+     || {Us, Count, {M, F, A}} <- lists:sublist(lists:reverse(lists:sort(Calls)), 25)
+    ],
+    io:format("~n").
+
+scheduler_time(Node) ->
+    erpc:call(Node, ?MODULE, scheduler_time, []).
+
+%% The mean number of active scheduler threads of a node between two
+%% results of `scheduler_time/0'.
+active_schedulers({Schedulers, Active0, Total0}, {Schedulers, Active1, Total1}) ->
+    Schedulers * (Active1 - Active0) / (Total1 - Total0).
+
+%% @private
+%% The number of normal scheduler threads of this node, and the sums of
+%% their active times and of their total times. The unit of the times is
+%% not defined, so only a quotient of two times has a meaning.
+scheduler_time() ->
+    Schedulers = erlang:system_info(schedulers),
+    Times = [{Active, Total} || {Id, Active, Total} <- erlang:statistics(scheduler_wall_time), Id =< Schedulers],
+    {Actives, Totals} = lists:unzip(Times),
+    {Schedulers, lists:sum(Actives), lists:sum(Totals)}.
+
+%% @private
+%% The flag `scheduler_wall_time' is set while the process that set it
+%% runs.
+hold_scheduler_time() ->
+    _ = erlang:system_flag(scheduler_wall_time, true),
+    receive
+        stop -> ok
+    end.
+
+%% @private
+%% Measures the process `Pid' of this node for `Ms' milliseconds.
+probe(Pid, Ms, Mode) ->
+    Tracer = spawn_link(fun() -> tracer(#{busy => 0, gc => 0}) end),
+    Session = trace:session_create(?MODULE, Tracer, []),
+    Start = erlang:monotonic_time(nanosecond),
+    _ = Mode =/= none andalso trace:process(Session, Pid, true, [running, garbage_collection, monotonic_timestamp]),
+    Functions = traced_functions(Mode),
+    [trace:function(Session, MFA, true, [call_time]) || MFA <- Functions],
+    _ = Mode =:= calls andalso trace:process(Session, Pid, true, [call, silent]),
+    Queue = sample_queue(Pid, Start + Ms * 1000000, []),
+    _ = Mode =/= none andalso trace:process(Session, Pid, false, [running, garbage_collection]),
+    End = erlang:monotonic_time(nanosecond),
+    Calls = lists:append([call_time(Session, MFA) || MFA <- Functions]),
+    Delivered = trace:delivered(Session, Pid),
+    receive
+        {trace_delivered, Pid, Delivered} -> ok
+    end,
+    Tracer ! {report, self()},
+    #{busy := Busy, gc := Gc} =
+        receive
+            {report, Tracer, Sums} -> Sums
+        end,
+    true = trace:session_destroy(Session),
+    #{
+        busy => Busy / (End - Start),
+        gc => Gc / (End - Start),
+        queue_mean => lists:sum(Queue) / length(Queue),
+        queue_max => lists:max(Queue),
+        calls => Calls
+    }.
+
+sample_queue(Pid, End, Lengths) ->
+    {message_queue_len, Length} = erlang:process_info(Pid, message_queue_len),
+    case erlang:monotonic_time(nanosecond) >= End of
+        true ->
+            [Length | Lengths];
+        false ->
+            ok = timer:sleep(5),
+            sample_queue(Pid, End, [Length | Lengths])
+    end.
+
+traced_functions(calls) ->
+    Modules = [redwall_epoch, redwall_resolver, redwall_sequencer, redwall_log, gen_server],
+    [{M, F, A} || M <- Modules, {F, A} <- M:module_info(functions), F =/= module_info];
+traced_functions(_Mode) ->
+    [].
+
+call_time(Session, MFA) ->
+    case trace:info(Session, MFA, call_time) of
+        {call_time, Times} when is_list(Times) ->
+            [{S * 1000000 + Us, Count, MFA} || {_Pid, Count, S, Us} <- Times, Count > 0];
+        _ ->
+            []
+    end.
+
+%% Adds the times between `in' and `out', and between the start and the
+%% end of a garbage collection.
+tracer(Sums) ->
+    receive
+        {trace_ts, _Pid, in, _MFA, Time} -> tracer(Sums#{in => Time});
+        {trace_ts, _Pid, out, _MFA, Time} -> tracer(add_time(busy, in, Time, Sums));
+        {trace_ts, _Pid, Start, _Info, Time} when Start =:= gc_minor_start; Start =:= gc_major_start -> tracer(Sums#{gc_in => Time});
+        {trace_ts, _Pid, End, _Info, Time} when End =:= gc_minor_end; End =:= gc_major_end -> tracer(add_time(gc, gc_in, Time, Sums));
+        {report, From} -> From ! {report, self(), Sums};
+        _ -> tracer(Sums)
+    end.
+
+add_time(Key, From, Time, Sums) ->
+    case maps:take(From, Sums) of
+        {Start, Rest = #{Key := Sum}} -> Rest#{Key := Sum + Time - Start};
+        error -> Sums
+    end.
+
 %% ---------------------------------------------------------------------------
 %% Runs
 %% ---------------------------------------------------------------------------
@@ -283,6 +520,15 @@ loop(Op, Context, Measure, End, Histogram, Attempts) ->
 op(write, Db) ->
     Key = rand:uniform(?KEYS),
     ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, Key, value()) end),
+    1;
+op(write_10_keys, Db) ->
+    ok = redwall:transactional(Db, fun(Tx) ->
+        lists:foreach(fun(_) -> ok = redwall:set(Tx, rand:uniform(?KEYS), value()) end, lists:seq(1, 10))
+    end),
+    1;
+op(write_10_kb, Db) ->
+    Key = rand:uniform(?KEYS),
+    ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, Key, <<0:80000>>) end),
     1;
 op(read_write, Db) ->
     read_write(Db, ?KEYS);
@@ -712,8 +958,8 @@ start_cluster(Controller) ->
     Nodes = [Node || {_Peer, Node} <- Peers],
     {LogNodes, Rest} = lists:split(3, Nodes),
     {StatelessNodes, [StorageNode]} = lists:split(3, Rest),
-    [{ok, _} = erpc:call(Node, redwall_worker, start, [#{coordinators => Ids, class => log}]) || Node <- LogNodes],
-    [{ok, _} = erpc:call(Node, redwall_worker, start, [#{coordinators => Ids, class => stateless}]) || Node <- StatelessNodes],
+    [{ok, _} = erpc:call(Node, redwall_worker, start, [#{name => ?WORKER, coordinators => Ids, class => log}]) || Node <- LogNodes],
+    [{ok, _} = erpc:call(Node, redwall_worker, start, [#{name => ?WORKER, coordinators => Ids, class => stateless}]) || Node <- StatelessNodes],
     [
         {ok, _} = erpc:call(Node, redwall_cluster_controller, start, [Controller#{coordinators => Ids, min_workers => 6}])
      || Node <- lists:sublist(StatelessNodes, 2)
@@ -764,7 +1010,7 @@ db_info(#{stateless_nodes := Stateless, log_nodes := Logs}) ->
 db_info_of([]) ->
     #{};
 db_info_of([Node | Nodes]) ->
-    try erpc:call(Node, redwall_worker, db_info, [], 1000) of
+    try erpc:call(Node, redwall_worker, db_info, [?WORKER], 1000) of
         Info when is_map(Info) -> Info;
         _ -> db_info_of(Nodes)
     catch

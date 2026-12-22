@@ -141,9 +141,17 @@ the range.
 - The commit versions of the key ranges are in an ETS table of the kind
   `ordered_set`, with the bound of a range as the key. A second ETS table
   of the kind `ordered_set` has the bounds in the order of their
-  versions. The Resolver removes the versions below the MVCC window for
+  versions. The Resolver removes versions below the MVCC window for
   each transaction, and reads only the entries that it removes. A
   benchmark on 2026-11-23 compared this structure with two structures
   of `gb_trees`. With the ETS tables, the Resolver had no garbage
   collection of 2 ms or more, and the p99.9 of a batch was 174 us
   against about 6 ms.
+- The Resolver removes at most 100 entries for each batch, and at most 4
+  more for each key and each key range that a transaction writes. An
+  entry below the MVCC window that is still in the tables changes no
+  result. Without the limit, the first commit after a time without a
+  commit removes every entry. In a benchmark on 2026-12-22, 256 clients
+  wrote 10 keys in each transaction for 6 seconds, and no client
+  committed in the next 6 seconds. The longest conflict check of a batch
+  after that time was 1,196 ms without the limit and 0.35 ms with it.

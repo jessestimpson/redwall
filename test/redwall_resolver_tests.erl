@@ -283,3 +283,83 @@ random_window_test() ->
     ),
     %% The run has each result.
     [?assert(maps:get(Result, Counts, 0) > 500, Counts) || Result <- [committed, conflict, too_old]].
+
+%% The Resolver removes at most 100 old entries when the oldest version
+%% rises, and at most 4 for each write. The old entries that stay give no
+%% conflict.
+expire_limit_test() ->
+    Empty = txn(0, [], []),
+    Size = fun(History) -> ets:info(maps:get(versions, History), size) end,
+    H0 = redwall_resolver:new(80),
+    {committed, H1} = redwall_resolver:check(txn(0, [], lists:seq(1, 1000)), 10, H0),
+    ?assertEqual(1000, Size(H1)),
+    {committed, H2} = redwall_resolver:check(Empty, 1000, H1),
+    ?assertEqual(900, Size(H2)),
+    %% The oldest version does not rise in the same batch.
+    {committed, H3} = redwall_resolver:check(Empty, 1000, H2),
+    ?assertEqual(900, Size(H3)),
+    %% 2 keys and 1 range are 3 writes, which remove 12 entries and add 3.
+    {committed, H4} = redwall_resolver:check(txn(0, [], [], [a, b], [{c, d}]), 1000, H3),
+    ?assertEqual(891, Size(H4)),
+    %% The key 1000 still has an entry with the version 10.
+    ?assertMatch([_], ets:lookup(maps:get(last_commit, H4), {1000, 0})),
+    {committed, H5} = redwall_resolver:check(txn(920, [1000], [{1, 1001}], [], []), 1000, H4),
+    {too_old, H6} = redwall_resolver:check(txn(919, [1000], []), 1000, H5),
+    {conflict, H7} = redwall_resolver:check(txn(999, [a], []), 1000, H6),
+    %% Later batches without a write remove the other entries.
+    H8 = lists:foldl(
+        fun(Version, History) -> element(2, redwall_resolver:check(Empty, Version, History)) end,
+        H7,
+        lists:seq(1001, 1020)
+    ),
+    ?assertEqual(3, Size(H8)).
+
+%% `random_window_test/0' while old entries wait for their removal, for 50
+%% histories with 40 transactions each. Each history starts with 5,000
+%% keys between the keys of the model, all below the window.
+random_backlog_test() ->
+    Keys = [1, 2, 3, 4, 5, 6],
+    Window = 8,
+    Old = [{K, N} || K <- Keys, N <- lists:seq(1, 833)],
+    OldKeys = [K + N / 1000 || {K, N} <- Old] ++ Keys,
+    Step = fun(Version, {Rand1, History, Model, Seen}) ->
+        {[RV, K1, K2, K3, K4, K5, K6], Rand2} = lists:mapfoldl(fun(N, R) -> rand:uniform_s(N, R) end, Rand1, [12, 7, 7, 7, 7, 6, 6]),
+        ReadVersion = Version - RV,
+        %% A short write range keeps most of the old entries.
+        WriteRange = {min(K3, K4), min(K3, K4) + 0.01},
+        Txn = txn(ReadVersion, [K5], [{min(K1, K2), max(K1, K2)}], [K6], [WriteRange]),
+        Read = [K5 | [K || K <- Keys, K >= min(K1, K2), K < max(K1, K2)]],
+        Written = [K6 | [K || K <- Keys, K =:= min(K3, K4)]],
+        Expected =
+            case {ReadVersion < Version - Window, lists:any(fun(K) -> maps:get(K, Model, 0) > ReadVersion end, Read)} of
+                {true, _} -> too_old;
+                {false, true} -> conflict;
+                {false, false} -> committed
+            end,
+        {Result, History1} = redwall_resolver:check(Txn, Version, History),
+        ?assertEqual(Expected, Result, {Version, Txn, Model}),
+        Bounds = ets:tab2list(maps:get(last_commit, History1)),
+        ?assertEqual(
+            lists:sort([{{V, Bound}} || {Bound, V} <- Bounds, V > 0]),
+            ets:tab2list(maps:get(versions, History1))
+        ),
+        Waits = lists:any(fun({_Bound, V}) -> V > 0 andalso V < Version - Window end, Bounds),
+        Model1 =
+            case Result of
+                committed -> lists:foldl(fun(K, M) -> M#{K => Version} end, Model, Written);
+                _ -> Model
+            end,
+        {Rand2, History1, Model1, maps:update_with({Waits, Result}, fun(C) -> C + 1 end, 1, Seen)}
+    end,
+    {_, Counts} = lists:foldl(
+        fun(_Round, {Rand, Seen}) ->
+            {committed, H} = redwall_resolver:check(txn(0, [], OldKeys), 1, redwall_resolver:new(Window)),
+            {Rand1, H1, _, Seen1} = lists:foldl(Step, {Rand, H, #{}, Seen}, lists:seq(100, 139)),
+            [true = ets:delete(maps:get(Table, H1)) || Table <- [last_commit, versions]],
+            {Rand1, Seen1}
+        end,
+        {rand:seed_s(exsss, {7, 8, 9}), #{}},
+        lists:seq(1, 50)
+    ),
+    %% Each result occurs while old entries wait.
+    [?assert(maps:get({true, Result}, Counts, 0) > 100, Counts) || Result <- [committed, conflict, too_old]].

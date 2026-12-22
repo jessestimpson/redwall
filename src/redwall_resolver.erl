@@ -61,9 +61,30 @@
 %% <li>A transaction that has read keys and a read version below
 %%   `Cv - Window' is too old, and is not committed.</li>
 %% <li>A transaction without read keys is never too old.</li>
-%% <li>The Resolver removes the entries of `lastCommit' below
-%%   `Cv - Window', for each transaction.</li>
+%% <li>The Resolver removes entries of `lastCommit' below `Cv - Window',
+%%   for each transaction. See "Removal" below.</li>
 %% </ul>
+%%
+%% == Removal ==
+%%
+%% The Resolver removes a limited number of entries for each transaction,
+%% with the lowest versions first. After a time without a commit, every
+%% entry can be below the oldest version. Without a limit, the next commit
+%% waits for the removal of all of them. The limit is the sum of two
+%% numbers:
+%%
+%% <ul>
+%% <li>100 entries, if the oldest version rises. The oldest version rises
+%%   at most once for each batch.</li>
+%% <li>4 entries for each key and each key range that the transaction
+%%   writes. The write of a key or of a key range adds at most 2 entries,
+%%   so the number of old entries falls with each write.</li>
+%% </ul>
+%%
+%% An entry below the oldest version that is still in the tables changes
+%% no result. A transaction with read keys and a read version below the
+%% oldest version is too old. Every other read version is at or above the
+%% oldest version, and so above the version of the entry.
 %%
 %% == Tables ==
 %%
@@ -147,6 +168,11 @@
 
 -type version() :: redwall_cstate:version().
 
+%% The limits of the removal of old entries. See "Removal" in the module
+%% documentation.
+-define(EXPIRE_AFTER_RISE, 100).
+-define(EXPIRE_FOR_EACH_WRITE, 4).
+
 %% Planted defects for the simulation. See `resolve/4'.
 -type flags() :: #{
     check => boolean(),
@@ -210,7 +236,7 @@ check(Transaction, Version, History) ->
     ok = record_writes(Result, Transaction, Version, Checked),
     {Result, Checked}.
 
-%% Removes the commit versions below the MVCC window, and checks the reads
+%% Removes commit versions below the MVCC window, and checks the reads
 %% of the transaction. The function does not record the writes of the
 %% transaction.
 %%
@@ -223,7 +249,7 @@ check_reads(Transaction = #{read_version := ReadVersion}, Version, History) ->
     #{oldest := Oldest, window := Window} = History,
     Reads = read_intervals(Transaction),
     NewOldest = new_oldest(Version, Window, Oldest),
-    ok = expire_after_rise(NewOldest, Oldest, LastCommit, Versions),
+    ok = expire(expire_limit(Transaction, NewOldest > Oldest), NewOldest, LastCommit, Versions),
     InWindow = NewOldest =< ReadVersion andalso ReadVersion < Version,
     {result_of_reads(Reads, ReadVersion, InWindow, History), History#{oldest := NewOldest}}.
 
@@ -238,20 +264,27 @@ new_oldest(_Version, infinity, Oldest) ->
 new_oldest(Version, Window, Oldest) ->
     max(Oldest, Version - Window).
 
-expire_after_rise(NewOldest, Oldest, LastCommit, Versions) when NewOldest > Oldest ->
-    expire(NewOldest, LastCommit, Versions);
-expire_after_rise(_NewOldest, _Oldest, _LastCommit, _Versions) ->
-    ok.
+%% The highest number of entries that the Resolver removes for a
+%% transaction.
+expire_limit(Transaction, Rises) ->
+    Writes = length(maps:get(writes, Transaction)) + length(maps:get(write_ranges, Transaction, [])),
+    ForWrites = ?EXPIRE_FOR_EACH_WRITE * Writes,
+    case Rises of
+        true -> ?EXPIRE_AFTER_RISE + ForWrites;
+        false -> ForWrites
+    end.
 
-%% Removes the commit versions below `Oldest'. `Versions' has the bounds in
-%% the order of their versions, so the function reads only the bounds that
-%% it changes.
-expire(Oldest, LastCommit, Versions) ->
+%% Removes at most `Limit' commit versions below `Oldest', the lowest
+%% version first. `Versions' has the bounds in the order of their versions,
+%% so the function reads only the bounds that it changes.
+expire(0, _Oldest, _LastCommit, _Versions) ->
+    ok;
+expire(Limit, Oldest, LastCommit, Versions) ->
     case ets:first(Versions) of
         {Version, Bound} when Version < Oldest ->
             true = ets:delete(Versions, {Version, Bound}),
             ok = expire_bound(Bound, LastCommit),
-            expire(Oldest, LastCommit, Versions);
+            expire(Limit - 1, Oldest, LastCommit, Versions);
         _OldestOrAboveOrEndOfTable ->
             ok
     end.
