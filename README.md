@@ -277,6 +277,7 @@ The most important limitations are:
 |---|---|
 | `src/` | The application. [docs/README.md](docs/README.md) lists each module |
 | `test/` | The unit tests |
+| `config/` | `test.config`, which turns off the log reports during the unit tests |
 | `dst/` | The simulation: the eta harness, its clients and the suite |
 | `formal/` | The TLA+ models and their configs |
 | `bench/` | The benchmark |

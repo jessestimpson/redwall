@@ -131,7 +131,7 @@ two_nodes() ->
     Ids = ids(redwall_status_b),
     {ok, Ids, []} = peace:start_cluster(Ids, redwall_cstate:machine(), #{election_timeout_ms => 100, storage => {peace_storage_mem, #{}}}),
     ok = await_read(Ids, 50),
-    Args = ["-setcookie", atom_to_list(erlang:get_cookie()), "-pa" | [Path || Path <- code:get_path(), filelib:is_dir(Path)]],
+    Args = ["-setcookie", atom_to_list(erlang:get_cookie()), "-kernel", "logger_level", "none", "-pa" | [Path || Path <- code:get_path(), filelib:is_dir(Path)]],
     {ok, Peer, Second} = peer:start_link(#{name => peer:random_name(), connection => standard_io, args => Args}),
     true = net_kernel:connect_node(Second),
     First = node(),

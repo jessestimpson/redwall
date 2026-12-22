@@ -28,7 +28,7 @@ two_nodes() ->
     {ok, First} = redwall_storage:start(#{coordinators => Ids, poll_ms => 5}),
     %% The test controls the second node through its standard input and
     %% output. The processes of the two nodes use Erlang distribution.
-    Args = ["-setcookie", atom_to_list(erlang:get_cookie()), "-pa" | [Path || Path <- code:get_path(), filelib:is_dir(Path)]],
+    Args = ["-setcookie", atom_to_list(erlang:get_cookie()), "-kernel", "logger_level", "none", "-pa" | [Path || Path <- code:get_path(), filelib:is_dir(Path)]],
     {ok, Peer, Node} = peer:start_link(#{name => peer:random_name(), connection => standard_io, args => Args}),
     true = net_kernel:connect_node(Node),
     try
@@ -85,7 +85,7 @@ controller() ->
     Ids = [{list_to_atom(lists:concat([redwall_m, Tag, "_", N])), node()} || N <- [1, 2, 3]],
     {ok, Ids, []} = peace:start_cluster(Ids, redwall_cstate:machine(), #{election_timeout_ms => 100, storage => {peace_storage_mem, #{}}}),
     ok = await_read(Ids, 50),
-    Args = ["-setcookie", atom_to_list(erlang:get_cookie()), "-pa" | [Path || Path <- code:get_path(), filelib:is_dir(Path)]],
+    Args = ["-setcookie", atom_to_list(erlang:get_cookie()), "-kernel", "logger_level", "none", "-pa" | [Path || Path <- code:get_path(), filelib:is_dir(Path)]],
     {ok, Peer, Node} = peer:start_link(#{name => peer:random_name(), connection => standard_io, args => Args}),
     true = net_kernel:connect_node(Node),
     Options = #{coordinators => Ids, poll_ms => 50, retry_ms => 20, min_workers => 2, proxy => #{lock_timeout_ms => 200, versions_per_second => 0}},
