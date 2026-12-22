@@ -732,19 +732,19 @@ One operation of the model is one transaction. The state is the value of
 each of the 4 keys. A transaction of the client `C` sets a key to the
 value `{client, C}`, so each value is written at most once.
 
-Results of 2026-12-22. The 18 tests pass in 4 min 57 s at the same time as
-`make trace`.
+Results of 2026-12-22. The 18 tests pass in 2 min 24 s, with 4 tests at
+the same time.
 
 | Runs | Seeds | Operations | Verdict |
 |---|---|---|---|
 | No faults | 40 | 2,665 | ok |
 | Faults | 100 | 2,773 | ok |
-| ClusterControllers and faults | 40 | 1,055 | ok |
-| The pop and kills of StorageServers | 30 | 1,766 | ok |
+| ClusterControllers and faults | 40 | 1,053 | ok |
+| The pop and kills of StorageServers | 30 | 1,761 | ok |
 | Mixed keys and faults | 40 | 1,226 | ok |
 | A peace cluster and faults | 40 | 1,141 | ok |
-| Watches and faults | 40 | 789 | ok |
-| Mixed keys, the pop and kills of StorageServers | 30 | 1,803 | ok |
+| Watches and faults | 40 | 800 | ok |
+| Mixed keys, the pop and kills of StorageServers | 30 | 1,800 | ok |
 | A limit of the commit rate and faults, with 80 operations in each run | 40 | 1,033 | ok |
 
 In the runs with a limit of the commit rate, the Proxy rejected 112
@@ -759,15 +759,21 @@ history after 60 seconds.
 | `no_batch_check` | 1 | violation |
 | `no_write_range` | 8 | violation |
 | `no_equal_keys`, with mixed keys | 1 | violation |
-| `no_confirm` | 58 | violation |
-| `no_report` | 2 | violation |
+| `no_confirm` | 3 | violation |
+| `no_report` | 1 | violation |
 | `no_clear` | 2 | violation |
 | `no_copy_rows` | 11 | ok |
 
-The harness copies the history after eta has released the processes of the
-run. A client can write one more row in that time, so two histories of one
-seed can differ. On 2026-12-22, `no_clear` was found at seed 6 in one run of
-the suite and at seed 2 in the next run.
+The harness copies the history before eta releases the processes of the
+run. A run with a history continues after a violation of an invariant, so
+that a client records what it observed. The outcome of the run is the first
+violation.
+
+Before 2026-12-22 the harness ended the run at the violation, and copied the
+history after the release. A client could write one more row in that time, so
+two histories of one seed could differ. In 8 runs of each of 80 seeds, the
+histories of 3 seeds differed before the change, and of no seed after it.
+Porcupine rejected `no_confirm` first at seed 58 before the change.
 
 Limitations of this check:
 
