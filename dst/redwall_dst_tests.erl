@@ -36,13 +36,6 @@ opts(Seed, Config) ->
         %% When no process is runnable, the run lets time pass more often
         %% than not, so that delayed messages arrive and time-outs fire.
         quiet_p => 0.8,
-        %% The real time that one step may take. The default of eta is
-        %% 1000 ms. On 2026-12-22 a step of a run on GitHub Actions took
-        %% longer, and the audit of eta rejected the run. The steps of the
-        %% same seed take less than 20 ms on another computer. A step also
-        %% has a limit of 100,000 events, which does not depend on the
-        %% real time.
-        step_timeout => 30000,
         preload => [redwall, peace],
         net => #{policy => #{drop_p => 0.001, delay_p => 0.2, max_delay => 5}}
     }.

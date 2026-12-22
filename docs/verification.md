@@ -804,11 +804,13 @@ time, and the source can change while they run.
 | `make porcupine` | The check of strict serializability |
 | `make trace` | The trace validation |
 
-A step of a simulated run has a limit of 30 s of real time (`step_timeout`).
-eta ends a step above the limit, and the audit then rejects the run. The
-default of eta is 1 s. On 2026-12-22 a step of a run on GitHub Actions took
-longer than 1 s. Another computer ran the same seed with a limit of 20 ms and
-no time-out.
+A step of a simulated run has a limit of 1 s of real time, the default of
+eta (`step_timeout`). eta ends a step above the limit, and the audit then
+rejects the run. On 2026-12-22 the audit rejected 1 run in each of 2 jobs on
+GitHub Actions, and no invariant was violated. The probable cause is a defect
+of eta: eta ended a step after 5 ms when the process had the status
+`suspended` ([eta issue 41](https://github.com/jessestimpson/eta/issues/41)).
+The commit of eta in `rebar.config` contains the correction.
 
 | Command | Nodes at the same time | Time |
 |---|---|---|
