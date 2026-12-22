@@ -965,6 +965,9 @@ start_cluster(Controller) ->
      || Node <- lists:sublist(StatelessNodes, 2)
     ],
     {ok, Storage} = erpc:call(StorageNode, redwall_storage, start, [#{coordinators => Ids}]),
+    %% The StorageServer has no worker. The process of the epoch measures the
+    %% lag of the StorageServers of the coordinated state.
+    ok = redwall_cstate:storage(Ids, StorageNode, Storage, 5000),
     Watchers = [erpc:call(Node, erlang, spawn, [?MODULE, watch, []]) || Node <- [node() | Nodes]],
     Cluster = #{
         watchers => Watchers,

@@ -345,7 +345,7 @@ terminate(_Reason, #state{candidate = Candidate}) ->
 handle_call({start_role, Role, RoleOptions}, _From, State) ->
     Reply =
         try
-            start_role_on_this_node(Role, RoleOptions, State#state.options)
+            start_role_on_this_node(Role, role_options(Role, RoleOptions, State#state.options), State#state.options)
         catch
             Class:Reason ->
                 {error, {Class, Reason}}
@@ -375,6 +375,13 @@ handle_call(info, _From, State) ->
         candidate => State#state.candidate
     },
     {reply, Info, State}.
+
+%% The process of an epoch reads the list of the StorageServers from this
+%% worker. See `storages/1'.
+role_options(proxy, RoleOptions, #{name := Name}) ->
+    RoleOptions#{worker => Name};
+role_options(_Role, RoleOptions, _Options) ->
+    RoleOptions.
 
 start_role_on_this_node(Role, RoleOptions, #{roles := StartRole}) ->
     StartRole(Role, RoleOptions);

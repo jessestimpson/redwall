@@ -674,6 +674,15 @@ application_test_() ->
             StoragePid = whereis(redwall_cluster:storage(main)),
             ?assert(is_pid(StoragePid)),
             ok = await(fun() -> redwall_worker:storages(Worker) =:= [StoragePid] end, 100),
+            %% The process of the epoch has the list from the worker, and
+            %% measures the lag of the StorageServer.
+            ok = await(
+                fun() ->
+                    [Measuring] = maps:get(proxies, redwall_worker:db_info(Worker)),
+                    maps:keys(maps:get(storages, maps:get(rate, redwall_epoch:info(Measuring)))) =:= [StoragePid]
+                end,
+                100
+            ),
             #{candidate := Leader} = redwall_worker:info(Worker),
             ?assertMatch(#{storages := [StoragePid]}, redwall_cluster_controller:info(Leader)),
             Db = redwall:open(),

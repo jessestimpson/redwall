@@ -275,15 +275,16 @@ model to the time of the virtual clock.
 | Partitions between ClusterController nodes | 50 | 48,550 | 3,768 | 164 | 38 | 19 |
 
 A trace has 300 to 4,768 actions. TLC takes under 2 seconds for one
-run. The runs also have 5 planted defects, which TLC must reject:
+run. The runs also have 5 planted defects, which TLC must reject. The
+seeds are the results of 2026-12-22:
 
 | Planted defect | First seed that TLC rejects | Rejected action |
 |---|---|---|
 | `session_long_lease` | 1 | `Receive`: the end of the lease of the code is not the start time of the read plus `Timeout` |
-| `session_no_check` | 4 | `TxnBegin`: the session of the write is not open |
-| `session_no_clear` | 2 | `JobCommit`: the database of the code has a key of a session that the transaction of the model cleared |
-| `session_clear_all` | 2 | `JobCommit`: the database of the code does not have the keys of the other sessions |
-| `session_no_fence` | 9 | `JobCommit` of the leader of term 1, after the database has the term 2 |
+| `session_no_check` | 7 | `TxnBegin`: the session of the write is not open |
+| `session_no_clear` | 4 | `JobCommit`: the database of the code has a key of a session that the transaction of the model cleared |
+| `session_clear_all` | 4 | `JobCommit`: the database of the code does not have the keys of the other sessions |
+| `session_no_fence` | 1 | `JobCommit` of the leader of term 1, after the database has the term 2 |
 
 At seed 1, no invariant of the simulation is violated with
 `session_long_lease`.

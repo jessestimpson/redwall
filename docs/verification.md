@@ -180,7 +180,7 @@ Results of `make dst` on 2026-11-22:
 | ClusterControllers, kills of worker nodes, partitions, lost and delayed messages | 200 seeds in 2 tests, 80 operations each | No violation, and each run ends with a leader and an epoch. 1,267 acknowledged transactions, 1,256 recoveries, 165 failed recoveries, 541 kills of a worker node, of which 306 with a ClusterController process, 308 elections, 244 recoveries after the failure of a role, 368 rollbacks of StorageServers, 96 partitions |
 | ClusterControllers, kills of worker nodes, cuts between nodes with a ClusterController process only, lost and delayed messages | 100 seeds in 1 test, 80 operations each | No violation, and each run ends with a leader and an epoch. 16 runs with two leaders at the same time, 172 elections, 2 epochs that the leader found superseded, 619 acknowledged transactions, 641 recoveries, 264 kills of a worker node, 30 cuts |
 | Planted defect: the coordinated state accepts the proposal of a candidate for the ClusterController with any term | Seeds from 1, runs with cuts between ClusterController nodes | Found at seed 1, `one_leader`: two processes are the leader of term 1 |
-| Planted defect: a ClusterController does not recruit after the failure of a role | Seeds from 1, runs with cuts between ClusterController nodes | Found at seed 2, `epoch`: the run ends with an epoch whose Sequencer or Proxy does not run |
+| Planted defect: a ClusterController does not recruit after the failure of a role | Seeds from 1, runs with cuts between ClusterController nodes | Found at seed 10, `epoch`: the run ends with an epoch whose Sequencer or Proxy does not run |
 | Planted defect: a ClusterController stays the leader when the coordinated state has another term | Seeds from 1, runs with cuts between ClusterController nodes | Found at seed 1, `stale_leader` |
 | Planted defect: the Proxy answers after 2 of 3 LogServers | Seeds from 1 | Found at seed 9, `kcv_below_dv`. In 120 seeds the defect also violates `durable`, the counterexample of `RecoveryAckReplicasOnly` |
 | Planted defect: a recovery copies no record | Seeds from 1 | Found at seed 1, `copied` |
@@ -325,7 +325,7 @@ writes does not find the older version.
 
 | Runs with the planted defect | Result |
 |---|---|
-| The pop and kills of StorageServers, with `preempt => 0.3` | Found at seed 4, by `own_writes` |
+| The pop and kills of StorageServers, with `preempt => 0.3` | Found at seed 22, by `range_options_agree` |
 | The same seed without the option | No violation |
 | Seeds 1 to 60 without the option | No violation |
 | ClusterControllers and faults, with `preempt => 0.3`, seeds 1 to 300 (run on 2026-11-27, before the step of a scan was a preemption point) | No violation |
@@ -378,7 +378,7 @@ Results of `make dst` on 2026-11-23. The 42 tests pass in 260 s:
 | peace cluster, ClusterControllers, cuts between ClusterController nodes | 100 seeds in 1 test | No violation, and each run ends with a leader and an epoch. 274 acknowledged transactions, 176 elections, 94 kills of a coordinator, of which 20 times every coordinator |
 | Planted defect `no_cas` in the machine of the peace cluster | Seeds from 1 | Found at seed 4, `replicas_agree`. The same seed passes without the defect |
 | Planted defect `no_elect_cas` in the machine of the peace cluster | Seeds from 1 | Found at seed 1, `one_leader` |
-| Planted defect: a coordinator never syncs its files | Seeds from 1, runs with ClusterControllers | Found at seed 20: the run ends without an epoch. The same seed passes without the defect. In 60 seeds, 10 runs ended without an epoch or without a leader. The coordinators synced 2 times, against 44,646 times without the defect |
+| Planted defect: a coordinator never syncs its files | Seeds from 1, runs with ClusterControllers | Found at seed 11: the run ends without an epoch. The same seed passes without the defect. In 60 seeds, 10 runs ended without an epoch or without a leader. The coordinators synced 2 times, against 44,646 times without the defect |
 
 The failed recoveries of the runs with a peace cluster were examined on
 2026-11-23, in 100 seeds with faults, before the coordinators had a
@@ -479,7 +479,9 @@ replacement. Seed 11 found it on 2026-12-18. After the forced election
 of `form/1` on 2026-12-19, seed 67 finds it with `stale_leader`: at the
 end of the run, the three coordinators run and each is a follower, and
 the ClusterController of term 1 cannot read term 2 of the coordinated
-state.
+state. Since the process of an epoch has a sampler (2026-12-22), no seed
+from 1 to 267 finds the defect. Seed 268 finds it with `epoch`: the run
+ends without an epoch. The same seed passes without the defect.
 
 Results of `make dst` on 2026-12-19, with peace at commit `2cdddf0`. The 82 tests pass in 494 s.
 
@@ -489,7 +491,7 @@ Results of `make dst` on 2026-12-19, with peace at commit `2cdddf0`. The 82 test
 | `peace_second_cluster_test_` | 50 seeds, with a second cluster | No violation. 140 acknowledged transactions of the first cluster, 32 changes and 46 replacements of a coordinator, 3 changes that waited for the worker nodes, 36 kills of a coordinator |
 | Planted defect `no_list_write`: a change does not write the list to the coordinated state | Seeds from 1 | Found at seed 2, `coordinator_list` |
 | Planted defect `fixed_coordinators`: the workers keep the first list of the coordinators | Seeds from 1 | Found at seed 1, `coordinators_learned` |
-| Planted defect `no_apply_wait`: a replacement does not wait for the application of the configuration | Seeds from 1 | Found at seed 67, `stale_leader`: the coordinators have no leader at the end of the run |
+| Planted defect `no_apply_wait`: a replacement does not wait for the application of the configuration | Seeds from 251 | Found at seed 268, `epoch`: the run ends without an epoch |
 
 
 ### Runs with two clusters
@@ -534,7 +536,7 @@ Results of `make dst` on 2026-12-19:
 |---|---|---|
 | `second_cluster_test_` | 100 seeds, 80 operations each | No violation, and each run ends with a leader and an epoch of the first cluster and a final transaction of the second cluster. 357 acknowledged transactions of the first cluster, 513 acknowledged increments of the second cluster, 0 failed final transactions, 234 kills of a worker node, 127 kills of a ClusterController, 60 partitions |
 | `peace_second_cluster_test_` | 50 seeds, with a peace cluster and changes of the coordinators of the first cluster | No violation. 287 acknowledged increments of the second cluster, 95 kills of a worker node |
-| Planted defect `wrong_cluster`: the clients of the second cluster open the Proxy and the StorageServers of the first cluster | Seeds from 1 | Found at seed 5, `isolation` |
+| Planted defect `wrong_cluster`: the clients of the second cluster open the Proxy and the StorageServers of the first cluster | Seeds from 1 | Found at seed 1, `b_serial`, and at seed 3, `isolation` |
 
 
 ### Runs with sessions
@@ -587,11 +589,11 @@ Results of `make dst` on 2026-12-21. The 93 tests of that run pass in
 | `sessions_faults_1_test_`, `sessions_faults_2_test_` | 100 seeds, every fault | No violation. 232 kills of a worker node, 58 partitions, 255 cuts. 853 sessions opened, 63 reported ends. 77 acknowledged writes, 60 writes with the error `session_ended`, 316 audits. The mean length of a run is 835 ms |
 | `sessions_partitions_test_` | 50 seeds, kills, and partitions between ClusterController nodes | No violation. 8 runs with two leaders at the same time. 427 sessions opened, 29 reported ends, 156 audits |
 | `sessions_determinism_test_` | 8 seeds, 3 runs each | Pass |
-| Planted defect `session_long_lease`: the lease of a worker lasts 3000 ms | Seeds from 1, cuts only | Found at seed 2, `session_lease` |
-| Planted defect `session_no_check`: a client does not call `redwall_session:check/2` | Seeds from 1, cuts only | Found at seed 4, `session_keys` |
-| Planted defect `session_no_clear`: the end of a session does not clear its key range | Seeds from 1, cuts only | Found at seed 2, `session_keys` |
-| Planted defect `session_clear_all`: the end of a session clears the key range of every session | Seeds from 1, cuts only | Found at seed 2, `session_range` |
-| Planted defect `session_no_fence`: the transaction of a ClusterController does not compare the terms, and a leader does not step down | Seeds from 1, partitions between ClusterController nodes | Found at seed 26, `session_lease`. Seeds 9 and 16 end with `stale_leader` first |
+| Planted defect `session_long_lease`: the lease of a worker lasts 3000 ms | Seeds from 1, cuts only | Found at seed 4, `session_lease` |
+| Planted defect `session_no_check`: a client does not call `redwall_session:check/2` | Seeds from 1, cuts only | Found at seed 8, `session_keys` |
+| Planted defect `session_no_clear`: the end of a session does not clear its key range | Seeds from 1, cuts only | Found at seed 4, `session_keys` |
+| Planted defect `session_clear_all`: the end of a session clears the key range of every session | Seeds from 1, cuts only | Found at seed 4, `session_range` |
+| Planted defect `session_no_fence`: the transaction of a ClusterController does not compare the terms, and a leader does not step down | Seeds from 1, partitions between ClusterController nodes | Found at seed 1, `session_lease`. |
 | Planted defect `session_no_end`: a leader ends no session | Seeds from 1, every fault | Found at seed 1, `session_final` |
 
 In each of the 6 tests, the run of the same seed without the defect
@@ -696,7 +698,8 @@ each of the 4 keys. A transaction of the client `C` sets a key to the
 value `{client, C}`, so each value is written at most once.
 
 Results of 2026-11-26. 17 tests pass in 6 min 26 s at the same time as
-`make dst`. 14 of them passed in 2 min 36 s alone.
+`make dst`. 14 of them passed in 2 min 36 s alone. The seeds of the
+planted defects are the results of 2026-12-22.
 
 | Runs | Seeds | Operations | Verdict |
 |---|---|---|---|
@@ -716,7 +719,7 @@ Results of 2026-11-26. 17 tests pass in 6 min 26 s at the same time as
 | `no_batch_check` | 1 | violation |
 | `no_write_range` | 8 | violation |
 | `no_equal_keys`, with mixed keys | 1 | violation |
-| `no_confirm` | 58 | violation |
+| `no_confirm` | 44 | violation |
 | `no_report` | 2 | violation |
 | `no_clear` | 2 | violation |
 | `no_copy_rows` | 11 | ok |

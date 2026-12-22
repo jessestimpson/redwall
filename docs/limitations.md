@@ -197,6 +197,8 @@
   without a limit, and a read at a new read version waits for it. In a
   benchmark on 2026-12-22 with 256 clients that wrote 10 keys in each
   transaction, the StorageServer was 2.4 s behind after 6.4 s.
+  `redwall_epoch:info/1` has the lag of each StorageServer. The limit of
+  the rate is a design: see [commit-rate.md](commit-rate.md).
 - The model of the recovery, the model of the Resolver and the model of
   the watch are separate. No model has two of the three.
 - The models have no keys and values in the StorageServer, no tags, no

@@ -8,6 +8,7 @@ epoch_test_() ->
     {foreach, fun setup/0, fun cleanup/1, [
         fun(Ids) -> {timeout, 30, fun() -> commit(Ids) end} end,
         fun(Ids) -> {timeout, 30, fun() -> commits_at_once(Ids) end} end,
+        fun(Ids) -> {timeout, 30, fun() -> storage_lag(Ids) end} end,
         fun(Ids) -> {timeout, 30, fun() -> batches(Ids) end} end,
         fun(Ids) -> {timeout, 30, fun() -> conflict_in_batch(Ids) end} end,
         fun(Ids) -> {timeout, 30, fun() -> recovery_keeps_commits(Ids) end} end,
@@ -386,3 +387,65 @@ read_version_with_log_down(Ids) ->
     Monitor = erlang:monitor(process, Proxy),
     ?assertMatch({error, _}, redwall_epoch:read_version(Proxy)),
     ?assertEqual({shutdown, {log, read_version, noproc}}, await_down(Monitor)).
+
+%% The process measures the lag of the StorageServers of its list. It has
+%% no measurement without a list, starts another sampler after a failure of
+%% the sampler, and the sampler stops with it.
+storage_lag(Ids) ->
+    List = ets:new(storages, [public]),
+    true = ets:insert(List, {storages, undefined}),
+    Storages = fun() -> ets:lookup_element(List, storages, 2) end,
+    {Proxy, _, _} = epoch(Ids, #{storages => Storages, rate_sample_ms => 5}),
+    ?assertMatch(#{rate := #{rate := infinity, storages := None}} when map_size(None) =:= 0, redwall_epoch:info(Proxy)),
+    {ok, Storage} = redwall_storage:start(#{coordinators => Ids, poll_ms => 5}),
+    true = ets:insert(List, {storages, [Storage]}),
+    {ok, LSN} = redwall_epoch:commit(Proxy, #{writes => [{a, 1}]}),
+    Applied = fun(Version) ->
+        fun() ->
+            case redwall_epoch:info(Proxy) of
+                #{rate := #{storages := #{Storage := #{state := counted, version := Version, queue := 0, age_ms := 0}}}} -> true;
+                _ -> false
+            end
+        end
+    end,
+    ok = await_true(Applied(LSN), 200),
+    [Sampler] = samplers(Proxy),
+    exit(Sampler, kill),
+    {ok, LSN2} = redwall_epoch:commit(Proxy, #{writes => [{a, 2}]}),
+    ok = await_true(Applied(LSN2), 200),
+    [Next] = samplers(Proxy),
+    ?assertNotEqual(Sampler, Next),
+    %% A StorageServer that does not answer keeps its version, and its
+    %% queue is not empty after a commit.
+    ok = sys:suspend(Storage),
+    {ok, _} = redwall_epoch:commit(Proxy, #{writes => [{a, 3}]}),
+    timer:sleep(50),
+    ?assertMatch(#{rate := #{storages := #{Storage := #{version := LSN2, sample_age_ms := Age}}}} when Age >= 20, redwall_epoch:info(Proxy)),
+    ok = sys:resume(Storage),
+    true = ets:insert(List, {storages, []}),
+    ok = await_true(fun() -> maps:get(storages, maps:get(rate, redwall_epoch:info(Proxy))) =:= #{} end, 200),
+    ok = redwall_epoch:stop(Proxy),
+    ok = await_true(fun() -> not is_process_alive(Next) end, 200),
+    exit(Storage, kill).
+
+%% The samplers that the process of the epoch monitors.
+samplers(Proxy) ->
+    {monitors, Monitors} = process_info(Proxy, monitors),
+    [Pid || {process, Pid} <- Monitors, is_pid(Pid), {ok, {redwall_sampler, init, 1}} <- [initial_call(Pid)]].
+
+initial_call(Pid) ->
+    case process_info(Pid, dictionary) of
+        {dictionary, Dictionary} -> {ok, proplists:get_value('$initial_call', Dictionary)};
+        undefined -> stopped
+    end.
+
+await_true(_Condition, 0) ->
+    {error, timeout};
+await_true(Condition, N) ->
+    case Condition() of
+        true ->
+            ok;
+        false ->
+            timer:sleep(10),
+            await_true(Condition, N - 1)
+    end.

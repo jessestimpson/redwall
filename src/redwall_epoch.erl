@@ -200,6 +200,15 @@
 %% `commit/2' also returns `{error, commit_unknown_result}' when the
 %% process does not answer in time or is not alive.
 %%
+%% == Lag of the StorageServers ==
+%%
+%% The process measures how far each StorageServer is behind the commits.
+%% {@link redwall_sampler} reads the versions of the StorageServers in a
+%% process of its own, and {@link redwall_rate} has the rules. `info/1' has
+%% the result in the key `rate'. The process does not limit the commits
+%% yet. If the sampler stops, the process starts another one. See
+%% `docs/commit-rate.md'.
+%%
 %% == Departures from the paper ==
 %%
 %% <ul>
@@ -269,7 +278,15 @@
     %% The time in milliseconds that the process waits for every
     %% LogServer to answer a record before it stops. The default is
     %% 1,000. See "Failure".
-    push_timeout_ms => pos_integer()
+    push_timeout_ms => pos_integer(),
+    %% The StorageServers whose lag the process measures, or a function
+    %% that returns them. The default is the list of the worker with the
+    %% name `worker' on this node. Without the two options, the process
+    %% measures nothing. See "Lag of the StorageServers".
+    storages => [pid()] | fun(() -> [pid()] | undefined),
+    worker => atom(),
+    %% The time in milliseconds between two samples. The default is 100.
+    rate_sample_ms => pos_integer()
 }.
 
 %% A transaction. `reads' are the keys that the transaction read at
@@ -390,7 +407,11 @@
     %% in microseconds.
     stats = #{} :: #{atom() => non_neg_integer()},
     reads = #{} :: #{pos_integer() => #read{}},
-    next_read = 1 :: pos_integer()
+    next_read = 1 :: pos_integer(),
+    %% The measurements of the StorageServers, and the monitor of the
+    %% sampler. Both are `undefined' without a list of StorageServers.
+    rate :: redwall_rate:rate() | undefined,
+    sampler :: reference() | undefined
 }).
 
 -define(TIMEOUT_MS, 5000).
@@ -493,12 +514,17 @@ read_version(Proxy, Timeout) ->
 %% Sequencer (`report_us'), and for the confirmations (`read_us'). For each
 %% time, `stats' also has the longest single time, for example
 %% `resolve_max_us'.
+%%
+%% The key `rate' has the lag of each StorageServer and the rate of the
+%% commits that the lag allows. It is there only when the process has a
+%% list of StorageServers. See {@link redwall_rate}.
 -spec info(gen_server:server_ref()) ->
     #{
         epoch := redwall_cstate:epoch(),
         kcv := version(),
         waiting := non_neg_integer(),
-        stats := #{atom() => non_neg_integer()}
+        stats := #{atom() => non_neg_integer()},
+        rate => redwall_rate:info()
     }.
 info(Proxy) ->
     gen_server:call(Proxy, info).
@@ -547,11 +573,37 @@ handle_continue(recover, State = #state{options = Options}) ->
         #{recovery_version := RecoveryVersion} = Recovered,
         First = redwall_sequencer:first_version(RecoveryVersion, Options),
         ok ?= recovery_transaction(Recovered, First),
-        {noreply, start_epoch(Recovered, First, State)}
+        {noreply, start_measuring(First, start_epoch(Recovered, First, State))}
     else
         {error, Reason} ->
             {stop, {shutdown, {recovery, Reason}}, State}
     end.
+
+%% Starts the measurement of the lag of the StorageServers, if the options
+%% give a list of them.
+start_measuring(First, State = #state{options = Options}) ->
+    case storages_option(Options) of
+        undefined -> State;
+        _Storages -> start_sampler(State#state{rate = redwall_rate:new(First, Options)})
+    end.
+
+storages_option(#{storages := Storages}) when is_function(Storages, 0) ->
+    Storages;
+storages_option(#{storages := Storages}) ->
+    fun() -> Storages end;
+storages_option(#{worker := Worker}) ->
+    fun() -> redwall_worker:storages(Worker) end;
+storages_option(_Options) ->
+    undefined.
+
+start_sampler(State = #state{options = Options}) ->
+    SamplerOptions = #{
+        epoch => self(),
+        storages => storages_option(Options),
+        sample_ms => maps:get(rate_sample_ms, Options, 100)
+    },
+    {ok, Sampler} = redwall_sampler:start(SamplerOptions),
+    State#state{sampler = monitor(process, Sampler)}.
 
 %% Commits the recovery transaction: the record `First' with the Recovery
 %% Version as its previous LSN. The KCV of the record is the previous
@@ -633,7 +685,12 @@ handle_call(info, _From, State = #state{epoch = Epoch, kcv = KCV, commits = Comm
         waiting => map_size(Commits),
         stats => State#state.stats
     },
-    {reply, Info, State}.
+    {reply, with_rate(Info, State), State}.
+
+with_rate(Info, #state{rate = undefined}) ->
+    Info;
+with_rate(Info, #state{rate = Rate}) ->
+    Info#{rate => redwall_rate:info(now_us(), Rate)}.
 
 is_idempotent(Transaction) when is_map(Transaction) ->
     maps:get(idempotent, Transaction, false);
@@ -659,6 +716,10 @@ close_or_wait(_Size, State) ->
 %% @private
 handle_cast({expire, Keys}, State = #state{expired = Expired}) ->
     {noreply, State#state{expired = Keys ++ Expired}};
+handle_cast({sample, Storage, Result, Time}, State = #state{rate = Rate}) when Rate =/= undefined ->
+    {noreply, State#state{rate = redwall_rate:sample(Storage, Result, Time, Rate)}};
+handle_cast({storages, Storages}, State = #state{rate = Rate}) when Rate =/= undefined ->
+    {noreply, State#state{rate = redwall_rate:storages(Storages, Rate)}};
 handle_cast(_Message, State) ->
     {noreply, State}.
 
@@ -676,6 +737,8 @@ handle_info({push_timeout, LSN}, State = #state{commits = Commits}) ->
         _Committed ->
             {noreply, State}
     end;
+handle_info({'DOWN', Sampler, process, _Pid, _Reason}, State = #state{sampler = Sampler}) ->
+    {noreply, start_sampler(State)};
 handle_info(Message, State = #state{requests = Requests}) ->
     case gen_server:check_response(Message, Requests, true) of
         {{reply, Reply}, Label, Waiting} ->
@@ -793,9 +856,24 @@ resolve_batch(LSN, Batch, ClosedAt, State = #state{options = Options, last = Las
         last = LSN,
         last_time = ClosedAt,
         history = History,
-        commits = (State#state.commits)#{LSN => Commit}
+        commits = (State#state.commits)#{LSN => Commit},
+        rate = record_sent(LSN, Entries, ResolvedAt, State#state.rate)
     },
     push(LSN, add_stats(#{resolve_us => ResolvedAt - ClosedAt}, Resolved)).
+
+record_sent(_LSN, _Entries, _Now, undefined) ->
+    undefined;
+record_sent(LSN, Entries, Now, Rate) ->
+    redwall_rate:sent(LSN, mutations(Entries, 0), Now, Rate).
+
+%% The number of mutations. An entry that is not a list has no
+%% transaction.
+mutations([], Count) ->
+    Count;
+mutations([Entry | Rest], Count) when is_list(Entry) ->
+    mutations(Rest, Count + length(Entry));
+mutations([_NoTransaction | Rest], Count) ->
+    mutations(Rest, Count).
 
 %% Returns the clients and the entries of the batch, each with the last
 %% transaction first. `Index' is the index of the first transaction of the

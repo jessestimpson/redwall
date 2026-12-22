@@ -18,6 +18,7 @@ documents state where redwall departs from the two sources.
 | [transactions.md](transactions.md) | The Proxy, the batches, the read versions and the Resolver |
 | [storage-server.md](storage-server.md) | The StorageServer, its store, the copy from another StorageServer, select and the mapped range read |
 | [client.md](client.md) | The client, the kinds of key and the idempotency ids |
+| [commit-rate.md](commit-rate.md) | The measurement of the lag of the StorageServers, and the design of the limit of the commit rate |
 | [cluster.md](cluster.md) | The ClusterController, the start of a node, the coordinators and the status |
 | [verification.md](verification.md) | The unit tests, the simulation with its invariants and results, and the planted defects |
 | [limitations.md](limitations.md) | The complete list of limitations |
@@ -34,6 +35,8 @@ documents state where redwall departs from the two sources.
 | [src/redwall_sequencer.erl](../src/redwall_sequencer.erl) | The rules of the Sequencer for the versions, as functions |
 | [src/redwall_resolver.erl](../src/redwall_resolver.erl) | The conflict check of the Resolver, as functions on two ETS tables |
 | [src/redwall_epoch.erl](../src/redwall_epoch.erl) | The process of an epoch: the Sequencer, the Resolver and the Proxy |
+| [src/redwall_rate.erl](../src/redwall_rate.erl) | The lag of the StorageServers and the rate that it allows, as functions |
+| [src/redwall_sampler.erl](../src/redwall_sampler.erl) | The process that reads the versions of the StorageServers for the process of an epoch |
 | [src/redwall_storage.erl](../src/redwall_storage.erl) | The StorageServer |
 | [src/redwall_storage_watches.erl](../src/redwall_storage_watches.erl) | The watches of a StorageServer |
 | [src/redwall_storage_engine.erl](../src/redwall_storage_engine.erl) | The behaviour of a storage engine, and the names of the engines |
@@ -67,6 +70,7 @@ documents state where redwall departs from the two sources.
 | [test/redwall_log_tests.erl](../test/redwall_log_tests.erl) | Tests for `redwall_log` |
 | [test/redwall_recovery_tests.erl](../test/redwall_recovery_tests.erl) | Tests for `redwall_recovery` and `redwall_sequencer` |
 | [test/redwall_epoch_tests.erl](../test/redwall_epoch_tests.erl) | Tests for `redwall_epoch` |
+| [test/redwall_rate_tests.erl](../test/redwall_rate_tests.erl) | Tests for `redwall_rate` |
 | [test/redwall_resolver_tests.erl](../test/redwall_resolver_tests.erl) | Tests for `redwall_resolver` |
 | [test/redwall_storage_tests.erl](../test/redwall_storage_tests.erl) | Tests for `redwall_storage` |
 | [test/redwall_mapper_tests.erl](../test/redwall_mapper_tests.erl) | Tests for `redwall_mapper`, with the cases of the unit test of FoundationDB |
