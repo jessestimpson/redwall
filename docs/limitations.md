@@ -40,7 +40,9 @@
   Erlang nodes on one computer. One of them has a worker and a candidate
   for the ClusterController on each node. Each test starts Erlang
   distribution and
-  needs `epmd`. No test cuts the connection between two Erlang nodes.
+  needs `epmd`. Two unit tests of the status, in
+  [test/redwall_status_tests.erl](../test/redwall_status_tests.erl), use
+  two and four Erlang nodes. No test cuts the connection between two Erlang nodes.
   The simulation cuts the connection between simulated nodes.
 - Two processes on two nodes can register one name at the same time.
   The client raises the error 1037 when the Proxy does not answer. The
@@ -165,6 +167,10 @@
   coordinators do not work with it. redwall contains no backend for a
   system other than peace, and no check covers a backend of another
   application.
+- `redwall_status:status/1` does not examine the fault tolerance of the
+  system of a backend. If that system runs on a node of the cluster,
+  `safe_to_stop` can have that node although its stop ends the
+  coordinated state.
 - The coordinators of two clusters on one node are two servers of peace
   with two ids. The clusters share no coordinator.
 - The simulation runs two clusters on the same nodes only with
