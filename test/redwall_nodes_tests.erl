@@ -64,7 +64,7 @@ two_nodes() ->
         ?assertEqual({7, [{a, 7}, {b, 1}]}, redwall:transactional(Both, Read)),
         %% After the stop of the second node, no StorageServer is alive.
         ok = peer:stop(Peer),
-        ?assertError({erlfdb_error, 1037}, redwall:get(redwall:create_transaction(Both), a))
+        ?assertError({redwall_error, 1037}, redwall:get(redwall:create_transaction(Both), a))
     after
         catch peer:stop(Peer),
         ok = application:stop(redwall),

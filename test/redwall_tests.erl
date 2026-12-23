@@ -13,6 +13,7 @@ client_test_() ->
         fun(Db) -> {timeout, 30, fun() -> range_conflict(Db) end} end,
         fun(Db) -> {timeout, 30, fun() -> snapshot(Db) end} end,
         fun(Db) -> {timeout, 30, fun() -> retry(Db) end} end,
+        fun(Db) -> {timeout, 30, fun() -> error_tag(Db) end} end,
         fun(Db) -> {timeout, 30, fun() -> two_processes(Db) end} end,
         fun(Db) -> {timeout, 30, fun() -> lifecycle(Db) end} end,
         fun(Db) -> {timeout, 30, fun() -> too_old(Db) end} end,
@@ -134,7 +135,7 @@ select(Db = {redwall_database, Servers}) ->
     ?assertEqual(20, length(redwall:select(Tx1, {user, 0}, {user, 999}, Active))),
     ok = redwall:set(Tx1, other, 1),
     ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, {user, 101}, #{status => idle, n => 101}) end),
-    ?assertError({erlfdb_error, 1020}, redwall:wait(redwall:commit(Tx1))),
+    ?assertError({redwall_error, 1020}, redwall:wait(redwall:commit(Tx1))),
     %% A select of a snapshot gives no conflict.
     Tx2 = redwall:create_transaction(Db),
     ?assertEqual(20, length(redwall:select(redwall:snapshot(Tx2), {user, 0}, {user, 999}, Active))),
@@ -166,7 +167,7 @@ select_random(Db = {redwall_database, Servers}) ->
             ok
         catch
             %% The older version left the MVCC window.
-            error:{erlfdb_error, 1007} -> too_old
+            error:{redwall_error, 1007} -> too_old
         end
     end,
     Rand0 = rand:seed_s(exsss, {7, 8, 9}),
@@ -261,7 +262,7 @@ conflict(Db) ->
     ok = redwall:set(Tx1, x, 1),
     ok = redwall:set(Tx2, x, 2),
     ok = redwall:commit(Tx1),
-    ?assertError({erlfdb_error, 1020}, redwall:commit(Tx2)),
+    ?assertError({redwall_error, 1020}, redwall:commit(Tx2)),
     %% A transaction that wrote without a read has no conflict.
     Tx3 = redwall:create_transaction(Db),
     Tx4 = redwall:create_transaction(Db),
@@ -278,20 +279,20 @@ range_conflict(Db) ->
     ?assertEqual([], redwall:get_range(Tx1, a, z)),
     ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, m, 1) end),
     ok = redwall:set(Tx1, other, 1),
-    ?assertError({erlfdb_error, 1020}, redwall:commit(Tx1)),
+    ?assertError({redwall_error, 1020}, redwall:commit(Tx1)),
     %% A clear of a range is a conflict for a reader of a key of the range.
     Tx2 = redwall:create_transaction(Db),
     1 = redwall:get(Tx2, m),
     ok = redwall:transactional(Db, fun(Tx) -> redwall:clear_range(Tx, a, z) end),
     ok = redwall:set(Tx2, other, 2),
-    ?assertError({erlfdb_error, 1020}, redwall:commit(Tx2)),
+    ?assertError({redwall_error, 1020}, redwall:commit(Tx2)),
     %% A read conflict key that the transaction adds without a read.
     Tx3 = redwall:create_transaction(Db),
     _ = redwall:get_read_version(Tx3),
     ok = redwall:add_read_conflict_key(Tx3, k),
     ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, k, 1) end),
     ok = redwall:set(Tx3, other, 3),
-    ?assertError({erlfdb_error, 1020}, redwall:commit(Tx3)).
+    ?assertError({redwall_error, 1020}, redwall:commit(Tx3)).
 
 %% A read of a snapshot adds no read conflict key.
 snapshot(Db) ->
@@ -307,6 +308,34 @@ snapshot(Db) ->
     Tx2 = redwall:create_transaction(Db),
     ok = redwall:set(Tx2, x, mine),
     ?assertEqual(mine, redwall:get(redwall:snapshot(Tx2), x)).
+
+%% `transactional/2' runs the function again after an error with the tag
+%% `redwall_error' and a code that `on_error/2' accepts. An error with the
+%% tag of erlfdb is an error of the application, and leaves
+%% `transactional/2'.
+error_tag(Db) ->
+    Count = counters:new(1, []),
+    RaiseOnce = fun(Error) ->
+        fun(_Tx) ->
+            ok = counters:add(Count, 1, 1),
+            counters:get(Count, 1) =:= 1 andalso error(Error),
+            done
+        end
+    end,
+    ?assertEqual(done, redwall:transactional(Db, RaiseOnce({redwall_error, 1020}))),
+    ?assertEqual(2, counters:get(Count, 1)),
+    ok = counters:put(Count, 1, 0),
+    ?assertError({erlfdb_error, 1020}, redwall:transactional(Db, RaiseOnce({erlfdb_error, 1020}))),
+    ?assertEqual(1, counters:get(Count, 1)).
+
+tuple_error_tag_test() ->
+    Incomplete = {versionstamp, 16#ffffffffffffffff, 16#ffff, 0},
+    ?assertError({redwall_tuple_error, missing_incomplete_versionstamp}, redwall_tuple:pack_vs({1})),
+    ?assertError(
+        {redwall_tuple_error, multiple_incomplete_versionstamps},
+        redwall_tuple:pack_vs({Incomplete, Incomplete})
+    ),
+    ?assertError({redwall_tuple_error, invalid_unpack_prefix}, redwall_tuple:unpack(<<"b">>, <<"a">>)).
 
 %% `transactional/2' runs the function again after a conflict. 20 processes
 %% add 1 to one key 10 times each.
@@ -447,19 +476,19 @@ watch_in_transaction(Db = {redwall_database, Servers}) ->
     Reset = redwall:watch(Tx, a),
     ok = redwall:reset(Tx),
     ?assertNot(redwall:has_watches(Tx)),
-    ?assertError({erlfdb_error, 1025}, redwall:wait(Reset, [{timeout, 5000}])),
-    ?assertEqual({erlfdb_error, 1025}, redwall:get_error(Reset)),
+    ?assertError({redwall_error, 1025}, redwall:wait(Reset, [{timeout, 5000}])),
+    ?assertEqual({redwall_error, 1025}, redwall:get_error(Reset)),
     Cancelled = redwall:watch(Tx, a),
     ok = redwall:cancel(Tx),
-    ?assertError({erlfdb_error, 1025}, redwall:wait(Cancelled, [{timeout, 5000}])),
+    ?assertError({redwall_error, 1025}, redwall:wait(Cancelled, [{timeout, 5000}])),
     %% A failed commit gives its error to the watch, and
     %% `transactional/2' runs the function again.
     Conflict = redwall:create_transaction(Db),
     Failed = redwall:watch(Conflict, a),
     ok = redwall:set(Conflict, b, 1),
     ok = redwall:transactional(Db, fun(T) -> redwall:set(T, a, 6) end),
-    ?assertError({erlfdb_error, 1020}, redwall:commit(Conflict)),
-    ?assertError({erlfdb_error, 1020}, redwall:wait(Failed, [{timeout, 5000}])),
+    ?assertError({redwall_error, 1020}, redwall:commit(Conflict)),
+    ?assertError({redwall_error, 1020}, redwall:wait(Failed, [{timeout, 5000}])),
     Counter = counters:new(1, []),
     Again = redwall:transactional(Db, fun(T) ->
         Future = redwall:watch(T, a),
@@ -474,7 +503,7 @@ watch_in_transaction(Db = {redwall_database, Servers}) ->
         end,
         Future
     end),
-    ?assertError({erlfdb_error, 1020}, redwall:wait(take_first(), [{timeout, 5000}])),
+    ?assertError({redwall_error, 1020}, redwall:wait(take_first(), [{timeout, 5000}])),
     ok = pending(Again),
     %% An exception of the function ends the watch with the error 1025.
     Self = self(),
@@ -489,7 +518,7 @@ watch_in_transaction(Db = {redwall_database, Servers}) ->
         receive
             {future, Future} -> Future
         end,
-    ?assertError({erlfdb_error, 1025}, redwall:wait(Abandoned, [{timeout, 5000}])),
+    ?assertError({redwall_error, 1025}, redwall:wait(Abandoned, [{timeout, 5000}])),
     %% The process that created a transaction ends before the commit.
     {Owner, Monitor} = spawn_monitor(fun() ->
         T = redwall:create_transaction(Db),
@@ -502,15 +531,15 @@ watch_in_transaction(Db = {redwall_database, Servers}) ->
         receive
             {future, Future2} -> Future2
         end,
-    ?assertError({erlfdb_error, 1025}, redwall:wait(Orphan, [{timeout, 5000}])),
+    ?assertError({redwall_error, 1025}, redwall:wait(Orphan, [{timeout, 5000}])),
     %% A database with at most 2 watches.
     Small = redwall:open(Servers#{max_watches => 2}),
     First = redwall:watch(Small, a),
     Second = redwall:watch(Small, a),
-    ?assertError({erlfdb_error, 1032}, redwall:watch(Small, a)),
+    ?assertError({redwall_error, 1032}, redwall:watch(Small, a)),
     ok = redwall:cancel(Second),
     Third = redwall:watch(Small, a),
-    ?assertError({erlfdb_error, 1032}, redwall:watch(Small, a)),
+    ?assertError({redwall_error, 1032}, redwall:watch(Small, a)),
     ok = redwall:transactional(Db, fun(T) -> redwall:set(T, a, 8) end),
     ?assertEqual([ok, ok], redwall:wait_for_all([First, Third], [{timeout, 5000}])),
     %% The two ready futures do not count.
@@ -535,14 +564,14 @@ watch_futures(Db) ->
     %% A cancelled future receives no message and has the error 1101.
     Cancelled = {redwall_future, MsgRef, {Watcher, _Status, _Count}} = redwall:watch(Db, a),
     Monitor = monitor(process, Watcher),
-    ?assertEqual({erlfdb_error, 2015}, redwall:get_error(Cancelled)),
+    ?assertEqual({redwall_error, 2015}, redwall:get_error(Cancelled)),
     ok = redwall:cancel(Cancelled, [{flush, true}]),
     receive
         {'DOWN', Monitor, process, Watcher, _} -> ok
     after 5000 -> error(watcher_alive)
     end,
     ?assert(redwall:is_ready(Cancelled)),
-    ?assertError({erlfdb_error, 1101}, redwall:wait(Cancelled)),
+    ?assertError({redwall_error, 1101}, redwall:wait(Cancelled)),
     %% The option `to' names the process that receives the message.
     Self = self(),
     Receiver = spawn_link(fun() ->
@@ -596,7 +625,7 @@ watch_futures(Db) ->
         {'DOWN', EndingMonitor, process, Ending, _} -> ok
     after 5000 -> error(watcher_alive)
     end,
-    ?assertEqual({erlfdb_error, 1101}, redwall:get_error(Ended)),
+    ?assertEqual({redwall_error, 1101}, redwall:get_error(Ended)),
     ok = redwall:cancel(Other).
 
 %% Reset, cancel and the errors that `on_error/2' does not accept.
@@ -607,11 +636,11 @@ lifecycle(Db) ->
     ?assert(redwall:is_read_only(Tx)),
     ?assertEqual(not_found, redwall:get(Tx, a)),
     ok = redwall:cancel(Tx),
-    ?assertError({erlfdb_error, 1025}, redwall:get(Tx, a)),
-    ?assertError({erlfdb_error, 1025}, redwall:set(Tx, a, 1)),
+    ?assertError({redwall_error, 1025}, redwall:get(Tx, a)),
+    ?assertError({redwall_error, 1025}, redwall:set(Tx, a, 1)),
     %% `on_error/2' raises a code that is not a reason to run again.
-    ?assertError({erlfdb_error, 1025}, redwall:on_error(Tx, 1025)),
-    ?assertError({erlfdb_error, 2004}, redwall:on_error(Tx, {erlfdb_error, 2004})),
+    ?assertError({redwall_error, 1025}, redwall:on_error(Tx, 1025)),
+    ?assertError({redwall_error, 2004}, redwall:on_error(Tx, {redwall_error, 2004})),
     %% `on_error/2' resets the transaction for a conflict.
     Tx2 = redwall:create_transaction(Db),
     ok = redwall:set(Tx2, a, 1),
@@ -638,8 +667,8 @@ too_old(Db) ->
     %% A read at a new read version returns when the StorageServer has
     %% applied the 40 records.
     ?assertEqual(40, redwall:transactional(Db, fun(T) -> redwall:get(T, x) end)),
-    ?assertError({erlfdb_error, 1007}, redwall:get(Tx, x)),
-    ?assertError({erlfdb_error, 1007}, redwall:get_range(Tx, a, z)),
+    ?assertError({redwall_error, 1007}, redwall:get(Tx, x)),
+    ?assertError({redwall_error, 1007}, redwall:get_range(Tx, a, z)),
     Count = counters:new(1, []),
     ?assertEqual(
         40,
@@ -682,11 +711,11 @@ replicas({redwall_database, Servers = #{storage := First}}) ->
     ),
     ok = redwall_storage:stop(Second),
     Tx = redwall:create_transaction(Direct),
-    ?assertError({erlfdb_error, 1037}, redwall:get(Tx, a)),
-    ?assertError({erlfdb_error, 1037}, redwall:get(redwall:create_transaction(Message), a)),
+    ?assertError({redwall_error, 1037}, redwall:get(Tx, a)),
+    ?assertError({redwall_error, 1037}, redwall:get(redwall:create_transaction(Message), a)),
     %% A database without a StorageServer.
     None = redwall:open(Servers#{storage := fun() -> [] end}),
-    ?assertError({erlfdb_error, 1037}, redwall:get(redwall:create_transaction(None), a)).
+    ?assertError({redwall_error, 1037}, redwall:get(redwall:create_transaction(None), a)).
 
 %% A second StorageServer that does not apply records: its coordinated
 %% state has no epoch. A read does not wait for it when the first
@@ -711,7 +740,7 @@ replica_behind({redwall_database, Servers = #{storage := First}}) ->
     Alone = redwall:open(Servers#{storage := Behind}),
     Tx = redwall:create_transaction(Alone),
     ok = redwall:set_read_version(Tx, redwall:transactional(Db, fun(T) -> redwall:get_read_version(T) end)),
-    ?assertError({erlfdb_error, 1009}, redwall:get(Tx, a)).
+    ?assertError({redwall_error, 1009}, redwall:get(Tx, a)).
 
 %% The coordinators of a StorageServer.
 coordinators(Storage) ->
@@ -847,8 +876,8 @@ mapped_range(Db = {redwall_database, Servers}) ->
                 try redwall:get_mapped_range(Tx, From, To, M) of
                     Rows -> {ok, Rows}
                 catch
-                    error:{erlfdb_error, Code} ->
-                        ?assertError({erlfdb_error, Code}, redwall:on_error(Tx, Code)),
+                    error:{redwall_error, Code} ->
+                        ?assertError({redwall_error, Code}, redwall:on_error(Tx, Code)),
                         Code
                 end
             end,
@@ -863,8 +892,8 @@ mapped_range(Db = {redwall_database, Servers}) ->
             Tx = redwall:create_transaction(D),
             ?assertError({unsupported, term_mapper}, redwall:get_mapped_range(Tx, Begin, End, {term, anything})),
             ?assertError({unsupported, reverse}, redwall:get_mapped_range(Tx, Begin, End, Mapper, [{reverse, true}])),
-            ?assertError({erlfdb_error, 2108}, redwall:get_mapped_range(Tx, Begin, End, Mapper, [{snapshot, true}])),
-            ?assertError({erlfdb_error, 2108}, redwall:get_mapped_range(redwall:snapshot(Tx), Begin, End, Mapper)),
+            ?assertError({redwall_error, 2108}, redwall:get_mapped_range(Tx, Begin, End, Mapper, [{snapshot, true}])),
+            ?assertError({redwall_error, 2108}, redwall:get_mapped_range(redwall:snapshot(Tx), Begin, End, Mapper)),
             ?assertError(badarg, redwall:get_mapped_range(Tx, Begin, End, Mapper, [{limit, -1}])),
             ?assertError(badarg, redwall:get_mapped_range(Tx, Begin, End, "list")),
             ?assertError({invalid_tuple_term, an_atom}, redwall:get_mapped_range(Tx, Begin, End, {an_atom, <<"{...}">>}))
@@ -890,7 +919,7 @@ mapped_range_conflicts(Db) ->
         try
             redwall:wait(redwall:commit(Tx))
         catch
-            error:{erlfdb_error, Code} -> Code
+            error:{redwall_error, Code} -> Code
         end
     end,
     Set = fun(Key) -> fun(Tx) -> redwall:set(Tx, Key, pack({<<"new">>})) end end,
@@ -918,7 +947,7 @@ mapped_range_conflicts(Db) ->
         try redwall:get_mapped_range(Tx, Begin, End, Mapper) of
             Rows -> {ok, length(Rows)}
         catch
-            error:{erlfdb_error, Code} -> Code
+            error:{redwall_error, Code} -> Code
         end
     end,
     ?assertEqual(2039, Own(Range, Set(index_key(14)))),
@@ -975,7 +1004,7 @@ mapped_range_random(Db = {redwall_database, Servers}) ->
             ok
         catch
             %% The older version left the MVCC window.
-            error:{erlfdb_error, 1007} -> too_old
+            error:{redwall_error, 1007} -> too_old
         end
     end,
     Rand0 = rand:seed_s(exsss, {4, 5, 6}),
@@ -1106,7 +1135,7 @@ idempotency(Db = {redwall_database, #{proxy := Real}}) ->
                     ok = redwall:set(Tx, option, Value + 1),
                     ok = redwall:commit(Tx)
                 catch
-                    error:{erlfdb_error, Code} ->
+                    error:{redwall_error, Code} ->
                         ok = redwall:on_error(Tx, Code),
                         Attempt()
                 end
@@ -1139,7 +1168,7 @@ idempotency(Db = {redwall_database, #{proxy := Real}}) ->
     %% a result that cannot be determined.
     ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, redwall_idempotency:expired_key(), 1 bsl 60) end),
     Stop = relayed(Db, ets:new(counter, [public]), fun(1) -> stop; (_) -> forward end, #{automatic_idempotency => true}),
-    ?assertError({erlfdb_error, 1022}, Increment(Stop, fatal)),
+    ?assertError({redwall_error, 1022}, Increment(Stop, fatal)),
     ?assertEqual(not_found, Read(fatal)),
     %% A commit without an answer and with a record is committed.
     Committed = relayed(Db, ets:new(counter, [public]), fun(1) -> commit_and_stop; (_) -> forward end, #{automatic_idempotency => true}),
@@ -1263,14 +1292,14 @@ equal_keys(Db) ->
             ?assertEqual(int, redwall:get(Tx1, Int)),
             ok = redwall:set(Tx1, other, 1),
             ok = Run(fun(Tx) -> redwall:set(Tx, Float, float) end),
-            ?assertError({erlfdb_error, 1020}, redwall:commit(Tx1)),
+            ?assertError({redwall_error, 1020}, redwall:commit(Tx1)),
             %% A read of the one conflicts with a clear of the other, and
             %% a clear of the one clears the other.
             Tx2 = redwall:create_transaction(Db),
             ?assertEqual(float, redwall:get(Tx2, Float)),
             ok = redwall:set(Tx2, other, 2),
             ok = Run(fun(Tx) -> redwall:clear(Tx, Int) end),
-            ?assertError({erlfdb_error, 1020}, redwall:commit(Tx2)),
+            ?assertError({redwall_error, 1020}, redwall:commit(Tx2)),
             ?assertEqual(not_found, Run(fun(Tx) -> redwall:get(Tx, Float) end)),
             %% Several versions of the key in the MVCC window, with both
             %% terms.
@@ -1504,7 +1533,7 @@ range_option_conflicts({redwall_database, Servers}) ->
             try redwall:commit(Tx) of
                 ok -> committed
             catch
-                error:{erlfdb_error, 1020} -> conflict
+                error:{redwall_error, 1020} -> conflict
             end,
         %% The keys of the database are the 4 keys again.
         ok = redwall:transactional(Db, fun(Restore) ->

@@ -5,9 +5,11 @@
 %% This module is derived from `erlfdb_tuple.erl' of erlfdb 1.2.3
 %% (https://github.com/foundationdb-beam/erlfdb). The module names are
 %% changed from `erlfdb_' to `redwall_', and the functions are rewritten in
-%% the style of redwall. The encoding, the exported functions and the error
-%% terms are the ones of erlfdb, so that redwall can replace erlfdb in an
-%% application. The licence of the source follows.
+%% the style of redwall. The encoding, the exported functions and the
+%% reasons of the errors are the ones of erlfdb, so that redwall can replace
+%% erlfdb in an application. The tag of an error is `redwall_tuple_error'.
+%% The tag of erlfdb is `erlfdb_tuple_error'. The licence of the source
+%% follows.
 
 % Licensed under the Apache License, Version 2.0 (the "License"); you may not
 % use this file except in compliance with the License. You may obtain a copy of
@@ -182,9 +184,9 @@ pack_vs(Tuple, Prefix) ->
             Position = PositionInTuple + size(Prefix),
             iolist_to_binary([Prefix, Encoded, <<Position:32/unsigned-little>>]);
         {_Size, []} ->
-            erlang:error({erlfdb_tuple_error, missing_incomplete_versionstamp});
+            erlang:error({redwall_tuple_error, missing_incomplete_versionstamp});
         {_Size, [_Position, _OtherPosition | _Positions]} ->
-            erlang:error({erlfdb_tuple_error, multiple_incomplete_versionstamps})
+            erlang:error({redwall_tuple_error, multiple_incomplete_versionstamps})
     end.
 
 %% Returns the size of the encoded elements, and the position of each
@@ -339,7 +341,7 @@ unpack(Binary, Prefix) ->
             {Elements, <<>>} = decode_elements(Packed, 0),
             list_to_tuple(Elements);
         _ ->
-            erlang:error({erlfdb_tuple_error, invalid_unpack_prefix})
+            erlang:error({redwall_tuple_error, invalid_unpack_prefix})
     end.
 
 %% Returns the elements up to the end of the tuple, and the binary after

@@ -104,7 +104,7 @@ read_latest(Servers, Key) ->
                 {ok, Version, not_found}
         end
     catch
-        error:{erlfdb_error, _Code} ->
+        error:{redwall_error, _Code} ->
             error
     after
         ets:delete(Table)
@@ -405,7 +405,7 @@ get_mapped_range(Tx, Begin, End, Mapper, Options) ->
     Limit = limit_option(Options),
     _ =
         proplists:get_value(snapshot, Options, false) =:= true andalso
-            error({erlfdb_error, ?UNSUPPORTED_OPERATION}),
+            error({redwall_error, ?UNSUPPORTED_OPERATION}),
     _ =
         lists:member(proplists:get_value(reverse, Options, false), [false, 0]) orelse
             error({unsupported, reverse}),
@@ -418,7 +418,7 @@ get_mapped_range(Tx, Begin, End, Mapper, Options) ->
             true = ets:insert(Table, [conflict_row(Table, Range) || Range <- Ranges]),
             Rows;
         {error, {mapper, Reason}} ->
-            error({erlfdb_error, redwall_mapper:code(Reason)})
+            error({redwall_error, redwall_mapper:code(Reason)})
     end.
 
 packed_mapper({term, _Term}) ->
@@ -449,7 +449,7 @@ check_ranges_unchanged(_Table, []) ->
 check_ranges_unchanged(Table, [{Begin, End} | Rest]) ->
     case has_change_in_range(Table, Begin, End) of
         true ->
-            error({erlfdb_error, ?GET_MAPPED_RANGE_READS_YOUR_WRITES});
+            error({redwall_error, ?GET_MAPPED_RANGE_READS_YOUR_WRITES});
         false ->
             check_ranges_unchanged(Table, Rest)
     end.
@@ -525,9 +525,9 @@ commit(Tx) ->
         ok ->
             follow_watches(Table)
     catch
-        error:{erlfdb_error, Code} ->
+        error:{redwall_error, Code} ->
             ok = fail_watches(Table, Code),
-            error({erlfdb_error, Code})
+            error({redwall_error, Code})
     end.
 
 commit_mutations(Table) ->
@@ -560,11 +560,11 @@ commit_to_proxy(Table, Mutations, Id) ->
         {ok, CommitVersion, Index} ->
             record_commit(Table, Id, CommitVersion, Index);
         {error, not_committed} ->
-            error({erlfdb_error, ?NOT_COMMITTED});
+            error({redwall_error, ?NOT_COMMITTED});
         {error, transaction_too_old} ->
-            error({erlfdb_error, ?TRANSACTION_TOO_OLD});
+            error({redwall_error, ?TRANSACTION_TOO_OLD});
         {error, process_behind} ->
-            error({erlfdb_error, ?PROCESS_BEHIND});
+            error({redwall_error, ?PROCESS_BEHIND});
         {error, commit_unknown_result} ->
             commit_without_answer(Table, Id)
     end.
@@ -624,14 +624,14 @@ expire_idempotency_record(Table, Id) ->
 %% A transaction with an idempotency id that is not committed cannot
 %% commit later. FoundationDB raises 1007 for it too.
 commit_without_answer(_Table, none) ->
-    error({erlfdb_error, ?COMMIT_UNKNOWN_RESULT});
+    error({redwall_error, ?COMMIT_UNKNOWN_RESULT});
 commit_without_answer(Table, Id) ->
     [{db, Servers}] = ets:lookup(Table, db),
     case determine_result(Servers, Id, maps:get(retry_delay_ms, Servers, ?BACKOFF_MS)) of
         {committed, CommitVersion, Index} ->
             record_commit(Table, Id, CommitVersion, Index);
         not_committed ->
-            error({erlfdb_error, ?TRANSACTION_TOO_OLD})
+            error({redwall_error, ?TRANSACTION_TOO_OLD})
     end.
 
 %% Determines the result of a commit without an answer. See "Idempotency"
@@ -662,7 +662,7 @@ determine_result(Servers, Id, Backoff) ->
         {not_found, not_found} ->
             not_committed
     catch
-        error:{erlfdb_error, _Code} ->
+        error:{redwall_error, _Code} ->
             timer:sleep(round(Backoff)),
             MaxBackoff = maps:get(max_retry_delay_ms, Servers, ?MAX_BACKOFF_MS),
             determine_result(Servers, Id, min(MaxBackoff, Backoff * 2))
@@ -676,7 +676,7 @@ determine_result(Servers, Id, Backoff) ->
 result_without_record(Id, Expired) ->
     case redwall_idempotency:time(Id) < Expired of
         true ->
-            error({erlfdb_error, ?COMMIT_UNKNOWN_RESULT_FATAL});
+            error({redwall_error, ?COMMIT_UNKNOWN_RESULT_FATAL});
         false ->
             not_committed
     end.
@@ -734,8 +734,8 @@ cancel({redwall_transaction, Table}) ->
     true = ets:insert(Table, {state, cancelled}),
     fail_watches(Table, ?TRANSACTION_CANCELLED).
 
--spec on_error(transaction(), integer() | {erlfdb_error, integer()}) -> ok.
-on_error(Tx, {erlfdb_error, Code}) ->
+-spec on_error(transaction(), integer() | {redwall_error, integer()}) -> ok.
+on_error(Tx, {redwall_error, Code}) ->
     on_error(Tx, Code);
 on_error({redwall_transaction, _} = Tx, ?NOT_COMMITTED) ->
     reset_and_back_off(Tx);
@@ -748,7 +748,7 @@ on_error(Tx, ?TRANSACTION_TOO_OLD) ->
 on_error(Tx, ?FUTURE_VERSION) ->
     reset_and_wait_for_version(Tx);
 on_error(_Tx, Code) ->
-    error({erlfdb_error, Code}).
+    error({redwall_error, Code}).
 
 reset_and_back_off({redwall_transaction, Table} = Tx) ->
     [{backoff, Backoff}] = ets:lookup(Table, backoff),
@@ -815,7 +815,7 @@ read_from_storage(Table, Query) ->
         {ok, Result} ->
             Result;
         too_old ->
-            error({erlfdb_error, ?TRANSACTION_TOO_OLD});
+            error({redwall_error, ?TRANSACTION_TOO_OLD});
         none ->
             {Here, Others} = lists:partition(fun is_on_this_node/1, Storages),
             Timeout = ?TIMEOUT_MS div length(Storages),
@@ -827,9 +827,9 @@ storages_in_read_order(Table, Version) ->
     [{db, #{storage := Storage}}] = ets:lookup(Table, db),
     case named_storages(Storage) of
         undefined ->
-            error({erlfdb_error, ?PROCESS_BEHIND});
+            error({redwall_error, ?PROCESS_BEHIND});
         [] ->
-            error({erlfdb_error, ?PROCESS_BEHIND});
+            error({redwall_error, ?PROCESS_BEHIND});
         [_ | _] = Storages ->
             {Before, From} = lists:split(erlang:phash2(Version, length(Storages)), Storages),
             From ++ Before;
@@ -923,11 +923,11 @@ is_on_this_node(_Other) ->
 %% Sends the read to each StorageServer in the order, until one of them
 %% answers. `Code' is the error for the case that none answers.
 read_by_message([], _Query, _Version, _Timeout, Code) ->
-    error({erlfdb_error, Code});
+    error({redwall_error, Code});
 read_by_message([Storage | Storages], Query, Version, Timeout, Code) ->
     case send_query(Storage, Query, Version, Timeout) of
         {error, transaction_too_old} ->
-            error({erlfdb_error, ?TRANSACTION_TOO_OLD});
+            error({redwall_error, ?TRANSACTION_TOO_OLD});
         {error, badarg} ->
             error(badarg);
         {error, {mapper, Reason}} ->
@@ -964,7 +964,7 @@ new_read_version(Table) ->
             true = ets:insert(Table, {read_version, Version}),
             Version;
         {error, _Reason} ->
-            error({erlfdb_error, ?PROCESS_BEHIND})
+            error({redwall_error, ?PROCESS_BEHIND})
     end.
 
 %% The Proxy of the database of the transaction.
@@ -978,7 +978,7 @@ proxy(Table) ->
     end.
 
 running_proxy(undefined) ->
-    error({erlfdb_error, ?PROCESS_BEHIND});
+    error({redwall_error, ?PROCESS_BEHIND});
 running_proxy(Process) ->
     Process.
 
@@ -997,7 +997,7 @@ open_table_for_read({redwall_snapshot, {redwall_transaction, Table}}) ->
 check_open(Table) ->
     case ets:lookup(Table, state) of
         [{state, cancelled}] ->
-            error({erlfdb_error, ?TRANSACTION_CANCELLED});
+            error({redwall_error, ?TRANSACTION_CANCELLED});
         [{state, _OpenOrCommitted}] ->
             ok
     end.

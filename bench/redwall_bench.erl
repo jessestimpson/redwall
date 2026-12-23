@@ -597,7 +597,7 @@ attempt(Tx, Read, Write, Attempt) ->
         true = ets:delete(Table),
         Attempt
     catch
-        error:{erlfdb_error, Code} ->
+        error:{redwall_error, Code} ->
             _ =
                 case persistent_term:get({?MODULE, errors}, undefined) of
                     undefined -> ok;

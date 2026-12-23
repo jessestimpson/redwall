@@ -2,8 +2,9 @@
 %%
 %% The functions have the names, the arguments and the results of erlfdb
 %% (https://github.com/foundationdb-beam/erlfdb, version 1.2.3), so that
-%% redwall can replace erlfdb in an application later. This module has
-%% the basic functions only. See "Limitations" below.
+%% redwall can replace erlfdb in an application later. The tags of the
+%% errors differ. See "Errors" below. This module has the basic functions
+%% only. See "Limitations" below.
 %%
 %% == Example ==
 %%
@@ -197,9 +198,16 @@
 %%
 %% == Errors ==
 %%
-%% A function raises `error({erlfdb_error, Code})' with the error code of
-%% FoundationDB, as erlfdb does. The codes are from
-%% `flow/include/flow/error_definitions.h' of FoundationDB 7.3:
+%% A function raises `error({redwall_error, Code})' with the error code of
+%% FoundationDB. The tag is a difference from erlfdb, which raises
+%% `error({erlfdb_error, Code})'. The tuple layer raises
+%% `error({redwall_tuple_error, Reason})', and the tuple layer of erlfdb
+%% raises `error({erlfdb_tuple_error, Reason})'. An application that comes
+%% from erlfdb must change the two tags in its `catch' clauses. A clause
+%% with a tag of erlfdb compiles and does not match.
+%%
+%% The codes are from `flow/include/flow/error_definitions.h' of
+%% FoundationDB 7.3:
 %%
 %% <ul>
 %% <li>1007, `transaction_too_old': the read version is below the MVCC
@@ -580,7 +588,7 @@ attempt(Tx, Fun) ->
         ok = commit_if_needed(Tx),
         Result
     catch
-        error:{erlfdb_error, Code} ->
+        error:{redwall_error, Code} ->
             ok = wait(on_error(Tx, Code)),
             attempt(Tx, Fun)
     end.
@@ -652,9 +660,9 @@ is_ready(_Result) ->
     true.
 
 %% @doc Returns `ok' for a future that is ready without an error, and
-%% `{erlfdb_error, Code}' for a future with an error. A future that is not
-%% ready gives `{erlfdb_error, 2015}', `future_not_set'.
--spec get_error(future() | term()) -> ok | {erlfdb_error, integer()}.
+%% `{redwall_error, Code}' for a future with an error. A future that is not
+%% ready gives `{redwall_error, 2015}', `future_not_set'.
+-spec get_error(future() | term()) -> ok | {redwall_error, integer()}.
 get_error({redwall_future, _MsgRef, {_Pid, _Status, _Count}} = Future) ->
     redwall_watch:get_error(Future);
 get_error(_Result) ->
@@ -1030,7 +1038,7 @@ get_mapped_range(Tx, Begin, End, Mapper) ->
     {limit, non_neg_integer()} | {atom(), term()}
 ]) -> [mapped_kv()].
 get_mapped_range(?IS_SS, _Begin, _End, _Mapper, _Options) ->
-    error({erlfdb_error, ?UNSUPPORTED_OPERATION});
+    error({redwall_error, ?UNSUPPORTED_OPERATION});
 get_mapped_range(?IS_TX = Tx, Begin, End, Mapper, Options) when is_list(Options) ->
     redwall_tx:get_mapped_range(Tx, Begin, End, Mapper, Options).
 
@@ -1075,7 +1083,7 @@ cancel(?IS_TX = Tx) ->
 
 %% @doc Handles the error of an operation of the transaction. See "Errors"
 %% in the module documentation.
--spec on_error(transaction(), integer() | {erlfdb_error, integer()}) -> ok.
+-spec on_error(transaction(), integer() | {redwall_error, integer()}) -> ok.
 on_error(Tx, Error) ->
     redwall_tx:on_error(Tx, Error).
 

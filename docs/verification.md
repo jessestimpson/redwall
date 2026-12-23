@@ -804,13 +804,21 @@ time, and the source can change while they run.
 | `make porcupine` | The check of strict serializability |
 | `make trace` | The trace validation |
 
-A step of a simulated run has a limit of 1 s of real time, the default of
-eta (`step_timeout`). eta ends a step above the limit, and the audit then
-rejects the run. On 2026-12-22 the audit rejected 1 run in each of 2 jobs on
-GitHub Actions, and no invariant was violated. The probable cause is a defect
-of eta: eta ended a step after 5 ms when the process had the status
-`suspended` ([eta issue 41](https://github.com/jessestimpson/eta/issues/41)).
-The commit of eta in `rebar.config` contains the correction.
+A step of a simulated run has a limit of 30 s of real time (`step_timeout`).
+The default of eta is 1 s. eta ends a step above the limit, and the audit then
+rejects the run. The audit rejected runs in 3 jobs on GitHub Actions, and no
+invariant was violated. Every rejected run had a peace cluster, whose
+coordinators write real files.
+
+| Date | Limit | Rejected runs | Cause |
+|---|---|---|---|
+| 2026-12-22 | 1 s | 1 | Not known. One of the two causes below |
+| 2026-12-22 | 30 s | 1 | Probably a defect of eta: eta ended a step after 5 ms when the process had the status `suspended` ([eta issue 41](https://github.com/jessestimpson/eta/issues/41)). The commit of eta in `rebar.config` contains the correction |
+| 2026-12-23 | 1 s | 6 | Steps longer than 1 s. Four tests in four Erlang nodes reached the limit within 60 ms, and two tests reached it 9 s later. The probable cause is a file operation that blocked |
+
+A file operation that blocks for 1.5 s was added to one run. With a limit of
+1 s, the audit rejected the run. With a limit of 30 s, the audit accepted the
+run, and the trace was the trace of the run without the block.
 
 | Command | Nodes at the same time | Time |
 |---|---|---|

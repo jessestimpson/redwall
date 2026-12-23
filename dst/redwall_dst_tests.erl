@@ -36,6 +36,13 @@ opts(Seed, Config) ->
         %% When no process is runnable, the run lets time pass more often
         %% than not, so that delayed messages arrive and time-outs fire.
         quiet_p => 0.8,
+        %% The real time that one step may take. The default of eta is
+        %% 1000 ms. The coordinators of a peace cluster write real files,
+        %% and a file operation can block for longer than 1 s on a busy
+        %% computer. eta then ends the step, and the audit rejects the run.
+        %% A step also has a limit of 100,000 events, which does not depend
+        %% on the real time.
+        step_timeout => 30000,
         preload => [redwall, peace],
         net => #{policy => #{drop_p => 0.001, delay_p => 0.2, max_delay => 5}}
     }.

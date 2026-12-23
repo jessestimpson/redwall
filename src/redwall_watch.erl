@@ -96,7 +96,7 @@ count_watch(Count, Max) ->
     case atomics:add_get(Count, 1, 1) > Max of
         true ->
             ok = atomics:sub(Count, 1, 1),
-            error({erlfdb_error, ?TOO_MANY_WATCHES});
+            error({redwall_error, ?TOO_MANY_WATCHES});
         false ->
             ok
     end.
@@ -126,19 +126,19 @@ is_ready({redwall_future, _MsgRef, {_Pid, Status, _Count}}) ->
     atomics:get(Status, 1) =/= ?NOT_READY.
 
 %% @doc Returns `ok' for a future that is ready without an error, and
-%% `{erlfdb_error, Code}' for a future with an error. A future that is not
-%% ready gives `{erlfdb_error, 2015}', `future_not_set'.
--spec get_error(future()) -> ok | {erlfdb_error, integer()}.
+%% `{redwall_error, Code}' for a future with an error. A future that is not
+%% ready gives `{redwall_error, 2015}', `future_not_set'.
+-spec get_error(future()) -> ok | {redwall_error, integer()}.
 get_error({redwall_future, _MsgRef, {_Pid, Status, _Count}}) ->
     case atomics:get(Status, 1) of
         ?NOT_READY ->
-            {erlfdb_error, ?FUTURE_NOT_SET};
+            {redwall_error, ?FUTURE_NOT_SET};
         ?READY ->
             ok;
         ?CANCELLED ->
-            {erlfdb_error, ?OPERATION_CANCELLED};
+            {redwall_error, ?OPERATION_CANCELLED};
         Code ->
-            {erlfdb_error, Code}
+            {redwall_error, Code}
     end.
 
 %% @doc Cancels the future, and ends the process of the watch.
