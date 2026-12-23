@@ -233,7 +233,7 @@ session_write(Tab, C, Mode, Id) ->
             acked
         catch
             error:{session_ended, Id} -> ended;
-            error:{erlfdb_error, Code} -> {error, Code}
+            error:{redwall_error, Code} -> {error, Code}
         after
             ets:delete(Table)
         end,
@@ -345,7 +345,7 @@ audit(Tab, C, Final) ->
             _ = Final andalso ets:insert(Tab, {session_latest, #{open => Open, read_version => Version}}),
             true
     catch
-        error:{erlfdb_error, _Code} ->
+        error:{redwall_error, _Code} ->
             true
     after
         ets:delete(Table)
@@ -828,12 +828,12 @@ watch(Tab, C, R) ->
                     true = ets:insert(Tab, {{watch, C}, watch_row(Tab, Key, Value, Version, Act)}),
                     watch_wait(Tab, C, Db, Key, Value, Future, Kind)
             catch
-                error:{erlfdb_error, Code} ->
+                error:{redwall_error, Code} ->
                     Got =
                         try
                             redwall:wait(Future, [{timeout, 1000}])
                         catch
-                            error:{erlfdb_error, FutureCode} -> FutureCode;
+                            error:{redwall_error, FutureCode} -> FutureCode;
                             error:{timeout, _} -> timeout
                         end,
                     case Got of
@@ -842,7 +842,7 @@ watch(Tab, C, R) ->
                     end
             end
     catch
-        error:{erlfdb_error, Code} ->
+        error:{redwall_error, Code} ->
             %% The read of the key failed.
             ets:insert(Tab, {{watch_no_read, C}, Code})
     end.
@@ -938,7 +938,7 @@ watch_wait(Tab, C, Db, Key, Value, Future, Kind) ->
         error:{timeout, _} ->
             ok = redwall:cancel(Future),
             ets:insert(Tab, {{watch_pending, C}, true});
-        error:{erlfdb_error, Code} ->
+        error:{redwall_error, Code} ->
             ets:insert(Tab, {{watch_violation, C}, #{property => watch_error, client => C, commit => ok, future => Code}})
     end.
 
@@ -953,7 +953,7 @@ watch_reread(Db, Key, Tries) ->
         Seen = redwall:get(redwall:snapshot(Tx), Key),
         {ok, Seen, redwall:get_read_version(Tx)}
     catch
-        error:{erlfdb_error, _Code} ->
+        error:{redwall_error, _Code} ->
             ok = timer:sleep(50),
             watch_reread(Db, Key, Tries - 1)
     after
@@ -1035,7 +1035,7 @@ late_commit(Tab, C, Db, Failed, Fun) ->
                 end,
             {done, {Result, Version, Future}}
         catch
-            error:{erlfdb_error, Code} ->
+            error:{redwall_error, Code} ->
                 %% The future of the watch has the error of the commit.
                 _ = Future =/= none andalso redwall:cancel(Future, [{flush, true}]),
                 {error, Code}
@@ -1046,7 +1046,7 @@ late_commit(Tab, C, Db, Failed, Fun) ->
         {error, CommitCode} ->
             late_again(Tab, C, Db, Failed, CommitCode, Fun)
     catch
-        error:{erlfdb_error, ReadCode} ->
+        error:{redwall_error, ReadCode} ->
             late_again(Tab, C, Db, Failed, ReadCode, Fun)
     after
         ets:delete(Table)
@@ -1141,8 +1141,8 @@ read_keys(Tab, Db, Tx, Keys, Ranges, Space = {Kind, _Keys, _Bound}) ->
         ]),
         {ok, Single ++ InRanges, Generation, Down}
     catch
-        error:{erlfdb_error, 1007} -> {error, transaction_too_old};
-        error:{erlfdb_error, Code} -> {error, Code}
+        error:{redwall_error, 1007} -> {error, transaction_too_old};
+        error:{redwall_error, Code} -> {error, Code}
     end.
 
 %% Evaluates two match specs on the range with `redwall:select/4', at the
@@ -1546,21 +1546,21 @@ commit(Tab, C, Tx, {Proxy, Epoch}, Txn, Acknowledged) ->
             true = ets:insert(Tab, {{ack, C}, Epoch, LSN})
     catch
         %% The error codes of FoundationDB. See `redwall'.
-        error:{erlfdb_error, 1021} ->
+        error:{redwall_error, 1021} ->
             true = ets:insert(Tab, {{unknown, C}, Epoch}),
             ok = unanswered(Tab, C, Proxy, erlang:monotonic_time(millisecond) - Sent),
             after_error(Tab, Tx, 1021);
-        error:{erlfdb_error, 1037} ->
+        error:{redwall_error, 1037} ->
             %% The Proxy rejected the commit, because too many
             %% transactions wait for the limit of the commit rate.
             ok = history(Tab, C, #{outcome => not_committed}),
             true = ets:insert(Tab, {{rejected, C}, process_behind}),
             after_error(Tab, Tx, 1037);
-        error:{erlfdb_error, 1020} ->
+        error:{redwall_error, 1020} ->
             ok = history(Tab, C, #{outcome => not_committed}),
             true = ets:insert(Tab, {{rejected, C}, not_committed}),
             after_error(Tab, Tx, 1020);
-        error:{erlfdb_error, 1007} ->
+        error:{redwall_error, 1007} ->
             ok = history(Tab, C, #{outcome => not_committed}),
             true = ets:insert(Tab, {{rejected, C}, transaction_too_old}),
             after_error(Tab, Tx, 1007)
@@ -1640,7 +1640,7 @@ own_writes(Tab, C, Tx, ReadVersion, Writes, Clears, {Kind, Keys, Bound}) ->
                     try redwall:get_mapped_range(Tx, Begin, End, {<<"k">>, <<"{K[1]}">>}) of
                         Rows -> {ok, Rows}
                     catch
-                        error:{erlfdb_error, 2039} -> reads_your_writes
+                        error:{redwall_error, 2039} -> reads_your_writes
                     end;
                 mixed ->
                     not_read
@@ -1676,7 +1676,7 @@ own_writes(Tab, C, Tx, ReadVersion, Writes, Clears, {Kind, Keys, Bound}) ->
         _ = canon(Got) =:= canon(Want) orelse ets:insert(Tab, {{own_writes_differ, C}, #{got => Got, expected => Want, writes => Writes, clears => Clears}}),
         ok
     catch
-        error:{erlfdb_error, _Code} -> ok
+        error:{redwall_error, _Code} -> ok
     after
         ets:delete(Table)
     end.

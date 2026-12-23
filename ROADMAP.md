@@ -167,8 +167,10 @@ and partitions.
 
 ### The API of erlfdb
 
-The goal is that redwall replaces erlfdb in an application. The client
-has the basic functions. The remaining parts, in the planned order:
+The goal is that redwall replaces erlfdb in an application. The
+application must change the module name and the two error tags
+([docs/client.md](docs/client.md#error-tags)). The client has the basic
+functions. The remaining parts, in the planned order:
 
 - [x] `select/4`: evaluate an ETS match spec on a key range in the
       StorageServer with ETS tables. erlfdb has no such function.
@@ -242,7 +244,8 @@ has the basic functions. The remaining parts, in the planned order:
         acknowledged in the time of the cache.
   - [ ] A read version without the confirmation of the LogServers, as
         `CAUSAL_READ_RISKY` of FoundationDB.
-- [ ] Run the test suite of erlfdb against redwall.
+- [ ] Run the test suite of erlfdb against redwall. A test that matches
+      an error tag of erlfdb needs a translation of the tag.
 
 ### Milestone 3: Scale and operations
 

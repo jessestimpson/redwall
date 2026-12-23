@@ -3,7 +3,8 @@
 The module [redwall](../src/redwall.erl) is the client. The functions have
 the names, the arguments and the results of
 [erlfdb](https://github.com/foundationdb-beam/erlfdb) 1.2.3, so that
-redwall can replace erlfdb in an application later.
+redwall can replace erlfdb in an application later. The tags of the errors
+differ from erlfdb. See "Error tags".
 
 ```erlang
 Db = redwall:open(#{proxy => Proxy, storage => Storage}),
@@ -45,7 +46,7 @@ end).
      time, the read continues with the next one.
 - `get/2` returns a future, as in erlfdb. The future of redwall is the
   result itself, and `wait/1` returns its argument.
-- An error is `error({erlfdb_error, Code})` with the error code of
+- An error is `error({redwall_error, Code})` with the error code of
   FoundationDB 7.3: 1007 `transaction_too_old`, 1009 `future_version`,
   1020 `not_committed`, 1021 `commit_unknown_result`, 1025
   `transaction_cancelled` and 1037 `process_behind`.
@@ -257,7 +258,7 @@ ready or gets an error, a process receives the message
 |---|---|
 | `wait/1,2` | `ok`, or the error of the future. `{timeout, Ms}` limits the wait. Only the process that receives the message can wait |
 | `is_ready/1` | Whether the future is ready, has an error or is cancelled |
-| `get_error/1` | `ok` or `{erlfdb_error, Code}` |
+| `get_error/1` | `ok` or `{redwall_error, Code}` |
 | `get/1` | `ok`, or the error of the future |
 | `cancel/1,2` | Ends the watch. `wait/1` then raises 1101, `operation_cancelled` |
 | `wait_for_any/1,2` | A future of the list that is ready |
@@ -284,6 +285,19 @@ Differences from FoundationDB and erlfdb:
   future of FoundationDB is cancelled when the application drops it.
 - A future of a read is the result itself, so `wait_for_any/1` waits
   only for the futures of watches.
+
+## Error tags
+
+The tags of the errors are a difference from erlfdb:
+
+| Error | Tag in redwall | Tag in erlfdb |
+|---|---|---|
+| An error with an error code of FoundationDB | `redwall_error` | `erlfdb_error` |
+| An error of the tuple layer | `redwall_tuple_error` | `erlfdb_tuple_error` |
+
+An application that comes from erlfdb must change the tags in its `catch`
+clauses. A clause with a tag of erlfdb compiles and does not match. The
+error codes and the reasons of the tuple layer are the ones of erlfdb.
 
 ## Idempotency ids
 
