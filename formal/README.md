@@ -284,7 +284,7 @@ seeds are the results of 2026-12-22:
 | `session_no_check` | 7 | `TxnBegin`: the session of the write is not open |
 | `session_no_clear` | 4 | `JobCommit`: the database of the code has a key of a session that the transaction of the model cleared |
 | `session_clear_all` | 4 | `JobCommit`: the database of the code does not have the keys of the other sessions |
-| `session_no_fence` | 10 | `JobCommit` of the leader of term 1, after the database has the term 2 |
+| `session_no_fence` | 1 | `JobCommit` of the leader of term 1, after the database has the term 2 |
 
 At seed 1, no invariant of the simulation is violated with
 `session_long_lease`.
@@ -546,7 +546,7 @@ every config. The rule is:
 | A comment in a model | None | 0 |
 | `Resolver.tla` or `MCResolver.tla` | `./check_all.sh resolver` | about 30 seconds |
 | `Watch.tla` or `MCWatch.tla` | `./check_all.sh watch` | about 40 seconds |
-| `Session.tla` or `MCSession.tla` | `./check_all.sh session`, and `make trace` | about 5 minutes, and 17 minutes |
+| `Session.tla` or `MCSession.tla` | `./check_all.sh session`, and `make trace` | about 5 minutes, and 9 minutes |
 | `Recovery.tla` or `MCRecovery.tla` | `./check_all.sh recovery` | about 5 minutes |
 | `Recovery.tla`, before the end of a milestone or before a release | `./check_all.sh long`, as a background job | about 4 hours |
 

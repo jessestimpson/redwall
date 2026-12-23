@@ -9,8 +9,8 @@
 %% `dst/porcupine/main.go' and `redwall_dst_porcupine_tests'.
 %%
 %% `history => Table' in the config of a run names an ETS table that the
-%% caller owns. When the run ends, the harness copies the history into the
-%% table.
+%% caller owns. At the end of the run, and before eta releases the
+%% processes of the run, the harness copies the history into the table.
 %%
 %% == Rows ==
 %%

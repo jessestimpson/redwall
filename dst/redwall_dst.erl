@@ -1063,6 +1063,7 @@ init(Seed, Config) ->
     %% The modules in dst/ are not part of the redwall application, so
     %% `preload => [redwall]' does not load them.
     {module, _} = code:ensure_loaded(redwall_dst_client),
+    {module, _} = code:ensure_loaded(redwall_dst_history),
     %% A peace compiled without DST runs outside the scheduler of eta, and
     %% the checks of the coordinated state then see too little.
     ok = check_peace_dst(),
@@ -1800,7 +1801,20 @@ execute(heal, _N, S) ->
     ok = eta_net:heal_all(),
     S.
 
-check(#{tab := Tab, cstate := CState}) ->
+check(State = #{history := undefined}) ->
+    check_invariants(State);
+%% A run with a client history continues after a violation. The invariants
+%% can find a violation before the client has recorded what it observed, and
+%% the history must contain the observation. `check_final/2' returns the
+%% first violation at the end of the run.
+check(State = #{tab := Tab}) ->
+    case ets:member(Tab, violation) orelse check_invariants(State) of
+        true -> ok;
+        ok -> ok;
+        Violation -> true = ets:insert(Tab, {violation, Violation}), ok
+    end.
+
+check_invariants(#{tab := Tab, cstate := CState}) ->
     %% Trace validation. See `redwall_dst_trace'.
     _ = [redwall_dst_trace:record(Table, Tab, CState) || {trace, Table} <- ets:lookup(Tab, trace)],
     _ = ets:member(Tab, session_trace) andalso redwall_dst_session_trace:record(Tab, CState),
@@ -2241,11 +2255,15 @@ sessions_final(#{tab := Tab}) ->
 %% <li>`worker_db_info' - each worker that runs has the information of
 %%   the leader about the database.</li>
 %% </ul>
-check_final(_Settled, State) ->
+check_final(_Settled, State = #{tab := Tab}) ->
     %% The statistics of the run are recorded here, while the scheduler
     %% still holds every process. See `record_run_stats/1'.
     ok = record_run_stats(State),
-    final_checks(State).
+    ok = copy_history(State),
+    case ets:lookup(Tab, violation) of
+        [{violation, Violation}] -> Violation;
+        [] -> final_checks(State)
+    end.
 
 final_checks(State = #{controller := true, last_op := Last}) when is_integer(Last) ->
     first_violation([fun() -> controller_final(State) end, fun() -> late_final(State) end, fun() -> coordinators_final(State) end, fun() -> second_final(State) end, fun() -> sessions_final(State) end]);
@@ -2408,6 +2426,20 @@ record_run_stats(#{tab := Tab, cstate := CState}) ->
         false -> ok
     end.
 
+%% Copies the client history to the table of the caller, once for each run.
+%%
+%% The copy has the same condition as the statistics: the scheduler of eta
+%% must still hold the processes of the run. Otherwise a client can write
+%% one more row, and two runs of one seed have different histories.
+%% `check_final/2' copies the history. `terminate/1' copies it only for a
+%% run that ended without a call of `check_final/2', for example with an
+%% error of the harness.
+copy_history(#{tab := Tab, history := Table}) ->
+    case ets:insert_new(Tab, {history_copied, true}) of
+        true -> redwall_dst_history:copy(Tab, Table);
+        false -> ok
+    end.
+
 %% The statistics of a run with sessions: the sessions that the leaders
 %% opened and ended, the writes of the clients by their outcome, the
 %% audits that succeeded, the keys of sessions that the audits read, and
@@ -2455,7 +2487,7 @@ record_run_stats(Tab, CState) ->
 
 terminate(State = #{tab := Tab, cstate := CState, ops := Ops}) ->
     ok = record_run_stats(State),
-    ok = redwall_dst_history:copy(Tab, maps:get(history, State)),
+    ok = copy_history(State),
     %% A ClusterController, a worker and a StorageServer start temporary
     %% processes with a monitor and without a link: a read of the
     %% coordinated state, a pop, a recruitment, a question to the peers.

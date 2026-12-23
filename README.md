@@ -196,8 +196,8 @@ Each module also has its design in its module documentation.
 |---|---|---|---|
 | Unit tests | Each module, and clusters on one node and on two Erlang nodes. 174 tests | `make test` | 40 seconds |
 | Simulation | The whole system under the scheduler and the simulated network of [eta](https://github.com/jessestimpson/eta), with kills, partitions, and lost and delayed messages. 100 tests with about 3,230 seeds and 40 planted defects | `make dst` | about 10 minutes |
-| Strict serializability | The client histories of 400 simulation runs, with [Porcupine](https://github.com/anishathalye/porcupine), a checker that shares no code with redwall. 18 tests with 9 planted defects | `make porcupine` | 3 to 7 minutes |
-| Trace validation | 220 simulation runs are behaviours of the TLA+ model of the logging protocol, the recovery, the read versions and the StorageServer, and 280 simulation runs with sessions are behaviours of the TLA+ model of the sessions, checked with TLC. 20 tests with 12 planted defects | `make trace` | 17 minutes |
+| Strict serializability | The client histories of 400 simulation runs, with [Porcupine](https://github.com/anishathalye/porcupine), a checker that shares no code with redwall. 18 tests with 9 planted defects | `make porcupine` | 2 to 3 minutes |
+| Trace validation | 220 simulation runs are behaviours of the TLA+ model of the logging protocol, the recovery, the read versions and the StorageServer, and 280 simulation runs with sessions are behaviours of the TLA+ model of the sessions, checked with TLC. 26 tests with 12 planted defects | `make trace` | 9 minutes |
 | Model checking | Four TLA+ models with TLC: the logging protocol, the recovery, the read versions and the StorageServer; the Resolver; the watch; and the sessions. 19 planted bugs | `make tlc` | about 10 minutes |
 | Model checking | The recovery with 3 epochs | `make tlc-long` | about 4 hours |
 
@@ -224,9 +224,13 @@ The dependencies form a sequence: etx depends on redwall, and redwall
 depends on peace. A result of a higher level holds only if the
 verification of each level below it holds.
 
-GitHub Actions runs the unit tests and the simulation on each push to
-`main` and on each pull request, and the quick TLC configs when a file
-in `formal/` changes.
+GitHub Actions runs the unit tests, the simulation, the check of strict
+serializability and the trace validation on each push to `main` and on each
+pull request. It runs the quick TLC configs when a file in `formal/`
+changes.
+
+`make quick` is a short form of the simulation for use during a change. It
+supports no entry of [VERIFIED.md](VERIFIED.md).
 
 ## Performance
 
@@ -259,6 +263,7 @@ The most important limitations are:
 |---|---|
 | `make compile` | Compile |
 | `make test` | Run the unit tests. Two tests need `epmd` |
+| `make quick` | Run about 1 seed in 10 of the simulation, without the tests with a planted defect. This command takes about 2 minutes |
 | `make dst` | Run the simulation suite, each test in an Erlang node of its own |
 | `make dst-serial` | Run the simulation suite in one node |
 | `make porcupine` | Check the client histories of simulation runs with Porcupine |

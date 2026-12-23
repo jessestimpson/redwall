@@ -1,4 +1,4 @@
-.PHONY: all compile test dst dst-serial porcupine trace bench tlc tlc-long
+.PHONY: all compile test quick dst dst-serial porcupine trace bench tlc tlc-long
 
 all: compile
 
@@ -8,6 +8,12 @@ compile:
 # Unit tests. One test starts a peace cluster of three servers on one node.
 test:
 	rebar3 eunit
+
+# The quick form of the simulation, for use during a change: about 1 seed
+# in 10 of each test without a planted defect. `make dst' is the check
+# before a commit.
+quick:
+	dst/run.sh -q
 
 # Deterministic simulation with eta. See dst/redwall_dst.erl. A node has
 # one scheduler thread, so that the scheduler of eta is the only source of
@@ -24,14 +30,14 @@ dst-serial:
 # on the client histories of simulated runs. See
 # dst/redwall_dst_porcupine_tests.erl. This target needs eta and Go.
 porcupine:
-	ERL_FLAGS="+S 1" rebar3 as dst eunit --module=redwall_dst_porcupine_tests
+	dst/run.sh -s porcupine
 
 # Trace validation: TLC checks that each simulated run is a behaviour of
 # formal/Recovery.tla, and that each simulated run with sessions is a
 # behaviour of formal/Session.tla. See dst/redwall_dst_trace.erl and
 # dst/redwall_dst_session_trace.erl. This target needs eta and Java.
 trace:
-	ERL_FLAGS="+S 1" rebar3 as dst eunit --module=redwall_dst_trace_tests,redwall_dst_session_trace_tests
+	dst/run.sh -s trace
 
 # The benchmark of a cluster of 8 Erlang nodes on this computer. See
 # bench/redwall_bench.erl.

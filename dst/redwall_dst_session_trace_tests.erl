@@ -68,15 +68,25 @@ session_calm_test_() ->
     {timeout, ?TIMEOUT, fun() -> report(sweep("session-calm", lists:seq(1, 30), fun redwall_dst_tests:sessions_calm/1)) end}.
 
 %% Cuts of a worker node from the nodes with a ClusterController process.
-session_cuts_test_() ->
+%% 100 seeds in 4 shards, because `dst/run.sh' runs several tests at the
+%% same time.
+session_cuts_1_test_() -> session_cuts_shard(1, 25).
+session_cuts_2_test_() -> session_cuts_shard(26, 50).
+session_cuts_3_test_() -> session_cuts_shard(51, 75).
+session_cuts_4_test_() -> session_cuts_shard(76, 100).
+
+session_cuts_shard(From, To) ->
     {timeout, ?TIMEOUT, fun() ->
-        report(sweep("session-cuts", lists:seq(1, 100), fun(Seed) -> redwall_dst_tests:sessions_cuts(Seed, correct) end))
+        report(sweep("session-cuts", lists:seq(From, To), fun(Seed) -> redwall_dst_tests:sessions_cuts(Seed, correct) end))
     end}.
 
-%% Kills, partitions, and lost and delayed messages.
-session_faults_test_() ->
+%% Kills, partitions, and lost and delayed messages. 100 seeds in 2 shards.
+session_faults_1_test_() -> session_faults_shard(1, 50).
+session_faults_2_test_() -> session_faults_shard(51, 100).
+
+session_faults_shard(From, To) ->
     {timeout, ?TIMEOUT, fun() ->
-        report(sweep("session-faults", lists:seq(1, 100), fun(Seed) -> redwall_dst_tests:sessions(Seed, correct) end))
+        report(sweep("session-faults", lists:seq(From, To), fun(Seed) -> redwall_dst_tests:sessions(Seed, correct) end))
     end}.
 
 %% Partitions between the nodes with a ClusterController process.
