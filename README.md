@@ -1,4 +1,8 @@
-# redwall
+<h1 align="center">redwall</h1>
+
+<p align="center">
+  <strong>Project goal: build any data structure, distributed and at scale.</strong>
+</p>
 
 [![CI](https://github.com/jessestimpson/redwall/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jessestimpson/redwall/actions/workflows/ci.yml)
 [![Model check](https://github.com/jessestimpson/redwall/actions/workflows/model.yml/badge.svg?branch=main)](https://github.com/jessestimpson/redwall/actions/workflows/model.yml)
@@ -39,8 +43,9 @@ redwall within the bound that the entry states.
 
 ## Status
 
-redwall is experimental. Notably, there exists only one storage engine,
-which is in-memory. A durable storage engine is on the roadmap.
+> [!WARNING]
+> redwall is in development. It keeps all data in memory, and a full shutdown
+> of the cluster loses the data.
 
 | Part | Status |
 |---|---|
