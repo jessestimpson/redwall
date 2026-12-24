@@ -1,4 +1,4 @@
-.PHONY: all compile test coordinators coordinators-erlfdb quick dst dst-serial porcupine trace bench tlc tlc-long
+.PHONY: all compile test mutations coordinators coordinators-erlfdb quick dst dst-serial porcupine trace bench tlc tlc-long
 
 all: compile
 
@@ -8,6 +8,11 @@ compile:
 # Unit tests of redwall, without the applications in coordinators/.
 test:
 	rebar3 eunit
+
+# Shows that the unit tests that an entry of VERIFIED.md names can fail. See
+# test/mutations.sh.
+mutations:
+	test/mutations.sh
 
 # The tests of the applications in coordinators/. This target downloads the
 # dependencies of these applications, such as peace and ra. The tests of
