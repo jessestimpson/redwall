@@ -48,7 +48,10 @@
 %% keeps its data and these conditions hold:
 %%
 %% <ul>
-%% <li>A majority of the coordinators runs on the other nodes.</li>
+%% <li>A majority of the coordinators runs on the other nodes. A
+%%   coordinated state without coordinators, which is a backend
+%%   (`redwall_cstate_backend') or a `redwall_cstate_local' process, does
+%%   not have this condition. The `majority' of the result is then 0.</li>
 %% <li>At least `min_workers' registered workers are on the other nodes,
 %%   so that a ClusterController can recruit the next epoch.</li>
 %% </ul>
@@ -83,6 +86,11 @@
 %%   `redwall_cstate:forget_storage/3' removes the node.</li>
 %% <li>The function assumes that every node with a registered worker has a
 %%   candidate for the ClusterController.</li>
+%% <li>The function does not examine the fault tolerance of a backend. If
+%%   the system of the backend runs on a node of the cluster,
+%%   `safe_to_stop' can have that node although its stop ends the
+%%   coordinated state. The same holds for the node of a
+%%   `redwall_cstate_local' process.</li>
 %% <li>The rules are for the stop of nodes. A partition is not a part of
 %%   the result.</li>
 %% <li>The numbers are for stops at the same time. After the stop of one
@@ -135,8 +143,9 @@
     %% "Reset" in `redwall_recovery'.
     generation := non_neg_integer() | undefined,
     controller := node() | undefined,
+    %% `majority' is 0 if the coordinated state has no coordinators.
     coordinators := #{
-        total := non_neg_integer(), up := non_neg_integer(), majority := pos_integer()
+        total := non_neg_integer(), up := non_neg_integer(), majority := non_neg_integer()
     },
     logs := #{
         total := non_neg_integer(), up := non_neg_integer(), replication := non_neg_integer()
@@ -167,7 +176,7 @@
 -record(view, {
     cstate :: map() | unavailable,
     coordinators :: [{node(), boolean()}],
-    majority :: pos_integer(),
+    majority :: non_neg_integer(),
     epoch :: redwall_cstate:epoch() | undefined,
     logs :: [{node(), boolean()}],
     replication :: non_neg_integer(),
@@ -241,7 +250,7 @@ read_cluster(Options) ->
     #view{
         cstate = CState,
         coordinators = CoordinatorsUp,
-        majority = length(Coordinators) div 2 + 1,
+        majority = majority(Coordinators),
         epoch = Epoch,
         logs = Logs,
         replication = Replication,
@@ -306,6 +315,13 @@ coordinator_list(Servers, _CState) ->
         {backend, _Module, _Arg} -> [];
         Coordinators -> Coordinators
     end.
+
+%% The number of coordinators that must run. Without coordinators the
+%% number is 0, so that the coordinators do not limit the availability.
+majority([]) ->
+    0;
+majority(Coordinators) ->
+    length(Coordinators) div 2 + 1.
 
 read_cstate(Coordinators, Timeout) ->
     case redwall_cstate:read(Coordinators, Timeout) of

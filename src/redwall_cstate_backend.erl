@@ -56,7 +56,8 @@
 %%   work with a backend. The list of the coordinators is a list of
 %%   servers of peace.</li>
 %% <li>`redwall_status:status/1' reports no coordinators for a
-%%   backend.</li>
+%%   backend, and does not examine the fault tolerance of the system of
+%%   the backend.</li>
 %% <li>The checks of redwall do not cover a backend of another
 %%   application. See `VERIFIED.md'.</li>
 %% </ul>

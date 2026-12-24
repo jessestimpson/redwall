@@ -230,7 +230,11 @@ Limitations of a backend:
   raises `{badarg, {coordinator, Backend}}`.
 - `redwall_coordinator` and `redwall_cstate:coordinators/4` do not work
   with a backend. `coordinators/4` returns `{error, {backend, Module}}`.
-- `redwall_status:status/1` reports 0 coordinators.
+- `redwall_status:status/1` reports 0 coordinators and a majority of 0.
+  The coordinators then do not limit the fault tolerance of the result.
+  The function does not examine the fault tolerance of the system of the
+  backend. If that system runs on a node of the cluster, `safe_to_stop`
+  can have that node although its stop ends the coordinated state.
 - The safety of redwall depends on the two requirements of the
   callbacks. The checks of redwall do not cover a backend of another
   application.
@@ -504,7 +508,9 @@ The options of `status/1`:
   than `replication` LogServers of the current epoch are stopped, and a
   current StorageServer is on another node.
 - The cluster stays available if it also keeps a majority of the
-  coordinators and `min_workers` registered workers.
+  coordinators and `min_workers` registered workers. With a backend of
+  the coordinated state, the cluster has no coordinators, and only
+  `min_workers` applies.
 - An operator who restarts the nodes one after another stops a node only
   if it is in `safe_to_stop`, and waits for `healthy` before the next
   node.
