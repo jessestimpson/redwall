@@ -41,8 +41,9 @@ with the interface of `ets`.
 [VERIFIED.md](VERIFIED.md) lists the properties of redwall that a
 mechanical check supports. Each entry states the property, the method that
 checked it and the bound of the check. The file also lists the
-assumptions, the entries of peace that redwall relies on, and the
-properties that are not verified.
+assumptions, the entries of peace that redwall relies on, and the most
+important properties that are not verified. An example-based unit test
+supports no entry.
 
 A reader, human or LLM, who has a question about the behaviour of redwall
 should read VERIFIED.md first. A statement in that file is true for
@@ -308,6 +309,7 @@ Each module also has its design in its module documentation.
 | Level | What it checks | Command | Time |
 |---|---|---|---|
 | Unit tests | Each module, and clusters on one node, on two Erlang nodes and on four Erlang nodes. 165 tests | `make test` | 40 seconds |
+| Mutations | The 6 unit tests with random inputs that VERIFIED.md names can fail. Each of 8 changes of the source makes one of these tests fail | `make mutations` | about 80 seconds |
 | Unit tests of `redwall_peace`, `redwall_ra` and `redwall_postgres` | The coordinated state in a peace cluster, on one node and on two Erlang nodes, with 11 tests. The coordinated state in a ra cluster, on one node and on three Erlang nodes, with 8 tests. The coordinated state in PostgreSQL, on one node and on three Erlang nodes, with 12 tests | `make coordinators` | 40 seconds |
 | Unit tests of `redwall_erlfdb` | The coordinated state in FoundationDB, on one node and on three Erlang nodes. 9 tests | `make coordinators-erlfdb` | 30 seconds |
 | Simulation | The whole system under the scheduler and the simulated network of [eta](https://github.com/jessestimpson/eta), with kills, partitions, and lost and delayed messages. 100 tests with about 3,230 seeds and 40 planted defects | `make dst` | about 10 minutes |
@@ -342,7 +344,7 @@ With `redwall_peace`, the dependencies form a sequence: etx depends on
 redwall, and redwall depends on peace. A result of a higher level holds only if the
 verification of each level below it holds.
 
-GitHub Actions runs the unit tests, the simulation, the check of strict
+GitHub Actions runs the unit tests, the mutations, the simulation, the check of strict
 serializability and the trace validation on each push to `main` and on each
 pull request. It runs the quick TLC configs when a file in `formal/`
 changes.
@@ -381,6 +383,7 @@ The most important limitations are:
 |---|---|
 | `make compile` | Compile |
 | `make test` | Run the unit tests. Three tests need `epmd` |
+| `make mutations` | Show that the unit tests that VERIFIED.md names can fail |
 | `make coordinators` | Run the unit tests of the applications in `coordinators/`, without `redwall_erlfdb`. This command downloads peace, ra and epgsql, and needs the programs of a PostgreSQL server. Five tests need `epmd` |
 | `make coordinators-erlfdb` | Run the unit tests of `redwall_erlfdb`. This command downloads erlfdb, and needs the client and the server of FoundationDB. Three tests need `epmd` |
 | `make quick` | Run about 1 seed in 10 of the simulation, without the tests with a planted defect. This command takes about 2 minutes |

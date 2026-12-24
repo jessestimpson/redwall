@@ -1,0 +1,126 @@
+#!/bin/sh
+# Shows that the tests behind the method `GEN' of VERIFIED.md can fail. Each
+# mutation changes one place of a source file, in a copy of the repository.
+# The named test must pass without the mutation and must fail with it.
+#
+# Usage: test/mutations.sh
+#
+# The copy is in _build/mutations. The exit status is 0 if the tests reject
+# every mutation. It is 1 if a test does not reject a mutation, and 2 if a
+# test fails without a mutation, or if a mutation does not apply or does not
+# compile.
+set -e
+cd "$(dirname "$0")/.."
+copy=$PWD/_build/mutations
+rm -rf "$copy"
+mkdir -p "$copy"
+cp -R src include test config rebar.config "$copy/"
+cd "$copy"
+
+if ! rebar3 as test compile >output.log 2>&1; then
+    cat output.log
+    exit 2
+fi
+ebin=$copy/_build/test/lib/redwall/ebin
+
+# run_test TEST: TEST is a term that eunit:test/1 accepts. The modules in the
+# directory `mutant' replace the modules of the build.
+run_test() {
+    erl -noshell -config config/test -pa "$ebin" "$copy/_build/test/lib/redwall/test" "$copy/mutant" -eval "
+        case eunit:test($1, []) of ok -> halt(0); _ -> halt(1) end." >output.log 2>&1
+}
+
+resolver() {
+    echo "fun redwall_resolver_tests:$1/0"
+}
+client='{generator, fun redwall_tests:client_test_/0}'
+
+mkdir mutant
+for test in "$(resolver random_test)" "$(resolver random_window_test)" "$(resolver random_backlog_test)" "$client"; do
+    if ! run_test "$test"; then
+        cat output.log
+        echo "BROKEN   $test fails without a mutation"
+        exit 2
+    fi
+done
+
+# mutate TEST NAME FILE OLD NEW: OLD must occur exactly once in FILE. The
+# function NAME must be in the report of the failure, because TEST can have
+# several functions.
+mutate() {
+    rm -rf mutant
+    mkdir mutant
+    file=mutant/$(basename "$3")
+    cp "$3" "$file"
+    if ! OLD=$4 NEW=$5 perl -0pi -e \
+        '$n = s/\Q$ENV{OLD}\E/$ENV{NEW}/g; END { exit($n == 1 ? 0 : 1) }' "$file"; then
+        echo "BROKEN   $2: the mutation does not match one place of $3"
+        exit 2
+    fi
+    if ! erlc +debug_info -I include -I src -pa "$ebin" -o mutant "$file" >output.log 2>&1; then
+        cat output.log
+        echo "BROKEN   $2: the mutation of $3 does not compile"
+        exit 2
+    fi
+    if run_test "$1"; then
+        echo "SURVIVED $2: $4"
+        survived=$((survived + 1))
+    elif grep -q "$2/" output.log; then
+        echo "rejected $2"
+    else
+        cat output.log
+        echo "BROKEN   $2 is not in the report of the failure"
+        exit 2
+    fi
+    count=$((count + 1))
+}
+
+count=0
+survived=0
+
+# T3. A read range does not find a written key after its first key.
+mutate "$(resolver random_test)" random_test src/redwall_resolver.erl \
+    'has_key_after(ets:next_lookup(Keys, Begin), End, ReadVersion, Keys) orelse
+        has_range_write_after' \
+    'has_range_write_after'
+
+# T3. The MVCC window is one version too short.
+mutate "$(resolver random_window_test)" random_window_test src/redwall_resolver.erl \
+    'max(Oldest, Version - Window).' \
+    'max(Oldest, Version - Window + 1).'
+
+# T3. The removal of an old version of a key also removes a later version.
+mutate "$(resolver random_backlog_test)" random_backlog_test src/redwall_resolver.erl \
+    'ets:lookup_element(Keys, Key, 2, 0) =:= Version andalso' \
+    'ets:lookup_element(Keys, Key, 2, 0) >= Version andalso'
+
+# C1. A select includes the end of the range.
+mutate "$client" select_random src/redwall_storage_ets.erl \
+    'select_batch({Key, [Row]}, End, Read = #read{data = Data}, Left, Rows) when Key < End ->' \
+    'select_batch({Key, [Row]}, End, Read = #read{data = Data}, Left, Rows) when Key =< End ->'
+
+# C2. A read in the reverse order does not have the first key of the range.
+mutate "$client" range_options_random src/redwall_storage_ets.erl \
+    'Key >= From.' \
+    'Key > From.'
+
+# C2. A key selector with an offset below 1 counts one key too few.
+mutate "$client" range_options_random src/redwall_tx.erl \
+    'Count = 1 - Offset,' \
+    'Count = max(1, -Offset),'
+
+# C3. A key without a value at the read version counts for the limit.
+mutate "$client" mapped_range_random src/redwall_storage_ets.erl \
+    'mapped_rows(Next, End, Read, Compiled, Left, Found);' \
+    'mapped_rows(Next, End, Read, Compiled, one_less(Left), Found);'
+
+# X4. A range read returns a stored key that the transaction has cleared.
+mutate "$client" range_options_random src/redwall_tx.erl \
+    '     || {Key, Value, _Written} <- Rows,
+        not ets:member(Table, {w, Key}),
+        not is_cleared(Table, Key)' \
+    '     || {Key, Value, _Written} <- Rows,
+        not ets:member(Table, {w, Key})'
+
+echo "$count mutations, $survived not rejected."
+[ "$survived" -eq 0 ]

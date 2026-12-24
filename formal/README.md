@@ -96,8 +96,9 @@ LogServers, the StorageServer or more than one Resolver in an epoch.
 
 A read range and a write range of redwall are sets of keys in the model.
 The model does not have the tables of `redwall_resolver`, which keep the
-written keys and the bounds of the written ranges. A unit test compares
-the tables with one version for each key, for 3,000 random transactions.
+written keys and the bounds of the written ranges. Three generated tests
+compare the tables with one version for each key (`T3` of
+[VERIFIED.md](../VERIFIED.md)).
 
 ## Contents of Watch.tla
 
