@@ -1,0 +1,14 @@
+{application, redwall_registry, [
+    {description, "A process registry for a cluster of Erlang nodes, on redwall"},
+    {vsn, "0.1.0"},
+    {registered, [redwall_registry_sup, redwall_registry_lease, redwall_registry_monitor]},
+    {applications, [
+        kernel,
+        stdlib,
+        redwall
+    ]},
+    {env, []},
+    {modules, []},
+    {licenses, ["Apache-2.0"]},
+    {links, []}
+]}.

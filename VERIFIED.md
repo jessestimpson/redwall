@@ -466,6 +466,9 @@ this file is also not verified. [docs/verification.md](docs/verification.md),
 - **Other sizes of a cluster.** No check covers more than 3 LogServers for
   each epoch, a replication degree other than 2 or, in a model, more than 3
   epochs.
+- **The applications in `layers/`.** No entry is about `redwall_registry`.
+  [layers/redwall_registry/README.md](layers/redwall_registry/README.md) has
+  the tests and the simulation of that application.
 - **A storage engine other than `ets`.** Every entry is a statement about a
   cluster with the engine `ets`.
 

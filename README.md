@@ -33,6 +33,10 @@ transaction system of FoundationDB, and follows this paper:
 - A cluster is configured with a storage engine. redwall has one
   engine, `ets`, which keeps the data in memory. See "Limitations".
 
+The directory [layers/](layers) has applications on redwall:
+[redwall_registry](layers/redwall_registry) is a process registry for a
+cluster of Erlang nodes.
+
 [etx](https://github.com/jessestimpson/etx) is an application on redwall
 with the interface of `ets`.
 
@@ -194,7 +198,8 @@ Two ideas for this approach:
   name is free. With [sessions](docs/cluster.md#sessions), the
   ClusterController clears the names of a node after the session of its
   worker ends. The processes also exist only in memory, so a registry
-  needs no data on a disk.
+  needs no data on a disk. The application
+  [redwall_registry](layers/redwall_registry) is such a registry.
 
 Limitations of this approach:
 
@@ -389,6 +394,8 @@ The most important limitations are:
 | `make mutations` | Show that the unit tests that VERIFIED.md names can fail |
 | `make coordinators` | Run the unit tests of the applications in `coordinators/`, without `redwall_erlfdb`. This command downloads peace, ra and epgsql, and needs the programs of a PostgreSQL server. Five tests need `epmd` |
 | `make coordinators-erlfdb` | Run the unit tests of `redwall_erlfdb`. This command downloads erlfdb, and needs the client and the server of FoundationDB. Three tests need `epmd` |
+| `make layers` | Run the unit tests of the applications in `layers/`. This command downloads peace |
+| `make registry-dst` | Run the simulation of `layers/redwall_registry` |
 | `make quick` | Run about 1 seed in 10 of the simulation, without the tests with a planted defect. This command takes about 2 minutes |
 | `make dst` | Run the simulation suite, each test in an Erlang node of its own |
 | `make dst-serial` | Run the simulation suite in one node |
@@ -418,6 +425,8 @@ The most important limitations are:
 |---|---|
 | `src/` | The application. [docs/README.md](docs/README.md) lists each module |
 | `test/` | The unit tests |
+| `coordinators/` | The applications that keep the coordinated state in another system |
+| `layers/` | The applications on redwall |
 | `config/` | `test.config`, which turns off the log reports during the unit tests |
 | `dst/` | The simulation: the eta harness, its clients and the suite |
 | `formal/` | The TLA+ models and their configs |
