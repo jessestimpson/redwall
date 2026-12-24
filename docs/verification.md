@@ -2,7 +2,11 @@
 
 | Level | What it checks | Command | Time |
 |---|---|---|---|
-| Unit tests | The coordinated state machine, alone and on a peace cluster of three servers on one node. One LogServer: the order of the LSNs, the KCV, repeated records and the lock. The recovery on a peace cluster: the first epoch, a second epoch with records to copy, 1 and 2 LogServers down, and two recoveries at the same time. The Proxy: commits in sequence, 50 commits at the same time, a recovery after commits, a LogServer down and the Sequencer down. A change of the coordinators and the replacement of a coordinator on a peace cluster of four servers on one node. Two clusters on one node, with two storage engines. The coordinator of a node first in the list of the coordinators | `make test` | 3 seconds |
+| Unit tests | The rules of the coordinated state. One LogServer: the order of the LSNs, the KCV, repeated records and the lock. The recovery, with a `redwall_cstate_local` process as the coordinated state: the first epoch, a second epoch with records to copy, 1 and 2 LogServers down, and two recoveries at the same time. The Proxy: commits in sequence, 50 commits at the same time, a recovery after commits, a LogServer down and the Sequencer down. Two clusters on one node, with two storage engines | `make test` | 40 seconds |
+| Unit tests of `redwall_peace` | The coordinated state in a peace cluster of three servers on one node: the values, a restart, and the election of the ClusterController. A change of the coordinators and the replacement of a coordinator, with four servers on one node. The coordinator of a node first in the list of the coordinators. The status of a cluster on one node and on two nodes, with a coordinator down | `make coordinators` | 40 seconds, with the tests of `redwall_postgres` and `redwall_ra` |
+| Unit tests of `redwall_ra` | The coordinated state in a ra cluster of three servers on one node: the values, a restart, a second formation, coordinators that do not answer, concurrent locks while the leader stops, and a snapshot. A cluster of redwall on three nodes with a coordinator on each, and the stop of the node of the leader | `make coordinators` | 40 seconds, with the tests of `redwall_peace` and `redwall_postgres` |
+| Unit tests of `redwall_postgres` | The coordinated state in a PostgreSQL database: the values, 8 connections at the same time, the first use of a database without the table, a statement that another transaction blocks, a server that does not answer, a crash of the server, and a standby server. A cluster of redwall on one node, with a node that returns with the same name and with a new name. A cluster on three nodes that commits while PostgreSQL does not run | `make coordinators` | 40 seconds, with the tests of `redwall_peace` and `redwall_ra` |
+| Unit tests of `redwall_erlfdb` | The coordinated state in a FoundationDB database: the values, 8 processes at the same time, a coordinated state above the limit of a value, a server that does not answer, and the end of the process of the server. A cluster of redwall on one node, with a node that returns with the same name and with a new name. A cluster on three nodes that commits while FoundationDB does not run | `make coordinators-erlfdb` | 30 seconds |
 | Simulation | The LogServer, the recovery, the Sequencer, the Resolver, the Proxy and the StorageServer under the scheduler and the simulated network of eta, with kills, partitions, and lost and delayed messages. Changes and replacements of the coordinators, and two clusters on the same nodes | `make dst` | about 10 minutes |
 | Model checking | The logging protocol, the recovery, the read versions, the StorageServer and the Resolver, with 2 epochs, the watch, and the sessions | `make tlc` | about 10 minutes |
 | Model checking | The logging protocol, the recovery and the StorageServer, with 3 epochs | `make tlc-long` | about 4 hours |
@@ -345,12 +349,13 @@ In the runs above, the coordinated state is one `redwall_cstate_local`
 process. The tests with the name `peace_` run a peace cluster of 3
 servers in its place, under the scheduler and the network of eta:
 
-- peace is compiled with the parse transform of eta in the `dst`
-  profile (`overrides` in [rebar.config](../rebar.config)).
+- peace and `redwall_peace` are compiled with the parse transform of eta
+  in the `dst` profile ([rebar.config](../rebar.config)). The harness
+  raises `compiled_without_dst` if one of them is not.
 - Each server is on a simulated node of its own. The cluster has
   majority quorums.
 - Each server is a coordinator with the configuration of
-  [redwall_coordinator](../src/redwall_coordinator.erl): it keeps its data
+  [redwall_peace](../coordinators/redwall_peace/src/redwall_peace.erl): it keeps its data
   in the write-ahead log of peace, on the simulated disk of eta.
 - The harness kills the node of a coordinator, and in 1 kill operation
   of 4 the node of every coordinator. A kill is also a crash of the
@@ -439,15 +444,15 @@ with changes of the coordinators", describes the workload:
 
 - 1 operation in 25 changes or replaces a coordinator, one at a time.
 - A change starts a new coordinator on a new node, and calls
-  `redwall_coordinator:change/3` with a list in which the new
+  `redwall_peace:change/3` with a list in which the new
   coordinator takes the place of one member. The removed coordinator
   runs until a kill.
 - A replacement kills the node of a member and starts the member again
-  in an empty directory, then calls `redwall_coordinator:replace/3`.
+  in an empty directory, then calls `redwall_peace:replace/3`.
 - After a change, the harness writes the new list to the configuration
   of every node, which a new worker node reads.
 - A change waits until every worker node that runs has the list of the
-  last change, as the operator rule in `redwall_coordinator` requires.
+  last change, as the operator rule in `redwall_peace` requires.
   The statistic `coordinator_change_waits` counts the operations that
   waited. Before 2026-12-19 the harness did not wait. Seed 8 of
   `peace_second_cluster_test_` then made three changes before four
@@ -461,7 +466,7 @@ The checks at the end of a run are `coordinator_change_done`,
 with the checks of the runs with ClusterControllers.
 
 The first version of the workload found a defect in
-`redwall_coordinator` at seed 11:
+`redwall_peace` at seed 11:
 
 1. `replace/2` returned `ok` for coordinator 1 when the leader,
    coordinator 3, had decided the final configuration.

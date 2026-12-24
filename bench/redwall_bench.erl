@@ -949,29 +949,30 @@ publish(Cluster) ->
 start_cluster(Controller) ->
     _ = os:cmd("epmd -daemon"),
     _ = net_kernel:start(list_to_atom("redwall_bench_" ++ os:getpid()), #{name_domain => shortnames}),
-    {ok, _} = application:ensure_all_started(redwall),
+    {ok, _} = application:ensure_all_started(redwall_peace),
     Tag = erlang:unique_integer([positive]),
     Ids = [{list_to_atom(lists:concat([redwall_bench_c, Tag, "_", N])), node()} || N <- [1, 2, 3]],
-    {ok, Ids, []} = peace:start_cluster(Ids, redwall_cstate:machine(), #{storage => {peace_storage_mem, #{}}}),
-    ok = await(fun() -> element(1, redwall_cstate:read(Ids, 1000)) =:= ok end, 100),
+    {ok, Ids, []} = peace:start_cluster(Ids, redwall_peace:machine(), #{storage => {peace_storage_mem, #{}}}),
+    Servers = redwall_peace:coordinators(Ids),
+    ok = await(fun() -> element(1, redwall_cstate:read(Servers, 1000)) =:= ok end, 100),
     Peers = [start_peer() || _ <- lists:seq(1, 7)],
     Nodes = [Node || {_Peer, Node} <- Peers],
     {LogNodes, Rest} = lists:split(3, Nodes),
     {StatelessNodes, [StorageNode]} = lists:split(3, Rest),
-    [{ok, _} = erpc:call(Node, redwall_worker, start, [#{name => ?WORKER, coordinators => Ids, class => log}]) || Node <- LogNodes],
-    [{ok, _} = erpc:call(Node, redwall_worker, start, [#{name => ?WORKER, coordinators => Ids, class => stateless}]) || Node <- StatelessNodes],
+    [{ok, _} = erpc:call(Node, redwall_worker, start, [#{name => ?WORKER, coordinators => Servers, class => log}]) || Node <- LogNodes],
+    [{ok, _} = erpc:call(Node, redwall_worker, start, [#{name => ?WORKER, coordinators => Servers, class => stateless}]) || Node <- StatelessNodes],
     [
-        {ok, _} = erpc:call(Node, redwall_cluster_controller, start, [Controller#{coordinators => Ids, min_workers => 6}])
+        {ok, _} = erpc:call(Node, redwall_cluster_controller, start, [Controller#{coordinators => Servers, min_workers => 6}])
      || Node <- lists:sublist(StatelessNodes, 2)
     ],
-    {ok, Storage} = erpc:call(StorageNode, redwall_storage, start, [#{coordinators => Ids}]),
+    {ok, Storage} = erpc:call(StorageNode, redwall_storage, start, [#{coordinators => Servers}]),
     %% The StorageServer has no worker. The process of the epoch measures the
     %% lag of the StorageServers of the coordinated state.
-    ok = redwall_cstate:storage(Ids, StorageNode, Storage, 5000),
+    ok = redwall_cstate:storage(Servers, StorageNode, Storage, 5000),
     Watchers = [erpc:call(Node, erlang, spawn, [?MODULE, watch, []]) || Node <- [node() | Nodes]],
     Cluster = #{
         watchers => Watchers,
-        coordinators => Ids,
+        coordinators => Servers,
         peers => Peers,
         log_nodes => LogNodes,
         stateless_nodes => StatelessNodes,

@@ -19,10 +19,17 @@ transaction system of FoundationDB, and follows this paper:
 - The client has the function names of
   [erlfdb](https://github.com/foundationdb-beam/erlfdb), the Erlang
   client of FoundationDB.
-- A [peace](https://github.com/jessestimpson/peace) cluster has the role
-  of the Coordinators. Another application can keep the coordinated
-  state in another system, with a module that has the behaviour
-  `redwall_cstate_backend`. redwall contains no such module.
+- The Coordinators keep the coordinated state in a consensus system. The
+  application redwall has no dependencies. The directory
+  [coordinators/](coordinators) has one application for each supported
+  system: [redwall_peace](coordinators/redwall_peace) for
+  [peace](https://github.com/jessestimpson/peace),
+  [redwall_postgres](coordinators/redwall_postgres) for PostgreSQL,
+  [redwall_erlfdb](coordinators/redwall_erlfdb) for FoundationDB, and
+  [redwall_ra](coordinators/redwall_ra) for
+  [ra](https://github.com/rabbitmq/ra). Another application can define a
+  module for another system, with the behaviour
+  `redwall_cstate_backend`.
 - A cluster is configured with a storage engine. redwall has one
   engine, `ets`, which keeps the data in memory. See "Limitations".
 
@@ -70,8 +77,18 @@ several clusters. Below is the start of the cluster `main` on a single
 node called `a@host`, in a cluster of three nodes. In the configuration,
 the keys `coordinator`, `worker`, and `storage` each define a separate
 role of a process in redwall, and the value is the configuration for
-that role. The key `coordinators` is the list of the coordinators of the
-cluster, which every role of the cluster on the node uses.
+that role. The key `coordinators` names the coordinated state of the
+cluster, which every role of the cluster on the node uses. The example
+uses the application `redwall_peace`, and needs two dependencies:
+
+```erlang
+{deps, [
+    {redwall, {git, "https://github.com/jessestimpson/redwall.git", {branch, "main"}}},
+    {redwall_peace,
+        {git_subdir, "https://github.com/jessestimpson/redwall.git", {branch, "main"},
+            "coordinators/redwall_peace"}}
+]}.
+```
 
 In this example, the nodes `b@host` and `c@host` would also start the
 cluster with a `coordinator`, `worker`, and `storage` in the same
@@ -79,9 +96,9 @@ manner, but with the ids `{c2, 'b@host'}` and `{c3, 'c@host'}`, and the
 same `coordinators`:
 
 ```erlang
-{ok, _} = application:ensure_all_started(redwall),
+{ok, _} = application:ensure_all_started(redwall_peace),
 {ok, _} = redwall:start_cluster(main, #{
-    coordinators => [{c1, 'a@host'}, {c2, 'b@host'}, {c3, 'c@host'}],
+    coordinators => redwall_peace:coordinators([{c1, 'a@host'}, {c2, 'b@host'}, {c3, 'c@host'}]),
     coordinator => #{id => {c1, 'a@host'}, dir => "/var/lib/redwall/coordinator"},
     worker => #{candidate => #{min_workers => 2}},
     storage => #{}
@@ -89,7 +106,7 @@ same `coordinators`:
 ```
 
 1. Start the cluster on each node.
-2. Call `redwall_coordinator:form([{c1, 'a@host'}, {c2, 'b@host'}, {c3, 'c@host'}])`
+2. Call `redwall_peace:form([{c1, 'a@host'}, {c2, 'b@host'}, {c3, 'c@host'}])`
    once, on one node.
 
 A transaction on any of these nodes:
@@ -105,6 +122,96 @@ end).
 `transactional/2` runs the function again after a conflict.
 [docs/cluster.md](docs/cluster.md) has every option of the start, and
 [docs/client.md](docs/client.md) has the functions of the client.
+
+## Bring your own consensus
+
+The transaction system of redwall can run fully in memory, with the
+consensus provided by a database that you already operate. The nodes of
+the application then need no disk for redwall, and you operate no second
+consensus system.
+
+This is possible because redwall needs consensus only for the coordinated
+state, which is one small record:
+
+- redwall writes the record in a recovery, in the election of a
+  ClusterController, and when the list of the StorageServers changes.
+- Each worker, candidate and StorageServer reads the record at an
+  interval. The default is 1 s for a worker and a candidate, and 5 s for
+  a StorageServer that follows an epoch. A process that waits for an
+  epoch reads more often.
+- A commit of a transaction does not use the record. The rate of commits
+  does not depend on the database.
+
+The application [redwall_postgres](coordinators/redwall_postgres) keeps
+the record in one row of a PostgreSQL database. Add it to the
+dependencies, as `redwall_peace` in the example above, and start the
+cluster on each node:
+
+```erlang
+{ok, _} = application:ensure_all_started(redwall_postgres),
+{ok, _} = redwall:start_cluster(main, #{
+    coordinators => redwall_postgres:coordinators(<<"main">>),
+    coordinator => #{
+        host => "db.example.com",
+        username => "app",
+        password => fun() -> os:getenv("DB_PASSWORD") end,
+        database => "app"
+    },
+    worker => #{candidate => #{min_workers => 2}},
+    storage => #{}
+}).
+```
+
+The application [redwall_erlfdb](coordinators/redwall_erlfdb) keeps the
+record in one key of a FoundationDB database:
+
+```erlang
+    coordinators => redwall_erlfdb:coordinators(<<"main">>),
+    coordinator => #{cluster_file => "/etc/foundationdb/fdb.cluster"},
+```
+
+For another database, write a module with the behaviour
+[`redwall_cstate_backend`](src/redwall_cstate_backend.erl). The module
+has two required functions:
+
+| Function | Requirement |
+|---|---|
+| `read/2` | Returns the record with a linearizable read |
+| `propose/3` | Replaces the record with the result of `redwall_cstate:transition/2` in one atomic step |
+
+Two ideas for this approach:
+
+- **A database cache.** Keep the rows that the application reads often in
+  redwall, on the nodes of the application. A transaction reads and
+  updates several cached rows with strict serializability, and a watch
+  reports a change of a row. The database stays the source of the data,
+  so the application can fill an empty cache again. A transaction of
+  redwall does not include the database: the application must update or
+  clear a cached row after a write to the database.
+- **A process registry.** Map names to process identifiers across the
+  nodes of the application. A transaction registers a name only if the
+  name is free. With [sessions](docs/cluster.md#sessions), the
+  ClusterController clears the names of a node after the session of its
+  worker ends. The processes also exist only in memory, so a registry
+  needs no data on a disk.
+
+Limitations of this approach:
+
+- The database keeps only the coordinated state. The data of redwall is
+  lost after the stop of every node, and can be lost after the stop of 2
+  nodes at the same time. The cluster then starts again without data. See
+  [docs/recovery.md](docs/recovery.md#reset-after-the-loss-of-logservers).
+- That start needs Erlang nodes with the names of the lost nodes. If
+  every node returns with a new name, the cluster has no epoch until an
+  operator removes the record of the cluster. See
+  [Loss of every node](docs/cluster.md#loss-of-every-node).
+- While the database is not available, redwall cannot complete a recovery
+  or elect a ClusterController.
+- Only unit tests cover `redwall_postgres` and `redwall_erlfdb`. No check of redwall covers a
+  module that you write.
+
+[docs/cluster.md](docs/cluster.md#backend-of-the-coordinated-state) has
+the complete interface.
 
 ## Features
 
@@ -150,9 +257,10 @@ end).
   `redwall:stop_cluster/1` start and stop a cluster. Each cluster has
   its own coordinators, roles, data and storage engine. The application
   reads no application environment.
-- **Change of the coordinators.** `redwall_coordinator:change/2`
+- **Change of the coordinators.** With `redwall_peace`,
+  `redwall_peace:change/2`
   changes the coordinators of a running cluster, and
-  `redwall_coordinator:replace/2` replaces a coordinator that lost its
+  `redwall_peace:replace/2` replaces a coordinator that lost its
   data. Each node learns the new list from the coordinated state.
 
 ## Architecture
@@ -164,7 +272,7 @@ design.
 
 | Role in the paper | Function | Module |
 |---|---|---|
-| Coordinators | Store the coordinated state | [redwall_cstate](src/redwall_cstate.erl) on a peace cluster, [redwall_coordinator](src/redwall_coordinator.erl) |
+| Coordinators | Store the coordinated state | [redwall_cstate](src/redwall_cstate.erl), with [redwall_peace](coordinators/redwall_peace/src/redwall_peace.erl), [redwall_postgres](coordinators/redwall_postgres/src/redwall_postgres.erl), [redwall_erlfdb](coordinators/redwall_erlfdb/src/redwall_erlfdb.erl) or [redwall_ra](coordinators/redwall_ra/src/redwall_ra.erl) |
 | ClusterController | Monitors the roles and recruits the Sequencer | [redwall_cluster_controller](src/redwall_cluster_controller.erl), [redwall_worker](src/redwall_worker.erl) |
 | Sequencer | Assigns versions and performs the recovery | [redwall_epoch](src/redwall_epoch.erl), [redwall_sequencer](src/redwall_sequencer.erl), [redwall_recovery](src/redwall_recovery.erl) |
 | Proxy | Gives read versions and commits transactions | [redwall_epoch](src/redwall_epoch.erl) |
@@ -199,7 +307,9 @@ Each module also has its design in its module documentation.
 
 | Level | What it checks | Command | Time |
 |---|---|---|---|
-| Unit tests | Each module, and clusters on one node, on two Erlang nodes and on four Erlang nodes. 177 tests | `make test` | 40 seconds |
+| Unit tests | Each module, and clusters on one node, on two Erlang nodes and on four Erlang nodes. 165 tests | `make test` | 40 seconds |
+| Unit tests of `redwall_peace`, `redwall_ra` and `redwall_postgres` | The coordinated state in a peace cluster, on one node and on two Erlang nodes, with 11 tests. The coordinated state in a ra cluster, on one node and on three Erlang nodes, with 8 tests. The coordinated state in PostgreSQL, on one node and on three Erlang nodes, with 12 tests | `make coordinators` | 40 seconds |
+| Unit tests of `redwall_erlfdb` | The coordinated state in FoundationDB, on one node and on three Erlang nodes. 9 tests | `make coordinators-erlfdb` | 30 seconds |
 | Simulation | The whole system under the scheduler and the simulated network of [eta](https://github.com/jessestimpson/eta), with kills, partitions, and lost and delayed messages. 100 tests with about 3,230 seeds and 40 planted defects | `make dst` | about 10 minutes |
 | Strict serializability | The client histories of 400 simulation runs, with [Porcupine](https://github.com/anishathalye/porcupine), a checker that shares no code with redwall. 18 tests with 9 planted defects | `make porcupine` | 2 to 3 minutes |
 | Trace validation | 220 simulation runs are behaviours of the TLA+ model of the logging protocol, the recovery, the read versions and the StorageServer, and 280 simulation runs with sessions are behaviours of the TLA+ model of the sessions, checked with TLC. 26 tests with 12 planted defects | `make trace` | 9 minutes |
@@ -212,12 +322,15 @@ transactions conflict, and a read returns the last acknowledged write at
 or below its read version. See
 [docs/verification.md](docs/verification.md).
 
-The verification of redwall depends on the verification of
-[peace](https://github.com/jessestimpson/peace):
+The verification of a cluster depends on the verification of the system
+that keeps its coordinated state:
 
-- redwall stores the coordinated state in a peace cluster. The recovery
-  and the election of the ClusterController are correct only if peace
-  decides one value for each operation on the coordinated state.
+- The recovery and the election of the ClusterController are correct only
+  if that system decides one value for each operation on the coordinated
+  state.
+- The simulation runs a [peace](https://github.com/jessestimpson/peace)
+  cluster with `redwall_peace`. Only unit tests cover
+  `redwall_erlfdb`, `redwall_postgres` and `redwall_ra`.
 - The models of redwall treat the coordinated state as one register with
   atomic operations. Most simulation runs of redwall use one process in
   the place of the peace cluster.
@@ -225,8 +338,8 @@ The verification of redwall depends on the verification of
   "Dependencies", names the entries of the `VERIFIED.md` of peace that
   redwall relies on.
 
-The dependencies form a sequence: etx depends on redwall, and redwall
-depends on peace. A result of a higher level holds only if the
+With `redwall_peace`, the dependencies form a sequence: etx depends on
+redwall, and redwall depends on peace. A result of a higher level holds only if the
 verification of each level below it holds.
 
 GitHub Actions runs the unit tests, the simulation, the check of strict
@@ -267,7 +380,9 @@ The most important limitations are:
 | Command | Meaning |
 |---|---|
 | `make compile` | Compile |
-| `make test` | Run the unit tests. Two tests need `epmd` |
+| `make test` | Run the unit tests. Three tests need `epmd` |
+| `make coordinators` | Run the unit tests of the applications in `coordinators/`, without `redwall_erlfdb`. This command downloads peace, ra and epgsql, and needs the programs of a PostgreSQL server. Five tests need `epmd` |
+| `make coordinators-erlfdb` | Run the unit tests of `redwall_erlfdb`. This command downloads erlfdb, and needs the client and the server of FoundationDB. Three tests need `epmd` |
 | `make quick` | Run about 1 seed in 10 of the simulation, without the tests with a planted defect. This command takes about 2 minutes |
 | `make dst` | Run the simulation suite, each test in an Erlang node of its own |
 | `make dst-serial` | Run the simulation suite in one node |
@@ -281,6 +396,13 @@ The most important limitations are:
 
 - Erlang/OTP 28 and rebar3.
 - Go, for `make porcupine` only.
+- The programs of a PostgreSQL server, for `make coordinators` only. The
+  tests start a server of their own. `PG_BIN` names the directory of the
+  programs if the tests do not find it.
+- The client and the server of FoundationDB, for
+  `make coordinators-erlfdb` only. The tests start a server of their own.
+  `FDBSERVER` and `FDBCLI` name the programs if the tests do not find
+  them.
 - Java, for `make trace`, `make tlc` and `make tlc-long`.
 - Java 11 or later for the TLC targets. The TLC jar is in `formal/vendor`.
 

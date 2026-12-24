@@ -95,7 +95,8 @@ The steps of a reset are:
 1. The recovery asks the node of each LogServer of the previous epoch
    whether the process runs. A LogServer counts as lost only if its node
    answers that it does not run. A node that does not answer can be cut
-   off.
+   off. If every node returns with a new name, no node answers, and the
+   recovery does not reset the database.
 2. If at least `replication` LogServers are lost, the recovery removes
    every log system from the coordinated state and raises its
    generation.
@@ -121,8 +122,9 @@ the cluster has no epoch.
   storage engine on a disk would have data at the time of a reset, and
   a recovery from that data is not built. See
   [ROADMAP.md](../ROADMAP.md).
-- The default is `false`: the recovery fails, and the cluster has no
-  epoch. FoundationDB has no reset, because its LogServers write to disk.
+- The default is `true` for LogServers with the durability `memory`,
+  which is every LogServer of redwall. FoundationDB has no reset, because
+  its LogServers write to disk.
 - The Resolver rejects a transaction with a read version at or above its
   commit version, so a transaction of the time before a reset does not
   commit after it.

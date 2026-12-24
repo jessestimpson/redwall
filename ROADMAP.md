@@ -11,7 +11,7 @@ State on 2026-11-25.
 | Part | Status |
 |---|---|
 | TLA+ models of the logging protocol, the recovery, the Resolver and the watch | Done, checked with TLC |
-| Coordinated state on peace | Done. A coordinator keeps its data on a disk (`redwall_coordinator`) |
+| Coordinated state on peace | Done, in the application `coordinators/redwall_peace`. A coordinator keeps its data on a disk |
 | LogServer | Done in memory. A LogServer discards the records that every StorageServer of the cluster has stored |
 | Process of an epoch: Sequencer, Resolver and Proxy | Done, as one process |
 | StorageServer | Done, with a copy from another StorageServer. A cluster is configured with a storage engine. The one engine, `ets`, keeps the data in ETS tables in memory |
@@ -50,18 +50,18 @@ before the commit path is complete.
 - [x] Run the simulation with the network of eta: lost and delayed
       messages, and nodes that are cut off.
 - [x] Run the coordinated state on a peace cluster in the simulation.
-- [x] Require a disk for a coordinator (`redwall_coordinator`), give the
+- [x] Require a disk for a coordinator (`redwall_peace`), give the
       coordinators a disk in the simulation, and start a killed
       coordinator again.
 - [x] Replace a coordinator whose data is lost, and change the
-      coordinators of a cluster: `redwall_coordinator:replace/2` and
-      `redwall_coordinator:change/2`. Each process reads the list of the
+      coordinators of a cluster: `redwall_peace:replace/2` and
+      `redwall_peace:change/2`. Each process reads the list of the
       coordinators from a `persistent_term` of its node, and a read of
       the coordinated state writes a new list to the term.
 - [x] Change and replace coordinators in the simulation, with faults,
       on the peace cluster of the simulation. The simulation found that
       a change must wait until every coordinator has applied the new
-      configuration of peace (`redwall_coordinator`).
+      configuration of peace (`redwall_peace`).
 - [x] Run several clusters on one node: `redwall:start_cluster/2` and
       `redwall:stop_cluster/1`, a supervisor and derived names for each
       cluster (`redwall_cluster`), `redwall:open(#{cluster => Name})`,
@@ -73,7 +73,18 @@ before the commit path is complete.
 - [x] Accept a backend of the coordinated state that another
       application defines (`redwall_cstate_backend`), so that a cluster
       can keep the coordinated state in a system other than peace.
-      redwall contains no such backend and has no dependency on one.
+      The application redwall has no dependency on such a system.
+- [x] Keep the coordinated state in a ra cluster, with the application
+      `coordinators/redwall_ra`. The application is in the repository of
+      redwall and has its own dependencies.
+- [x] Keep the coordinated state in a PostgreSQL database, with the
+      application `coordinators/redwall_postgres`.
+- [x] Keep the coordinated state in a FoundationDB database, with the
+      application `coordinators/redwall_erlfdb`.
+- [ ] Start a cluster again without an operator after the loss of every
+      node, when the nodes return with new names.
+- [x] Move peace out of the dependencies of redwall, to the application
+      `coordinators/redwall_peace`.
 - [ ] Decide whether a node keeps the list of the coordinators that it
       learned over its stop, as FoundationDB keeps the cluster file, so
       that the configuration of a node need not change after a change of
@@ -81,7 +92,7 @@ before the commit path is complete.
 - [ ] Form the peace cluster of the coordinators without a call of the
       operator, for example from the list of the coordinators in the
       configuration of `redwall:start_cluster/2`. etx does this for its clusters. redwall
-      has `redwall_coordinator:form/1` for the operator.
+      has `redwall_peace:form/1` for the operator.
 
 Done when: the simulation kills Sequencers, Proxies and LogServers during
 commits and recoveries, and no run violates an invariant.

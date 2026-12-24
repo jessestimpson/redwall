@@ -1,5 +1,31 @@
-%% @doc A coordinator: one server of the peace cluster that holds the
-%% coordinated state ({@link redwall_cstate}).
+%% @doc The coordinated state of redwall in a peace cluster.
+%%
+%% This module is a backend of the coordinated state
+%% (`redwall_cstate_backend'). A coordinator is one server of the peace
+%% cluster that holds the coordinated state (`redwall_cstate').
+%%
+%% == Example ==
+%%
+%% On each node with a coordinator, with the `id' of that coordinator:
+%%
+%% ```
+%% {ok, _} = application:ensure_all_started(redwall_peace),
+%% Coordinators = [{c1, 'a@host'}, {c2, 'b@host'}, {c3, 'c@host'}],
+%% {ok, _} = redwall:start_cluster(main, #{
+%%     coordinators => redwall_peace:coordinators(Coordinators),
+%%     coordinator => #{id => {c1, 'a@host'}, dir => "/var/lib/redwall/coordinator"},
+%%     worker => #{candidate => #{}},
+%%     storage => #{}
+%% }).
+%% '''
+%%
+%% Once, on one node, when every coordinator runs:
+%%
+%% ```
+%% ok = redwall_peace:form(Coordinators).
+%% '''
+%%
+%% == Coordinators ==
 %%
 %% The coordinated state names the LogServers of every epoch that a
 %% StorageServer can still need, and the ClusterController. A cluster that
@@ -34,9 +60,9 @@
 %% == Start of a cluster ==
 %%
 %% <ol>
-%% <li>Start each coordinator: `start_link/1', or the key `coordinator' of
-%%   the configuration of `redwall:start_cluster/2' (see "Start" in
-%%   `docs/cluster.md').</li>
+%% <li>Start each coordinator: the key `coordinator' of the configuration of
+%%   `redwall:start_cluster/2' (see "Start" in `docs/cluster.md'), or
+%%   `start_link/1'.</li>
 %% <li>Call `form/1' once with every coordinator. peace stores the
 %%   configuration of the cluster on the disk of each coordinator, and
 %%   `form/1' writes the list of the coordinators to the coordinated
@@ -44,6 +70,34 @@
 %% </ol>
 %%
 %% A coordinator that starts again needs no second step.
+%%
+%% == Servers ==
+%%
+%% The argument of the backend is a list of servers of peace, or
+%% `{persistent_term, Key}': the key of a `persistent_term' on the node of
+%% the caller. The term is `{Change, Servers}'. Each call reads the list of
+%% servers from the term.
+%%
+%% `coordinators/1' returns a value with a list.
+%% `redwall:start_cluster/2' writes that list to the term with the key
+%% `term_key(Name)', with the coordinator of the node first, and the
+%% processes of the cluster use the term. `redwall:stop_cluster/1' erases
+%% the term. `redwall_cluster:servers(Name)' returns the value with the
+%% term.
+%%
+%% With `{persistent_term, Key}', a read of the coordinated state compares
+%% the value `coordinators' of the state with the term. If the state has a
+%% higher number of changes, the read writes the list of the state to the
+%% term. Every process of the node then uses the new list at its next
+%% call. A worker reads the coordinated state every `poll_ms', so every
+%% node with a worker learns a change of the coordinators within that
+%% time.
+%%
+%% A write of a `persistent_term' starts a global garbage collection. A
+%% read writes the term only when the number of changes is higher, so the
+%% term is written once for each change. Two processes that learn two
+%% changes at the same time can write the lower one last. The next read
+%% of the coordinated state then writes the higher one.
 %%
 %% == Change of the coordinators ==
 %%
@@ -63,8 +117,8 @@
 %% </ol>
 %%
 %% Each process names the coordinators with the `persistent_term' of its
-%% node (see "Servers" in `redwall_cstate'). A read of the coordinated
-%% state writes the new list to the term. A worker reads the coordinated
+%% node (see "Servers"). A read of the coordinated state writes the new
+%% list to the term. A worker reads the coordinated
 %% state every `poll_ms', so every node with a worker uses the new list
 %% after that time.
 %%
@@ -144,13 +198,24 @@
 %% <li>peace documents `peace:overview/1' as a function for people and
 %%   for tests. The wait depends on its key `commit_index'.</li>
 %% </ul>
--module(redwall_coordinator).
+-module(redwall_peace).
 
--include("redwall_eta.hrl").
+-behaviour(redwall_cstate_backend).
 
+-include_lib("redwall/include/redwall_eta.hrl").
+
+-export([coordinators/1]).
 -export([start_link/1, config/1, form/1, form/2]).
 -export([change/2, change/3, replace/2, replace/3]).
--export_type([options/0]).
+-export([machine/0, term_key/1, put_servers/2, learn/2]).
+%% The callbacks of `redwall_cstate_backend'.
+-export([read/2, propose/3]).
+-export([start_cluster/3, stop_cluster/2, cluster_arg/2, coordinator_list/1]).
+
+-export_type([options/0, arg/0]).
+
+%% The argument of the backend. See "Servers".
+-type arg() :: [peace:server_id()] | {persistent_term, term()}.
 
 -type options() :: #{
     id := peace:server_id(),
@@ -158,6 +223,17 @@
     wal => map(),
     atom() => term()
 }.
+
+%% @doc The value of the key `coordinators' of `redwall:start_cluster/2',
+%% and the servers for the functions of `redwall_cstate'.
+-spec coordinators([peace:server_id()]) -> redwall_cstate:servers().
+coordinators(Coordinators = [_ | _]) ->
+    {backend, ?MODULE, Coordinators}.
+
+%% @doc The machine argument for `peace:start_cluster/3'.
+-spec machine() -> peace_machine:machine().
+machine() ->
+    {module, redwall_peace_machine, []}.
 
 %% @doc Starts the coordinator, linked to the caller.
 -spec start_link(options()) -> {ok, pid()} | {error, term()}.
@@ -189,7 +265,7 @@ config_with_dir(Dir, Options) ->
     Wal = maps:get(wal, Options, #{}),
     Server = maps:without([dir, wal], Options),
     Server#{
-        machine => redwall_cstate:machine(),
+        machine => machine(),
         storage => {peace_storage_wal, Wal#{dir => Dir}}
     }.
 
@@ -229,8 +305,9 @@ change(Servers, Coordinators) ->
 %% @doc Makes `Coordinators' the coordinators of the cluster of `Servers'.
 %% See "Change of the coordinators". The result is `ok' when the peace
 %% cluster has the new members and the coordinated state has the new
-%% list. With `Servers' of the form `{persistent_term, Key}', the function
-%% also writes the new list to the term of this node.
+%% list. `Servers' is for example `redwall_cluster:servers(Name)'. If
+%% `Servers' has a `persistent_term', the function also writes the new list
+%% to the term of this node.
 -spec change(redwall_cstate:servers(), [peace:server_id()], timeout()) -> ok | {error, term()}.
 change(_Servers, [], _Timeout) ->
     {error, no_coordinators};
@@ -241,7 +318,7 @@ change(Servers, Coordinators, Timeout) when is_list(Coordinators) ->
         ok ?= check_common(Present, Coordinators),
         {ok, Leader} ?= change_members(Present, Coordinators, remaining(Deadline)),
         {ok, Changes} ?= write_new_list(Present, Change, Coordinators, Deadline),
-        ok ?= redwall_cstate:learn(Servers, {Changes, Coordinators}),
+        ok ?= learn(Servers, {Changes, Coordinators}),
         await_applied(Coordinators, Leader, Deadline)
     end.
 
@@ -256,7 +333,7 @@ replace(Servers, Coordinator) ->
 -spec replace(redwall_cstate:servers(), peace:server_id(), timeout()) -> ok | {error, term()}.
 replace(Servers, Coordinator, Timeout) ->
     Deadline = deadline(Timeout),
-    List = redwall_cstate:server_list(Servers),
+    List = redwall_cstate:coordinator_list(Servers),
     maybe
         {ok, Leader} ?= replace_member(List, Coordinator, Timeout),
         await_applied(List, Leader, Deadline)
@@ -342,7 +419,7 @@ change_members(Present, Coordinators, Timeout) ->
 %% value again until the deadline. A reply with the number of changes
 %% `Change + 1' and the same list is the reply to an earlier proposal.
 write_list(Servers, Change, Coordinators, Deadline) ->
-    case redwall_cstate:coordinators(Servers, Change, Coordinators, remaining(Deadline)) of
+    case propose(Servers, {coordinators, Change, Coordinators}, remaining(Deadline)) of
         {ok, _Changes} ->
             ok;
         {error, {change, Actual, Coordinators}} when Actual =:= Change + 1 ->
@@ -391,3 +468,111 @@ remaining(infinity) ->
     infinity;
 remaining(Deadline) ->
     max(0, Deadline - erlang:monotonic_time(millisecond)).
+
+%% ---------------------------------------------------------------------------
+%% The list of the coordinators of a node
+%% ---------------------------------------------------------------------------
+
+%% @doc The key of the `persistent_term' with the list of the coordinators
+%% of the cluster `Name' on this node.
+-spec term_key(redwall_cluster:name()) -> term().
+term_key(Name) when is_atom(Name) ->
+    {redwall, coordinators, Name}.
+
+%% @doc Writes the list `Coordinators' to the `persistent_term' `Key',
+%% with 0 changes. A later read of the coordinated state replaces it with
+%% the list of the state. The function does not write a term that is
+%% equal to the present one.
+-spec put_servers(term(), [peace:server_id()]) -> ok.
+put_servers(Key, Coordinators) when is_list(Coordinators) ->
+    put_if_changed(Key, {0, Coordinators}).
+
+%% @doc Writes the list of the coordinators of the coordinated state to
+%% the `persistent_term' of `Servers', if the coordinated state has a
+%% higher number of changes than the term. For other servers the function
+%% does nothing.
+-spec learn(redwall_cstate:servers(), redwall_cstate:coordinators()) -> ok.
+learn({backend, ?MODULE, {persistent_term, Key}}, Coordinators = {Change, [_ | _]}) ->
+    case persistent_term:get(Key, {0, []}) of
+        {Known, _} when Known < Change ->
+            put_if_changed(Key, Coordinators);
+        _ ->
+            ok
+    end;
+learn(_Servers, _Coordinators) ->
+    ok.
+
+put_if_changed(Key, Term) ->
+    case persistent_term:get(Key, undefined) of
+        Term ->
+            ok;
+        _ ->
+            persistent_term:put(Key, Term)
+    end.
+
+%% ---------------------------------------------------------------------------
+%% The callbacks of redwall_cstate_backend
+%% ---------------------------------------------------------------------------
+
+%% @doc Reads the coordinated state with a consistent query of peace.
+-spec read(arg(), timeout()) -> {ok, redwall_cstate:state()} | {error, term()}.
+read(Arg, Timeout) ->
+    case peace:consistent_query(coordinator_list(Arg), fun(State) -> State end, Timeout) of
+        {ok, State = #{coordinators := Coordinators}, _Leader} ->
+            ok = learn({backend, ?MODULE, Arg}, Coordinators),
+            {ok, State};
+        {timeout, Server} ->
+            {error, {timeout, Server}};
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+%% @doc Applies `Value' with a proposal to the peace cluster.
+-spec propose(arg(), redwall_cstate:value(), timeout()) -> redwall_cstate:reply() | {error, term()}.
+propose(Arg, Value, Timeout) ->
+    case peace:propose(coordinator_list(Arg), Value, Timeout) of
+        {ok, Reply, _Leader} ->
+            Reply;
+        {timeout, Server} ->
+            {error, {timeout, Server}};
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+%% @private
+%% Writes the list of the configuration to the `persistent_term' of the
+%% cluster, and returns the child specification of the coordinator of this
+%% node. The `id' of the coordinator is the first server of the list, also
+%% when the list of the configuration does not have it.
+-spec start_cluster(redwall_cluster:name(), redwall_cluster:config(), arg()) -> [supervisor:child_spec()].
+start_cluster(Name, #{coordinator := Options}, Coordinators) when is_list(Coordinators) ->
+    ok = put_servers(term_key(Name), with_local(Options, Coordinators)),
+    [#{id => ?MODULE, start => {?MODULE, start_link, [Options]}}];
+start_cluster(Name, _Config, Coordinators) when is_list(Coordinators) ->
+    ok = put_servers(term_key(Name), Coordinators),
+    [].
+
+with_local(#{id := Id}, Coordinators) ->
+    [Id | lists:delete(Id, Coordinators)];
+with_local(_Options, Coordinators) ->
+    Coordinators.
+
+%% @private
+-spec stop_cluster(redwall_cluster:name(), arg()) -> ok.
+stop_cluster(Name, _Arg) ->
+    _ = persistent_term:erase(term_key(Name)),
+    ok.
+
+%% @private
+-spec cluster_arg(redwall_cluster:name(), arg()) -> arg().
+cluster_arg(Name, _Arg) ->
+    {persistent_term, term_key(Name)}.
+
+%% @doc The list of the servers of peace that the argument names. A
+%% `persistent_term' that does not exist raises `badarg'.
+-spec coordinator_list(arg()) -> [peace:server_id()].
+coordinator_list({persistent_term, Key}) ->
+    {_Change, Coordinators} = persistent_term:get(Key),
+    Coordinators;
+coordinator_list(Coordinators) when is_list(Coordinators) ->
+    Coordinators.

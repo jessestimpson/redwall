@@ -104,46 +104,6 @@ registration(Worker, Term) ->
     after 1000 -> error(no_registration)
     end.
 
-%% The coordinated state is on a peace cluster of three servers.
-peace_test_() ->
-    {timeout, 60, fun on_peace/0}.
-
-on_peace() ->
-    {ok, _} = application:ensure_all_started(redwall),
-    Tag = erlang:unique_integer([positive]),
-    Ids = [{list_to_atom(lists:concat([redwall_cc, Tag, "_", N])), node()} || N <- [1, 2, 3]],
-    {ok, Ids, []} = peace:start_cluster(Ids, redwall_cstate:machine(), #{election_timeout_ms => 100, storage => {peace_storage_mem, #{}}}),
-    Options = (options(Ids))#{poll_ms => 50},
-    process_flag(trap_exit, true),
-    {ok, Worker} = redwall_worker:start_link(#{name => ?WORKER, coordinators => Ids, poll_ms => 50}),
-    {ok, A} = redwall_cluster_controller:start_link(Options),
-    {ok, B} = redwall_cluster_controller:start_link(Options),
-    try
-        #{epoch := 1} = await_epoch(1),
-        {ok, #{controller := {1, Leader}}} = redwall_cstate:read(Ids),
-        ?assert(lists:member(Leader, [A, B])),
-        [Other] = [A, B] -- [Leader],
-        ?assertMatch(#{role := leader}, redwall_cluster_controller:info(Leader)),
-        ?assertMatch(#{role := candidate}, redwall_cluster_controller:info(Other)),
-        {ok, Storage} = redwall_storage:start(#{coordinators => Ids, poll_ms => 5}),
-        Db = redwall:open(#{proxy => fun() -> hd(maps:get(proxies, redwall_worker:db_info(?WORKER))) end, storage => Storage}),
-        ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, a, 1) end),
-        %% The leader stops. The other candidate recruits the epoch 2.
-        exit(Leader, kill),
-        #{term := 2, epoch := 2} = await_epoch(2),
-        ?assertEqual(1, redwall:transactional(Db, fun(Tx) -> redwall:get(Tx, a) end)),
-        ok = redwall_storage:stop(Storage)
-    after
-        [unlink(Pid) || Pid <- [A, B, Worker]],
-        exit(A, kill),
-        exit(B, kill),
-        exit(Worker, kill),
-        process_flag(trap_exit, false),
-        flush(),
-        ok = application:stop(redwall),
-        ok = application:stop(peace)
-    end.
-
 %% ---------------------------------------------------------------------------
 %% Several workers of one node
 %% ---------------------------------------------------------------------------
@@ -755,7 +715,7 @@ status_min_workers_test_() ->
     end}.
 
 %% A cluster whose coordinated state is in a backend
-%% (`redwall_cstate_backend'), without a peace cluster and without a
+%% (`redwall_cstate_backend'), without a
 %% `redwall_cstate_local' process. The key `coordinators' of the
 %% configuration is `{backend, Module, Arg}'.
 backend_cluster_test_() ->
@@ -770,8 +730,12 @@ backend_cluster_test_() ->
         Worker = redwall_cluster:worker(main),
         try
             {ok, _} = application:ensure_all_started(redwall),
-            %% A coordinator is a server of peace.
+            %% The backend starts no coordinators.
             ?assertError({badarg, {coordinator, Coordinators}}, redwall:start_cluster(main, Config#{coordinator => #{id => {c1, node()}}})),
+            %% A list is not a value of `redwall_cstate:servers()'.
+            ?assertError({badarg, {coordinators, [{c1, _}]}}, redwall:start_cluster(main, Config#{coordinators => [{c1, node()}]})),
+            ?assertError({missing_option, {main, coordinators}}, redwall:start_cluster(main, #{coordinator => #{}})),
+            ?assertError({no_cluster, main}, redwall_cluster:servers(main)),
             {ok, _} = redwall:start_cluster(main, Config),
             ?assertEqual(Coordinators, redwall_cluster:servers(main)),
             #{epoch := 1} = await_epoch(Worker, 1),
@@ -1043,7 +1007,7 @@ stub_cstate(Config = #{test := Test}) ->
         {'$gen_call', From, read} ->
             case Config of
                 #{read := silent} -> ok;
-                #{read := Controller} -> gen_server:reply(From, {ok, (redwall_cstate:init([]))#{controller := Controller}})
+                #{read := Controller} -> gen_server:reply(From, {ok, (redwall_cstate:initial())#{controller := Controller}})
             end,
             stub_cstate(Config);
         {'$gen_call', From, {propose, Value}} ->

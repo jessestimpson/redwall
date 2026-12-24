@@ -34,6 +34,50 @@ jobs:
       - name: Unit tests
         run: make test
 
+  coordinators:
+    name: Coordinators in other systems
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: ${{ env.OTP_VERSION }}
+          rebar3-version: ${{ env.REBAR3_VERSION }}
+
+      # The image of the runner has the programs of PostgreSQL in
+      # /usr/lib/postgresql, where the tests find them.
+      - name: Unit tests of the applications in coordinators/
+        run: make coordinators
+
+  coordinators-erlfdb:
+    name: Coordinators in FoundationDB
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      FDB_VERSION: "7.3.62"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: ${{ env.OTP_VERSION }}
+          rebar3-version: ${{ env.REBAR3_VERSION }}
+
+      # The compilation of erlfdb needs the client. The tests start a server
+      # of their own with the program fdbserver.
+      - name: Install FoundationDB
+        run: |
+          for package in clients server; do
+            curl -fsSLO "https://github.com/apple/foundationdb/releases/download/${FDB_VERSION}/foundationdb-${package}_${FDB_VERSION}-1_amd64.deb"
+          done
+          sudo dpkg -i foundationdb-clients_*.deb
+          sudo dpkg -i foundationdb-server_*.deb
+
+      - name: Unit tests of redwall_erlfdb
+        run: make coordinators-erlfdb
+
   simulation:
     name: Deterministic simulation
     runs-on: ubuntu-latest

@@ -15,13 +15,12 @@
 %% The key `sessions' gives the worker the option `session' and the
 %% candidate of the worker the option `sessions'. See `redwall_session'.
 %%
-%% The key `coordinators' names the coordinated state of the cluster. The
-%% worker and the StorageServer get it as their option `coordinators'. A
-%% list of servers of peace is written to the `persistent_term' of
-%% `redwall_cluster:servers/1', with the coordinator of the cluster on this
-%% node first, and the worker and the StorageServer get that term. A read of the coordinated state then replaces the list after
-%% a change of the coordinators. Another value, for example
-%% `{local, Server}', is given to them unchanged.
+%% The key `coordinators' names the coordinated state of the cluster
+%% (`redwall_cstate:servers()'). The worker and the StorageServer get
+%% `redwall_cluster:servers/1' as their option `coordinators'. A backend
+%% with the callback `start_cluster/3' gives the child specifications of
+%% its processes on the node, for example of a coordinator. See
+%% `redwall_cstate_backend'.
 -module(redwall_sup).
 
 -behaviour(supervisor).
@@ -38,17 +37,25 @@ start_link() ->
 start_cluster(Name, Config) ->
     supervisor:start_child(?MODULE, cluster_child(Name, Config)).
 
-%% Stops the processes of the cluster `Name' on this node, and erases the
-%% `persistent_term' of its coordinators.
+%% Stops the processes of the cluster `Name' on this node, and calls the
+%% callback `stop_cluster/2' of the backend.
 stop_cluster(Name) ->
-    case supervisor:terminate_child(?MODULE, {cluster, Name}) of
-        ok ->
+    case cluster_config(Name) of
+        {ok, Config} ->
+            ok = supervisor:terminate_child(?MODULE, {cluster, Name}),
             ok = supervisor:delete_child(?MODULE, {cluster, Name}),
-            _ = persistent_term:erase(redwall_cluster:term_key(Name)),
-            ok;
-        {error, not_found} ->
+            stop_backend(Name, Config);
+        undefined ->
             {error, not_found}
     end.
+
+stop_backend(Name, #{coordinators := {backend, Module, Arg}}) ->
+    case redwall_cstate_backend:has_callback(Module, stop_cluster, 2) of
+        true -> Module:stop_cluster(Name, Arg);
+        false -> ok
+    end;
+stop_backend(_Name, _Config) ->
+    ok.
 
 %% The names of the clusters that run on this node, in order.
 clusters() ->
@@ -65,20 +72,17 @@ cluster_config(Name) ->
 
 init(top) ->
     {ok, {#{strategy => one_for_one}, []}};
-%% The coordinator is the first child, because the worker and the
-%% StorageServer of the node read the coordinated state.
+%% The processes of the backend are the first children, because the worker
+%% and the StorageServer of the node read the coordinated state.
 init({cluster, Name, Config}) ->
+    Backend = backend_children(Name, Config),
     Servers = servers(Name, Config),
-    Coordinator = coordinator_children(Config),
     Worker = worker_children(Name, Config, Servers),
     Storage = storage_children(Name, Config, Servers),
-    {ok, {#{strategy => one_for_one}, Coordinator ++ Worker ++ Storage}}.
+    {ok, {#{strategy => one_for_one}, Backend ++ Worker ++ Storage}}.
 
-%% A coordinator is a server of peace. A backend of the coordinated state
-%% (`redwall_cstate_backend') has none.
-cluster_child(_Name, #{coordinator := _Options, coordinators := Backend = {backend, _Module, _Arg}}) ->
-    error({badarg, {coordinator, Backend}});
 cluster_child(Name, Config) when is_atom(Name), is_map(Config) ->
+    ok = check_coordinators(Name, Config),
     #{
         id => {cluster, Name},
         start => {supervisor, start_link, [?MODULE, {cluster, Name, Config}]},
@@ -87,28 +91,37 @@ cluster_child(Name, Config) when is_atom(Name), is_map(Config) ->
 cluster_child(Name, _Config) ->
     error({badarg, {cluster, Name}}).
 
-coordinator_children(#{coordinator := Options}) ->
-    [#{id => redwall_coordinator, start => {redwall_coordinator, start_link, [Options]}}];
-coordinator_children(#{}) ->
+%% Raises an exception for a value of `coordinators' that is not of the
+%% type `redwall_cstate:servers()', and for the key `coordinator' without a
+%% backend that starts coordinators.
+check_coordinators(_Name, #{coordinators := Servers = {backend, Module, _Arg}} = Config) when is_atom(Module) ->
+    case is_map_key(coordinator, Config) andalso not redwall_cstate_backend:has_callback(Module, start_cluster, 3) of
+        true -> error({badarg, {coordinator, Servers}});
+        false -> ok
+    end;
+check_coordinators(_Name, #{coordinators := Servers = {local, _Server}, coordinator := _Options}) ->
+    error({badarg, {coordinator, Servers}});
+check_coordinators(_Name, #{coordinators := {local, _Server}}) ->
+    ok;
+check_coordinators(_Name, #{coordinators := Servers}) ->
+    error({badarg, {coordinators, Servers}});
+check_coordinators(Name, #{coordinator := _Options}) ->
+    error({missing_option, {Name, coordinators}});
+check_coordinators(_Name, _Config) ->
+    ok.
+
+backend_children(Name, Config = #{coordinators := {backend, Module, Arg}}) ->
+    case redwall_cstate_backend:has_callback(Module, start_cluster, 3) of
+        true -> Module:start_cluster(Name, Config, Arg);
+        false -> []
+    end;
+backend_children(_Name, _Config) ->
     [].
 
-%% The servers of the coordinated state, from the key `coordinators'. The
-%% coordinator of the cluster on this node is the first server of the
-%% list, also when the key `coordinators' does not have it. See "Servers of
-%% the coordinated state" in `docs/cluster.md'.
-servers(Name, Config = #{coordinators := Coordinators}) when is_list(Coordinators) ->
-    Key = redwall_cluster:term_key(Name),
-    ok = redwall_cstate:put_servers(Key, with_local(Config, Coordinators)),
-    {ok, {persistent_term, Key}};
-servers(_Name, #{coordinators := Servers}) ->
-    {ok, Servers};
+servers(Name, #{coordinators := Servers}) ->
+    {ok, redwall_cluster:servers(Name, Servers)};
 servers(_Name, #{}) ->
     undefined.
-
-with_local(#{coordinator := #{id := Id}}, Coordinators) ->
-    [Id | lists:delete(Id, Coordinators)];
-with_local(_Config, Coordinators) ->
-    Coordinators.
 
 worker_children(Name, Config = #{worker := Options}, Servers) ->
     WithSessions = with_sessions(Options, Config),

@@ -43,7 +43,7 @@ opts(Seed, Config) ->
         %% A step also has a limit of 100,000 events, which does not depend
         %% on the real time.
         step_timeout => 30000,
-        preload => [redwall, peace],
+        preload => [redwall, redwall_peace, peace],
         net => #{policy => #{drop_p => 0.001, delay_p => 0.2, max_delay => 5}}
     }.
 

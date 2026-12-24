@@ -44,11 +44,11 @@ clear() ->
     ok.
 
 init(_Args) ->
-    redwall_cstate:init([]).
+    redwall_cstate:initial().
 
-apply(Meta = #{index := Index}, Value, State0) ->
+apply(#{index := Index}, Value, State0) ->
     [{args, Args = #{tab := Tab}}] = ets:lookup(?MODULE, args),
-    {State, Reply} = redwall_cstate:apply(Meta, Value, without_cas(Value, State0, Args)),
+    {State, Reply} = redwall_cstate:transition(Value, without_cas(Value, State0, Args)),
     %% Every server applies the same values in the same order, so the
     %% state of an index is the same on every server. The row
     %% `{cstate_at, Index}' has the state of the first server that applied
