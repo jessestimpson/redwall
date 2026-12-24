@@ -1,12 +1,11 @@
 {application, redwall, [
-    {description, "The transaction system of FoundationDB, with peace in the role of the Coordinators"},
+    {description, "A transactional key-value store with the transaction system of FoundationDB"},
     {vsn, "0.1.0"},
     {registered, [redwall_sup]},
     {mod, {redwall_app, []}},
     {applications, [
         kernel,
-        stdlib,
-        peace
+        stdlib
     ]},
     {env, []},
     {modules, []},

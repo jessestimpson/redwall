@@ -49,9 +49,10 @@
 %%
 %% <ul>
 %% <li>A majority of the coordinators runs on the other nodes. A
-%%   coordinated state without coordinators, which is a backend
-%%   (`redwall_cstate_backend') or a `redwall_cstate_local' process, does
-%%   not have this condition. The `majority' of the result is then 0.</li>
+%%   coordinated state without coordinators, which is a backend without
+%%   the callback `coordinator_list/1' (`redwall_cstate_backend') or a
+%%   `redwall_cstate_local' process, does not have this condition. The
+%%   `majority' of the result is then 0.</li>
 %% <li>At least `min_workers' registered workers are on the other nodes,
 %%   so that a ClusterController can recruit the next epoch.</li>
 %% </ul>
@@ -86,8 +87,9 @@
 %%   `redwall_cstate:forget_storage/3' removes the node.</li>
 %% <li>The function assumes that every node with a registered worker has a
 %%   candidate for the ClusterController.</li>
-%% <li>The function does not examine the fault tolerance of a backend. If
-%%   the system of the backend runs on a node of the cluster,
+%% <li>The function does not examine the fault tolerance of a backend
+%%   without the callback `coordinator_list/1'. If the system of that
+%%   backend runs on a node of the cluster,
 %%   `safe_to_stop' can have that node although its stop ends the
 %%   coordinated state. The same holds for the node of a
 %%   `redwall_cstate_local' process.</li>
@@ -303,18 +305,14 @@ servers(#{cluster := Cluster}) ->
 servers(#{}) ->
     redwall_cluster:servers(redwall_cluster:default()).
 
-%% The coordinators of the list of the coordinated state, or the servers
-%% of the option before `redwall_coordinator:form/1' has written a list.
-%% A `redwall_cstate_local' process and a backend
-%% (`redwall_cstate_backend') are no coordinators.
+%% The coordinators of the list of the coordinated state, or the
+%% coordinators that the backend names if the coordinated state has no
+%% list. A `redwall_cstate_local' process and a backend without the
+%% callback `coordinator_list/1' have no coordinators.
 coordinator_list(_Servers, #{coordinators := {Change, Coordinators}}) when Change > 0 ->
     Coordinators;
 coordinator_list(Servers, _CState) ->
-    case redwall_cstate:server_list(Servers) of
-        {local, _Server} -> [];
-        {backend, _Module, _Arg} -> [];
-        Coordinators -> Coordinators
-    end.
+    redwall_cstate:coordinator_list(Servers).
 
 %% The number of coordinators that must run. Without coordinators the
 %% number is 0, so that the coordinators do not limit the availability.

@@ -81,7 +81,7 @@ worker(Tab, CState, Mode, Class, Candidate) ->
     %% learn a change.
     Coordinators =
         case {Mode, CState} of
-            {fixed_coordinators, {peace, _Tab, Ids}} -> Ids;
+            {fixed_coordinators, {peace, _Tab, Ids}} -> redwall_peace:coordinators(Ids);
             _ -> coordinators(CState)
         end,
     Options0 = #{name => worker_name(), coordinators => Coordinators, class => Class, roles => Roles, poll_ms => 200, cstate_timeout_ms => 500},
@@ -1293,7 +1293,7 @@ range_options(Tab, {redwall_database, Servers}, ReadVersion, {Begin, End}, Found
 %% each simulated node reads until the node writes a term of its own. See
 %% "Runs with changes of the coordinators" in `redwall_dst'.
 coordinators({local, Pid}) -> {local, Pid};
-coordinators({peace, _Tab, _Ids}) -> {persistent_term, term_key()}.
+coordinators({peace, _Tab, _Ids}) -> {backend, redwall_peace, {persistent_term, term_key()}}.
 
 %% The key of the `persistent_term' of the list of the coordinators.
 term_key() -> {redwall_dst, coordinators}.
@@ -1310,8 +1310,8 @@ coordinator_node(I) -> list_to_atom("coordinator_" ++ integer_to_list(I)).
 %% Starts the coordinator `Id' on the node of the caller, and waits. The
 %% server is linked to this process, so a kill of this process stops the
 %% server. The configuration is the configuration of
-%% `redwall_coordinator', with the machine of the simulation in the
-%% place of `redwall_cstate'. The coordinator keeps its data in the
+%% `redwall_peace', with the machine of the simulation in the
+%% place of `redwall_peace_machine'. The coordinator keeps its data in the
 %% directory `Dir', on the simulated disk of eta, so a killed coordinator
 %% starts again with its data. The snapshot interval of 8 values and the
 %% chunk of 64 bytes make a coordinator write a checkpoint in several
@@ -1323,7 +1323,7 @@ coordinator(Id, Dir, Mode) ->
             unsynced_coordinators -> #{checkpoint_chunk_bytes => 64, io => redwall_dst_nosync_io};
             _ -> #{checkpoint_chunk_bytes => 64}
         end,
-    {ok, Config0} = redwall_coordinator:config(#{
+    {ok, Config0} = redwall_peace:config(#{
         id => Id,
         dir => Dir,
         wal => Wal,
@@ -1348,7 +1348,7 @@ coordinator(Id, Dir, Mode) ->
 %% of the cluster before that, because `peace:form_cluster/3' needs an
 %% answer from every server.
 form_cluster(Tab, Ids) ->
-    case redwall_coordinator:form(Ids, 500) of
+    case redwall_peace:form(Ids, 500) of
         ok ->
             true = ets:insert(Tab, {cluster_formed, true}),
             ok;
@@ -1380,12 +1380,12 @@ change_coordinators(Tab, New, Old, Mode) ->
     Result =
         case Mode of
             no_list_write ->
-                case peace:change_members(redwall_cstate:server_list(Servers), New, majority, 500) of
+                case peace:change_members(redwall_cstate:coordinator_list(Servers), New, majority, 500) of
                     {ok, ok, _ChangeLeader} -> ok;
                     Error -> Error
                 end;
             _ ->
-                redwall_coordinator:change(Servers, New, 500)
+                redwall_peace:change(Servers, New, 500)
         end,
     case Result of
         ok ->
@@ -1436,12 +1436,12 @@ replace_coordinator(Tab, Id, Mode) ->
     Result =
         case Mode of
             no_apply_wait ->
-                case peace:replace_member(redwall_cstate:server_list(Servers), Id, 500) of
+                case peace:replace_member(redwall_cstate:coordinator_list(Servers), Id, 500) of
                     {ok, ok, _ReplaceLeader} -> ok;
                     Error -> Error
                 end;
             _ ->
-                redwall_coordinator:replace(Servers, Id, 500)
+                redwall_peace:replace(Servers, Id, 500)
         end,
     case Result of
         ok ->

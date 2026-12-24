@@ -9,7 +9,7 @@
 %% and a second node that the test starts with `peer'. The test starts
 %% Erlang distribution with a short name, which needs `epmd'.
 %%
-%% The node of the test has the peace cluster, the Sequencer, the
+%% The node of the test has the process of the coordinated state, the Sequencer, the
 %% LogServers, the Proxy and one StorageServer. The second node has a
 %% second StorageServer.
 two_nodes_test_() ->
@@ -18,14 +18,11 @@ two_nodes_test_() ->
 two_nodes() ->
     ok = distribute(),
     {ok, _} = application:ensure_all_started(redwall),
-    Tag = erlang:unique_integer([positive]),
-    Ids = [{list_to_atom(lists:concat([redwall_n, Tag, "_", N])), node()} || N <- [1, 2, 3]],
-    Opts = #{election_timeout_ms => 100, storage => {peace_storage_mem, #{}}},
-    {ok, Ids, []} = peace:start_cluster(Ids, redwall_cstate:machine(), Opts),
-    ok = await_read(Ids, 50),
-    Options = #{coordinators => Ids, logs => 3, replication => 2, lock_timeout_ms => 200, versions_per_second => 0},
+    {ok, CState} = redwall_cstate_local:start(#{}),
+    Servers = {local, CState},
+    Options = #{coordinators => Servers, logs => 3, replication => 2, lock_timeout_ms => 200, versions_per_second => 0},
     {ok, Proxy} = redwall_epoch:start(Options),
-    {ok, First} = redwall_storage:start(#{coordinators => Ids, poll_ms => 5}),
+    {ok, First} = redwall_storage:start(#{coordinators => Servers, poll_ms => 5}),
     %% The test controls the second node through its standard input and
     %% output. The processes of the two nodes use Erlang distribution.
     Args = ["-setcookie", atom_to_list(erlang:get_cookie()), "-kernel", "logger_level", "none", "-pa" | [Path || Path <- code:get_path(), filelib:is_dir(Path)]],
@@ -35,7 +32,7 @@ two_nodes() ->
         {ok, _} = peer:call(Peer, application, ensure_all_started, [redwall]),
         %% The StorageServer of the second node finds the LogServers of
         %% the first node in the coordinated state.
-        {ok, Second} = peer:call(Peer, redwall_storage, start, [#{coordinators => Ids, poll_ms => 5}]),
+        {ok, Second} = peer:call(Peer, redwall_storage, start, [#{coordinators => Servers, poll_ms => 5}]),
         ?assertEqual(Node, node(Second)),
         Both = redwall:open(#{proxy => Proxy, storage => [First, Second]}),
         Remote = redwall:open(#{proxy => Proxy, storage => Second}),
@@ -68,11 +65,11 @@ two_nodes() ->
     after
         catch peer:stop(Peer),
         ok = application:stop(redwall),
-        ok = application:stop(peace),
+        ok = redwall_cstate_local:stop(CState),
         _ = net_kernel:stop()
     end.
 
-%% The node of the test has the peace cluster, a worker of the class
+%% The node of the test has the process of the coordinated state, a worker of the class
 %% `stateless' and a candidate for the ClusterController. The second node
 %% has a worker of the class `log' and a second candidate.
 controller_test_() ->
@@ -81,19 +78,17 @@ controller_test_() ->
 controller() ->
     ok = distribute(),
     {ok, _} = application:ensure_all_started(redwall),
-    Tag = erlang:unique_integer([positive]),
-    Ids = [{list_to_atom(lists:concat([redwall_m, Tag, "_", N])), node()} || N <- [1, 2, 3]],
-    {ok, Ids, []} = peace:start_cluster(Ids, redwall_cstate:machine(), #{election_timeout_ms => 100, storage => {peace_storage_mem, #{}}}),
-    ok = await_read(Ids, 50),
+    {ok, CState} = redwall_cstate_local:start(#{}),
+    Servers = {local, CState},
     Args = ["-setcookie", atom_to_list(erlang:get_cookie()), "-kernel", "logger_level", "none", "-pa" | [Path || Path <- code:get_path(), filelib:is_dir(Path)]],
     {ok, Peer, Node} = peer:start_link(#{name => peer:random_name(), connection => standard_io, args => Args}),
     true = net_kernel:connect_node(Node),
-    Options = #{coordinators => Ids, poll_ms => 50, retry_ms => 20, min_workers => 2, proxy => #{lock_timeout_ms => 200, versions_per_second => 0}},
-    {ok, Worker} = redwall_worker:start(#{name => ?WORKER, coordinators => Ids, class => stateless, poll_ms => 50}),
+    Options = #{coordinators => Servers, poll_ms => 50, retry_ms => 20, min_workers => 2, proxy => #{lock_timeout_ms => 200, versions_per_second => 0}},
+    {ok, Worker} = redwall_worker:start(#{name => ?WORKER, coordinators => Servers, class => stateless, poll_ms => 50}),
     {ok, A} = redwall_cluster_controller:start(Options),
     try
         {ok, _} = peer:call(Peer, application, ensure_all_started, [redwall]),
-        {ok, _} = peer:call(Peer, redwall_worker, start, [#{name => ?WORKER, coordinators => Ids, class => log, poll_ms => 50}]),
+        {ok, _} = peer:call(Peer, redwall_worker, start, [#{name => ?WORKER, coordinators => Servers, class => log, poll_ms => 50}]),
         %% The candidate of the first node is the leader. It recruits
         %% with the workers of both nodes. The Sequencer and the Proxy
         %% are on the first node. The leader has 2 workers, so the epoch
@@ -102,10 +97,10 @@ controller() ->
         ?assertMatch(#{role := leader, term := 1, workers := [_, _]}, redwall_cluster_controller:info(A)),
         Info1 = #{proxies := [Proxy1]} = redwall_worker:db_info(?WORKER),
         ?assertEqual(node(), node(Proxy1)),
-        ?assertEqual(lists:sort([Node, node()]), lists:sort([node(Pid) || Pid <- log_pids(Ids)])),
+        ?assertEqual(lists:sort([Node, node()]), lists:sort([node(Pid) || Pid <- log_pids(Servers)])),
         %% The worker of the second node has the same information.
         ok = await(fun() -> peer:call(Peer, redwall_worker, db_info, [?WORKER]) =:= Info1 end, 100),
-        {ok, Storage} = redwall_storage:start(#{coordinators => Ids, poll_ms => 5}),
+        {ok, Storage} = redwall_storage:start(#{coordinators => Servers, poll_ms => 5}),
         Db = redwall:open(#{proxy => fun() -> hd(maps:get(proxies, redwall_worker:db_info(?WORKER))) end, storage => Storage}),
         ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, a, 1) end),
         %% A candidate on the second node watches the leader.
@@ -121,7 +116,7 @@ controller() ->
         ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, b, 2) end),
         ?assertEqual({1, 2}, redwall:transactional(Db, fun(Tx) -> {redwall:get(Tx, a), redwall:get(Tx, b)} end)),
         %% A LogServer stops. The leader recruits the epoch 3.
-        exit(hd(log_pids(Ids)), kill),
+        exit(hd(log_pids(Servers)), kill),
         ok = await(fun() -> epoch(redwall_worker:db_info(?WORKER)) =:= 3 end, 300),
         ?assertEqual({1, 2}, redwall:transactional(Db, fun(Tx) -> {redwall:get(Tx, a), redwall:get(Tx, b)} end)),
         %% The second node stops, with the leader and a LogServer. A
@@ -142,14 +137,14 @@ controller() ->
         exit(A, kill),
         exit(Worker, kill),
         ok = application:stop(redwall),
-        ok = application:stop(peace),
+        ok = redwall_cstate_local:stop(CState),
         _ = net_kernel:stop()
     end.
 
 %% The processes of the LogServers of the current epoch, from the
 %% coordinated state.
-log_pids(Ids) ->
-    {ok, #{current := #{logs := Logs}}} = redwall_cstate:read(Ids),
+log_pids(Servers) ->
+    {ok, #{current := #{logs := Logs}}} = redwall_cstate:read(Servers),
     [Pid || {_Id, Pid} <- Logs].
 
 epoch(#{epoch := Epoch, proxies := [_]}) -> Epoch;
@@ -173,15 +168,4 @@ distribute() ->
     case net_kernel:start(Name, #{name_domain => shortnames}) of
         {ok, _} -> ok;
         {error, {already_started, _}} -> ok
-    end.
-
-await_read(_Ids, 0) ->
-    error(no_leader);
-await_read(Ids, N) ->
-    case redwall_cstate:read(Ids, 1000) of
-        {ok, _State} ->
-            ok;
-        _ ->
-            timer:sleep(100),
-            await_read(Ids, N - 1)
     end.

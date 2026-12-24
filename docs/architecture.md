@@ -7,7 +7,7 @@ redwall keeps this design.
 
 | Role in the paper | Function | In redwall |
 |---|---|---|
-| Coordinators | Store the coordinated state | A peace cluster that runs [redwall_cstate](../src/redwall_cstate.erl) |
+| Coordinators | Store the coordinated state | The rules of [redwall_cstate](../src/redwall_cstate.erl) in a consensus system, with [redwall_peace](../coordinators/redwall_peace/src/redwall_peace.erl), [redwall_postgres](../coordinators/redwall_postgres/src/redwall_postgres.erl), [redwall_erlfdb](../coordinators/redwall_erlfdb/src/redwall_erlfdb.erl) or [redwall_ra](../coordinators/redwall_ra/src/redwall_ra.erl) |
 | ClusterController | Monitors the roles and recruits the Sequencer | [redwall_cluster_controller](../src/redwall_cluster_controller.erl) and [redwall_worker](../src/redwall_worker.erl). Not modelled |
 | Sequencer | Assigns read versions and commit versions, and performs the recovery | A role of the process of an epoch, [redwall_epoch](../src/redwall_epoch.erl), with the rules in [redwall_sequencer](../src/redwall_sequencer.erl) and [redwall_recovery](../src/redwall_recovery.erl). The recovery, the recovery transaction and the versions are modelled in [formal/Recovery.tla](../formal/Recovery.tla) |
 | Proxy | Gives read versions to clients and commits transactions | A role of the process of an epoch, [redwall_epoch](../src/redwall_epoch.erl). The commit to the LogServers and the read version are modelled |
@@ -65,7 +65,8 @@ Sequencers recover at the same time, at most one of them writes.
 
 - FoundationDB stores the coordinated state with Active Disk Paxos on the
   Coordinators (paper, section 2.5). redwall stores the coordinated state
-  in the replicated log of a peace cluster. This part is not in the paper.
+  in the replicated log of a peace cluster or of a ra cluster, in a
+  row of a PostgreSQL database, or in a key of a FoundationDB database. This part is not in the paper.
 - The coordinated state of redwall records an owner for the recovery
   count, so that a lock or a write that is proposed a second time after a
   timeout has no second effect. This part is not in the paper.

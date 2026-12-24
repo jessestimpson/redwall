@@ -29,7 +29,7 @@ documents state where redwall departs from the two sources.
 
 | Path | Contents |
 |---|---|
-| [src/redwall_cstate.erl](../src/redwall_cstate.erl) | The coordinated state: a `peace_machine` and its client |
+| [src/redwall_cstate.erl](../src/redwall_cstate.erl) | The coordinated state: the rules of its values, and the client |
 | [src/redwall_log.erl](../src/redwall_log.erl) | The LogServer |
 | [src/redwall_recovery.erl](../src/redwall_recovery.erl) | The recovery |
 | [src/redwall_sequencer.erl](../src/redwall_sequencer.erl) | The rules of the Sequencer for the versions, as functions |
@@ -52,19 +52,22 @@ documents state where redwall departs from the two sources.
 | [src/redwall_tuple.erl](../src/redwall_tuple.erl), [src/redwall_float.erl](../src/redwall_float.erl) | The tuple layer, derived from `erlfdb_tuple` and `erlfdb_float` of erlfdb 1.2.3 |
 | [src/redwall_cluster_controller.erl](../src/redwall_cluster_controller.erl) | The ClusterController: the election, the workers and the recruitment |
 | [src/redwall_worker.erl](../src/redwall_worker.erl) | The worker of one node, which starts roles for the ClusterController |
-| [src/redwall_coordinator.erl](../src/redwall_coordinator.erl) | A coordinator: a server of the peace cluster with the coordinated state on a disk |
 | [src/redwall_cstate_local.erl](../src/redwall_cstate_local.erl) | The coordinated state in one process, for tests and for the simulation |
-| [src/redwall_cstate_backend.erl](../src/redwall_cstate_backend.erl) | The behaviour of a module that keeps the coordinated state in a system other than peace |
+| [src/redwall_cstate_backend.erl](../src/redwall_cstate_backend.erl) | The behaviour of a module that keeps the coordinated state in another system |
+| [coordinators/redwall_erlfdb](../coordinators/redwall_erlfdb) | The application `redwall_erlfdb`: the coordinated state in a FoundationDB database, with its own dependencies and tests |
+| [coordinators/redwall_peace](../coordinators/redwall_peace) | The application `redwall_peace`: the coordinated state in a peace cluster, the coordinators and their change, with its own dependencies and tests |
+| [coordinators/redwall_postgres](../coordinators/redwall_postgres) | The application `redwall_postgres`: the coordinated state in a PostgreSQL database, with its own dependencies and tests |
+| [coordinators/redwall_ra](../coordinators/redwall_ra) | The application `redwall_ra`: the coordinated state in a ra cluster, with its own dependencies and tests |
 | [include/redwall_eta.hrl](../include/redwall_eta.hrl) | The header that puts a module under the parse transform of eta in the `dst` profile |
 | [dst/redwall_dst.erl](../dst/redwall_dst.erl) | The eta harness: the workload and the invariants |
 | [dst/redwall_dst_client.erl](../dst/redwall_dst_client.erl) | The processes that perform the operations of the simulation |
 | [dst/redwall_dst_tests.erl](../dst/redwall_dst_tests.erl) | The simulation suite |
 | [dst/redwall_dst_machine.erl](../dst/redwall_dst_machine.erl) | The machine of the peace cluster of a simulation run |
 | [dst/redwall_dst_nosync_io.erl](../dst/redwall_dst_nosync_io.erl) | A planted defect: file operations of a coordinator that never sync |
-| [test/redwall_coordinator_tests.erl](../test/redwall_coordinator_tests.erl) | Tests for `redwall_coordinator`: the options, and the coordinated state after the stop of one coordinator and of every coordinator |
+| [redwall_peace_tests.erl](../coordinators/redwall_peace/test/redwall_peace_tests.erl), [redwall_peace_status_tests.erl](../coordinators/redwall_peace/test/redwall_peace_status_tests.erl) | Tests for `redwall_peace`, and for `redwall_status` with its coordinators: the options, and the coordinated state after the stop of one coordinator and of every coordinator |
 | [bench/redwall_bench.erl](../bench/redwall_bench.erl), [bench/run.sh](../bench/run.sh) | The benchmark of a cluster on one computer |
 | [dst/run.sh](../dst/run.sh) | Runs each test of the simulation, of the Porcupine suite or of the trace validation in a node of its own |
-| [src/redwall_app.erl](../src/redwall_app.erl), [src/redwall_sup.erl](../src/redwall_sup.erl) | The application and its supervisors. `redwall:start_cluster/2` adds a supervisor for a cluster, whose children are the coordinator, the worker and the StorageServer of the cluster on the node, if the configuration has the keys `coordinator`, `worker` and `storage` |
+| [src/redwall_app.erl](../src/redwall_app.erl), [src/redwall_sup.erl](../src/redwall_sup.erl) | The application and its supervisors. `redwall:start_cluster/2` adds a supervisor for a cluster, whose children are the processes of the backend, the worker and the StorageServer of the cluster on the node, if the configuration has the keys `coordinator`, `worker` and `storage` |
 | [test/redwall_cstate_tests.erl](../test/redwall_cstate_tests.erl) | Tests for `redwall_cstate` |
 | [test/redwall_cluster_controller_tests.erl](../test/redwall_cluster_controller_tests.erl) | Tests for `redwall_cluster_controller` and `redwall_worker` |
 | [test/redwall_log_tests.erl](../test/redwall_log_tests.erl) | Tests for `redwall_log` |

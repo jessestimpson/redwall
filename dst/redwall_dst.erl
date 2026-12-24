@@ -45,7 +45,7 @@
 %%   the values with `redwall_cstate' and records the state of the
 %%   highest index that a server has applied. The harness reads that
 %%   state for the invariants.</li>
-%% <li>Each server has the configuration of `redwall_coordinator': it
+%% <li>Each server has the configuration of `redwall_peace': it
 %%   keeps its data in the write-ahead log of peace, on the simulated
 %%   disk of eta (`disk => true' of the run).</li>
 %% <li>`{kill_coordinator, R}' kills the node of one server that runs, or
@@ -68,7 +68,7 @@
 %%   of the VM, which a simulated node reads until the node writes a term
 %%   of its own. A read of the coordinated state writes the list of the
 %%   state to the term of the node.</li>
-%% <li>The process that forms the cluster calls `redwall_coordinator:form/2',
+%% <li>The process that forms the cluster calls `redwall_peace:form/2',
 %%   which also writes the list of the coordinators to the coordinated
 %%   state.</li>
 %% </ul>
@@ -83,7 +83,7 @@
 %% <ul>
 %% <li>A change, for an even `R'. The harness starts a new coordinator
 %%   `redwall_coordinator_K' on a new node `coordinator_K', and a process
-%%   on the node `clients' that calls `redwall_coordinator:change/3' with
+%%   on the node `clients' that calls `redwall_peace:change/3' with
 %%   a list in which the new coordinator takes the place of one member.
 %%   The removed coordinator keeps running until a `kill_coordinator'
 %%   operation kills it. A `recover' operation does not start it
@@ -91,7 +91,7 @@
 %% <li>A replacement, for an odd `R'. The harness kills the node of a
 %%   member that runs and starts the member again in an empty directory.
 %%   A process on the node `clients' then calls
-%%   `redwall_coordinator:replace/3'.</li>
+%%   `redwall_peace:replace/3'.</li>
 %% </ul>
 %%
 %% A change does nothing while the term of a worker node that runs has
@@ -1044,11 +1044,16 @@ describe_op(heal) ->
     <<"Heal all partitions">>.
 
 check_peace_dst() ->
-    Options = proplists:get_value(options, peace_server:module_info(compile), []),
-    case lists:member({d, 'DST'}, Options) of
-        true -> ok;
-        false -> error({peace_compiled_without_dst, code:which(peace_server)})
-    end.
+    lists:foreach(
+        fun(Module) ->
+            Options = proplists:get_value(options, Module:module_info(compile), []),
+            case lists:member({d, 'DST'}, Options) of
+                true -> ok;
+                false -> error({compiled_without_dst, code:which(Module)})
+            end
+        end,
+        [peace_server, redwall_peace]
+    ).
 
 init(Seed, Config) ->
     Mode = maps:get(mode, Config, correct),
@@ -2336,7 +2341,7 @@ second_final(#{tab := Tab}) ->
     end.
 
 %% Whether the term of each worker node that runs has the list `Members'.
-%% See "Change of the coordinators" in `redwall_coordinator': an operator
+%% See "Change of the coordinators" in `redwall_peace': an operator
 %% waits until every node has learned the list before the next change.
 workers_learned(Tab, Members) ->
     Key = redwall_dst_client:term_key(),

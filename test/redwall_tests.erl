@@ -2,7 +2,8 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
-%% Each test runs on a new peace cluster of three servers on one node, with
+%% Each test has a new `redwall_cstate_local' process as the coordinated
+%% state, with
 %% one epoch, 3 LogServers, a replication degree of 2, one Proxy and one
 %% StorageServer.
 client_test_() ->
@@ -38,30 +39,17 @@ client_test_() ->
 
 setup() ->
     {ok, _} = application:ensure_all_started(redwall),
-    Tag = erlang:unique_integer([positive]),
-    Ids = [{list_to_atom(lists:concat([redwall_c, Tag, "_", N])), node()} || N <- [1, 2, 3]],
-    Opts = #{election_timeout_ms => 100, storage => {peace_storage_mem, #{}}},
-    {ok, Ids, []} = peace:start_cluster(Ids, redwall_cstate:machine(), Opts),
-    {ok, #{count := 0}} = await_read(Ids, 50),
-    Options = #{coordinators => Ids, logs => 3, replication => 2, lock_timeout_ms => 200, versions_per_second => 0},
+    {ok, CState} = redwall_cstate_local:start(#{}),
+    true = register(redwall_tests_cstate, CState),
+    Servers = {local, CState},
+    Options = #{coordinators => Servers, logs => 3, replication => 2, lock_timeout_ms => 200, versions_per_second => 0},
     {ok, Proxy} = redwall_epoch:start(Options),
-    {ok, Storage} = redwall_storage:start(#{coordinators => Ids, poll_ms => 5, mvcc_window => 20}),
+    {ok, Storage} = redwall_storage:start(#{coordinators => Servers, poll_ms => 5, mvcc_window => 20}),
     redwall:open(#{proxy => Proxy, storage => Storage}).
 
 cleanup(_Db) ->
     ok = application:stop(redwall),
-    ok = application:stop(peace).
-
-await_read(_Ids, 0) ->
-    error(no_leader);
-await_read(Ids, N) ->
-    case redwall_cstate:read(Ids, 1000) of
-        {ok, State} ->
-            {ok, State};
-        _ ->
-            timer:sleep(100),
-            await_read(Ids, N - 1)
-    end.
+    ok = redwall_cstate_local:stop(redwall_tests_cstate).
 
 %% `select/4' evaluates a match spec on a key range. The result is the
 %% result of `ets:match_spec_run/2' on the result of `get_range/3', for a

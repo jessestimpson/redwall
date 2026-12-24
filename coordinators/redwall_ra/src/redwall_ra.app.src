@@ -1,0 +1,15 @@
+{application, redwall_ra, [
+    {description, "The coordinated state of redwall in a ra cluster"},
+    {vsn, "0.1.0"},
+    {registered, []},
+    {applications, [
+        kernel,
+        stdlib,
+        ra,
+        redwall
+    ]},
+    {env, []},
+    {modules, []},
+    {licenses, ["Apache-2.0"]},
+    {links, []}
+]}.

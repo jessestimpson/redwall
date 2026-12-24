@@ -1,0 +1,15 @@
+{application, redwall_peace, [
+    {description, "The coordinated state of redwall in a peace cluster"},
+    {vsn, "0.1.0"},
+    {registered, []},
+    {applications, [
+        kernel,
+        stdlib,
+        peace,
+        redwall
+    ]},
+    {env, []},
+    {modules, []},
+    {licenses, ["Apache-2.0"]},
+    {links, []}
+]}.

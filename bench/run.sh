@@ -14,7 +14,7 @@ cd "$(dirname "$0")/.."
 seconds=${1:-3}
 build=_build/bench
 rebar3 as bench compile >/dev/null
-paths="-pa $PWD/$build/lib/redwall/ebin -pa $PWD/$build/lib/redwall/bench"
+paths="-pa $PWD/$build/lib/redwall/ebin -pa $PWD/$build/lib/redwall/bench -pa $PWD/$build/lib/redwall_peace/ebin"
 if [ -d "$build/checkouts/peace" ]; then
     paths="$paths -pa $PWD/$build/checkouts/peace/ebin"
 else

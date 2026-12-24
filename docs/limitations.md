@@ -131,7 +131,7 @@
   process of FoundationDB waits for a change with one request.
 - The application starts the coordinator of a node, and does not form
   the peace cluster. A caller forms it once with
-  `redwall_coordinator:form/1`.
+  `redwall_peace:form/1`.
 - A change of the coordinators needs a new list with a coordinator of
   the present list. To replace every coordinator, an operator makes
   several changes.
@@ -152,7 +152,7 @@
   StorageServer of the node stop and start with it.
 - The application starts without a cluster. An application that embeds
   redwall calls `redwall:start_cluster/2` after each start of redwall.
-- `redwall_coordinator:change/2` and `redwall_coordinator:replace/2`
+- `redwall_peace:change/2` and `redwall_peace:replace/2`
   wait until every coordinator of the list has applied the
   configuration. A coordinator that does not run blocks the wait, and
   the result is then `{error, {not_applied, Coordinators}}`.
@@ -162,15 +162,26 @@
 - The simulation changes and replaces coordinators one at a time, in a
   peace cluster of 3 servers. No simulation test changes the number of
   coordinators.
-- A backend of the coordinated state (`redwall_cstate_backend`) has no
-  coordinators: `redwall_coordinator` and the change of the
-  coordinators do not work with it. redwall contains no backend for a
-  system other than peace, and no check covers a backend of another
-  application.
+- The simulation covers one backend of the coordinated state for another
+  system, `redwall_peace`. Only unit tests cover `redwall_erlfdb`,
+  `redwall_postgres` and `redwall_ra`. No check covers a backend of another application.
+- `redwall_postgres` needs a PostgreSQL server that does not lose an
+  acknowledged commit, and has one connection for each cluster on a node.
+  See "Coordinated state in PostgreSQL" in [cluster.md](cluster.md).
+- `redwall_erlfdb` keeps the coordinated state in one value, which has at
+  most 100,000 bytes. See "Coordinated state in FoundationDB" in
+  [cluster.md](cluster.md).
+- After the loss of every node, a cluster whose nodes return with new
+  names has no epoch. The reset needs an answer of the node of each lost
+  LogServer. See "Loss of every node" in [cluster.md](cluster.md).
+- `redwall_ra` has no function that changes its coordinators, and its
+  machine has one version. See "Coordinated state in ra" in
+  [cluster.md](cluster.md).
 - `redwall_status:status/1` does not examine the fault tolerance of the
-  system of a backend. If that system runs on a node of the cluster,
-  `safe_to_stop` can have that node although its stop ends the
-  coordinated state.
+  system of a backend without the callback `coordinator_list/1`. If that
+  system runs on a node of the cluster, `safe_to_stop` can have that node
+  although its stop ends the coordinated state. `redwall_peace` and
+  `redwall_ra` have the callback.
 - The coordinators of two clusters on one node are two servers of peace
   with two ids. The clusters share no coordinator.
 - The simulation runs two clusters on the same nodes only with

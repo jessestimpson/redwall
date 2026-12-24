@@ -431,21 +431,25 @@
 %% @doc Starts the processes of the cluster `Name' on this node, with the
 %% configuration `Config' (`redwall_cluster:config()'). The redwall
 %% application must run. The keys of `Config' are in "Start" in
-%% `docs/cluster.md'. A list in the key `coordinators' is written to the
-%% `persistent_term' of `redwall_cluster:term_key(Name)'.
+%% `docs/cluster.md'. The key `coordinators' has a value of the type
+%% `redwall_cstate:servers()', for example the result of
+%% `redwall_peace:coordinators/1'.
 %%
 %% The result is `{ok, Pid}' with the supervisor of the cluster,
 %% `{error, {already_started, Pid}}' if the cluster runs, or
 %% `{error, Reason}' if a process of the cluster does not start. The call
 %% raises `{badarg, {cluster, Name}}' if `Name' is not an atom or `Config'
-%% is not a map.
+%% is not a map, `{badarg, {coordinators, Value}}' if the key
+%% `coordinators' has another value, and `{badarg, {coordinator, Servers}}'
+%% if `Config' has the key `coordinator' and the backend starts no
+%% coordinators.
 -spec start_cluster(redwall_cluster:name(), redwall_cluster:config()) ->
     {ok, pid()} | {error, term()}.
 start_cluster(Name, Config) ->
     redwall_sup:start_cluster(Name, Config).
 
-%% @doc Stops the processes of the cluster `Name' on this node, and erases
-%% the `persistent_term' of its coordinators. The roles that the worker of
+%% @doc Stops the processes of the cluster `Name' on this node, with its
+%% coordinator. The roles that the worker of
 %% the cluster started on this node for an epoch do not stop. The result
 %% is `{error, not_found}' if the cluster does not run.
 -spec stop_cluster(redwall_cluster:name()) -> ok | {error, not_found}.

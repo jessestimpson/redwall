@@ -1,12 +1,11 @@
-%% @doc The coordinated state in one process, without peace.
+%% @doc The coordinated state in one process, without a consensus system.
 %%
 %% This module is for tests and for the simulation. The process applies the
 %% values of {@link redwall_cstate} to a state, one at a time. This is the
 %% register with atomic operations of `formal/Recovery.tla'.
 %%
-%% The functions of `redwall_cstate' accept `{local, Server}' in the place
-%% of the servers of a peace cluster, where `Server' is this process. The
-%% module has the behaviour `redwall_cstate_backend', so
+%% The functions of `redwall_cstate' accept `{local, Server}' as the servers
+%% of the coordinated state, where `Server' is this process. The module has the behaviour `redwall_cstate_backend', so
 %% `{backend, redwall_cstate_local, Server}' selects the same process.
 %%
 %% The coordinated state of this process is lost when the process stops.

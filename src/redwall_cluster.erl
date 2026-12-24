@@ -19,25 +19,28 @@
 %% <tr><th>Item</th><th>Name for the cluster `Name'</th></tr>
 %% <tr><td>Worker, and its ETS table</td><td>`redwall_worker_Name' (`worker/1')</td></tr>
 %% <tr><td>StorageServer</td><td>`redwall_storage_Name' (`storage/1')</td></tr>
-%% <tr><td>Servers of the coordinated state</td><td>`{persistent_term, {redwall, coordinators, Name}}' (`servers/1', `term_key/1')</td></tr>
 %% </table>
 %%
-%% The coordinator of a cluster on a node has the `id' of its
-%% configuration. Two clusters need two ids.
+%% The coordinator of a cluster on a node has the name that its backend
+%% gives it. Two clusters need coordinators with other names.
 -module(redwall_cluster).
 
 -export([names/0, default/0, config/1]).
--export([worker/1, storage/1, servers/1, term_key/1]).
+-export([worker/1, storage/1, servers/1, servers/2]).
 
 -export_type([name/0, config/0]).
 
 -type name() :: atom().
 
 %% The configuration of one cluster on this node. Each key is optional.
-%% `coordinators' is required if `worker' or `storage' is present.
+%% `coordinators' is required if `coordinator', `worker' or `storage' is
+%% present. `coordinator' has the options of the coordinator on this node,
+%% or of the connection of this node, for a backend with the callback
+%% `start_cluster/3', for example `redwall_peace:options()' or
+%% `redwall_postgres:options()'.
 -type config() :: #{
-    coordinators => [peace:server_id()] | redwall_cstate:servers(),
-    coordinator => redwall_coordinator:options(),
+    coordinators => redwall_cstate:servers(),
+    coordinator => map(),
     worker => map(),
     storage => map(),
     storage_engine => redwall_storage_engine:engine(),
@@ -88,25 +91,29 @@ worker(Name) when is_atom(Name) ->
 storage(Name) when is_atom(Name) ->
     list_to_atom("redwall_storage_" ++ atom_to_list(Name)).
 
-%% @doc The servers of the coordinated state of the cluster `Name': the
-%% value that the worker and the StorageServer of the cluster get as their
-%% option `coordinators'. For a list in the key `coordinators' of the
-%% configuration, this is the `persistent_term' with the key `term_key/1',
-%% which `redwall:start_cluster/2' writes from the list. The `id' of the
-%% key `coordinator' is the first server of that list. Another value of the key,
-%% for example `{local, Server}' or `{backend, Module, Arg}', is returned unchanged. See "Servers" in
-%% `redwall_cstate'.
+%% @doc The servers of the coordinated state of the cluster `Name' on
+%% this node: the value that the worker and the StorageServer of the
+%% cluster get as their option `coordinators'. The function raises
+%% `{no_cluster, Name}' if the cluster does not run on this node, and
+%% `{missing_option, {Name, coordinators}}' if its configuration has no key
+%% `coordinators'.
 -spec servers(name()) -> redwall_cstate:servers().
 servers(Name) when is_atom(Name) ->
     case config(Name) of
-        {ok, #{coordinators := Servers}} when not is_list(Servers) ->
-            Servers;
-        _ ->
-            {persistent_term, term_key(Name)}
+        {ok, #{coordinators := Servers}} -> servers(Name, Servers);
+        {ok, _Config} -> error({missing_option, {Name, coordinators}});
+        undefined -> error({no_cluster, Name})
     end.
 
-%% @doc The key of the `persistent_term' with the list of the
-%% coordinators of the cluster `Name' on this node.
--spec term_key(name()) -> term().
-term_key(Name) when is_atom(Name) ->
-    {redwall, coordinators, Name}.
+%% @private
+%% The servers that the processes of the cluster `Name' use for the value
+%% `Servers' of the key `coordinators'. See the callback `cluster_arg/2' of
+%% `redwall_cstate_backend'.
+-spec servers(name(), redwall_cstate:servers()) -> redwall_cstate:servers().
+servers(Name, Servers = {backend, Module, Arg}) ->
+    case redwall_cstate_backend:has_callback(Module, cluster_arg, 2) of
+        true -> {backend, Module, Module:cluster_arg(Name, Arg)};
+        false -> Servers
+    end;
+servers(_Name, Servers = {local, _Server}) ->
+    Servers.

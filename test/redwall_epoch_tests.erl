@@ -2,62 +2,49 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
-%% Each test runs on a new peace cluster of three servers on one node, with
+%% Each test has a new `redwall_cstate_local' process as the coordinated
+%% state, with
 %% 3 LogServers and a replication degree of 2.
 epoch_test_() ->
     {foreach, fun setup/0, fun cleanup/1, [
-        fun(Ids) -> {timeout, 30, fun() -> commit(Ids) end} end,
-        fun(Ids) -> {timeout, 30, fun() -> commits_at_once(Ids) end} end,
-        fun(Ids) -> {timeout, 30, fun() -> storage_lag(Ids) end} end,
-        fun(Ids) -> {timeout, 30, fun() -> delayed_commits(Ids) end} end,
-        fun(Ids) -> {timeout, 30, fun() -> delayed_batches(Ids) end} end,
-        fun(Ids) -> {timeout, 30, fun() -> delayed_at_stop(Ids) end} end,
-        fun(Ids) -> {timeout, 30, fun() -> planted_rate_defects(Ids) end} end,
-        fun(Ids) -> {timeout, 30, fun() -> batches(Ids) end} end,
-        fun(Ids) -> {timeout, 30, fun() -> conflict_in_batch(Ids) end} end,
-        fun(Ids) -> {timeout, 30, fun() -> recovery_keeps_commits(Ids) end} end,
-        fun(Ids) -> {timeout, 30, fun() -> log_down(Ids) end} end,
-        fun(Ids) -> {timeout, 30, fun() -> log_silent(Ids) end} end,
-        fun(Ids) -> {timeout, 30, fun() -> transactions(Ids) end} end,
-        fun(Ids) -> {timeout, 30, fun() -> versions(Ids) end} end,
-        fun(Ids) -> {timeout, 30, fun() -> read_version_of_ended_epoch(Ids) end} end,
-        fun(Ids) -> {timeout, 30, fun() -> read_version_with_log_down(Ids) end} end,
-        fun(Ids) -> {timeout, 30, fun() -> idle_batches(Ids) end} end,
-        fun(Ids) -> {timeout, 30, fun() -> shared_read_versions(Ids) end} end
+        fun(Servers) -> {timeout, 30, fun() -> commit(Servers) end} end,
+        fun(Servers) -> {timeout, 30, fun() -> commits_at_once(Servers) end} end,
+        fun(Servers) -> {timeout, 30, fun() -> storage_lag(Servers) end} end,
+        fun(Servers) -> {timeout, 30, fun() -> delayed_commits(Servers) end} end,
+        fun(Servers) -> {timeout, 30, fun() -> delayed_batches(Servers) end} end,
+        fun(Servers) -> {timeout, 30, fun() -> delayed_at_stop(Servers) end} end,
+        fun(Servers) -> {timeout, 30, fun() -> planted_rate_defects(Servers) end} end,
+        fun(Servers) -> {timeout, 30, fun() -> batches(Servers) end} end,
+        fun(Servers) -> {timeout, 30, fun() -> conflict_in_batch(Servers) end} end,
+        fun(Servers) -> {timeout, 30, fun() -> recovery_keeps_commits(Servers) end} end,
+        fun(Servers) -> {timeout, 30, fun() -> log_down(Servers) end} end,
+        fun(Servers) -> {timeout, 30, fun() -> log_silent(Servers) end} end,
+        fun(Servers) -> {timeout, 30, fun() -> transactions(Servers) end} end,
+        fun(Servers) -> {timeout, 30, fun() -> versions(Servers) end} end,
+        fun(Servers) -> {timeout, 30, fun() -> read_version_of_ended_epoch(Servers) end} end,
+        fun(Servers) -> {timeout, 30, fun() -> read_version_with_log_down(Servers) end} end,
+        fun(Servers) -> {timeout, 30, fun() -> idle_batches(Servers) end} end,
+        fun(Servers) -> {timeout, 30, fun() -> shared_read_versions(Servers) end} end
     ]}.
 
 setup() ->
     {ok, _} = application:ensure_all_started(redwall),
-    Tag = erlang:unique_integer([positive]),
-    Ids = [{list_to_atom(lists:concat([redwall_p, Tag, "_", N])), node()} || N <- [1, 2, 3]],
-    Opts = #{election_timeout_ms => 100, storage => {peace_storage_mem, #{}}},
-    {ok, Ids, []} = peace:start_cluster(Ids, redwall_cstate:machine(), Opts),
-    {ok, #{count := 0}} = await_read(Ids, 50),
-    Ids.
+    {ok, CState} = redwall_cstate_local:start(#{}),
+    Servers = {local, CState},
+    Servers.
 
-cleanup(_Ids) ->
+cleanup({local, CState}) ->
     ok = application:stop(redwall),
-    ok = application:stop(peace).
-
-await_read(_Ids, 0) ->
-    {error, no_leader};
-await_read(Ids, N) ->
-    case redwall_cstate:read(Ids, 1000) of
-        {ok, State} ->
-            {ok, State};
-        _ ->
-            timer:sleep(100),
-            await_read(Ids, N - 1)
-    end.
+    ok = redwall_cstate_local:stop(CState).
 
 %% Starts the process of a new epoch. The result has the process twice,
 %% because the tests were written for a Sequencer process and a Proxy
 %% process.
-epoch(Ids) ->
-    epoch(Ids, #{}).
+epoch(Servers) ->
+    epoch(Servers, #{}).
 
-epoch(Ids, Options) ->
-    Base = #{coordinators => Ids, logs => 3, replication => 2, lock_timeout_ms => 200, versions_per_second => 0},
+epoch(Servers, Options) ->
+    Base = #{coordinators => Servers, logs => 3, replication => 2, lock_timeout_ms => 200, versions_per_second => 0},
     {ok, Proxy} = redwall_epoch:start(maps:merge(Base, Options)),
     {ok, #{log_system := #{logs := Logs}}} = redwall_epoch:recovered(Proxy),
     {Proxy, Proxy, Logs}.
@@ -85,8 +72,8 @@ await_down(Monitor) ->
     after 5000 -> error(still_alive)
     end.
 
-commit(Ids) ->
-    {_Sequencer, Proxy, Logs} = epoch(Ids),
+commit(Servers) ->
+    {_Sequencer, Proxy, Logs} = epoch(Servers),
     %% The recovery transaction has the LSN 1.
     ?assertEqual({ok, 2}, redwall_epoch:commit(Proxy, a)),
     ?assertEqual({ok, 3}, redwall_epoch:commit(Proxy, b)),
@@ -117,8 +104,8 @@ commit_at_once(Proxy, Transactions) ->
 
 %% 50 clients commit at the same time. Each client gets its own pair of an
 %% LSN and an index. The indexes of each LSN start at 0 and have no gap.
-commits_at_once(Ids) ->
-    {_Sequencer, Proxy, Logs} = epoch(Ids),
+commits_at_once(Servers) ->
+    {_Sequencer, Proxy, Logs} = epoch(Servers),
     Answers = commit_at_once(Proxy, lists:seq(1, 50)),
     Pairs = lists:sort([{LSN, Index} || {ok, LSN, Index} <- Answers]),
     ?assertEqual(50, length(lists:usort(Pairs))),
@@ -135,8 +122,8 @@ commits_at_once(Ids) ->
 %% A Proxy with a batch time of 300 ms and at most 20 transactions in a
 %% batch. 50 commits at the same time give two batches of 20 transactions
 %% and, after the batch time, one batch of 10 transactions.
-batches(Ids) ->
-    {_Sequencer, Proxy, Logs} = epoch(Ids, #{batch_ms => 300, batch_idle => false, batch_max => 20}),
+batches(Servers) ->
+    {_Sequencer, Proxy, Logs} = epoch(Servers, #{batch_ms => 300, batch_idle => false, batch_max => 20}),
     Answers = commit_at_once(Proxy, [#{writes => [{N, N}]} || N <- lists:seq(1, 50)]),
     Pairs = lists:sort([{LSN, Index} || {ok, LSN, Index} <- Answers]),
     Expected = [{2, I} || I <- lists:seq(0, 19)] ++ [{3, I} || I <- lists:seq(0, 19)] ++ [{4, I} || I <- lists:seq(0, 9)],
@@ -163,8 +150,8 @@ batches(Ids) ->
 %% the batch time. 200 commits at the same time form batches while an
 %% earlier batch is in progress, and none of them waits for the batch
 %% time.
-idle_batches(Ids) ->
-    {_Sequencer, Proxy, Logs} = epoch(Ids, #{batch_ms => 2000}),
+idle_batches(Servers) ->
+    {_Sequencer, Proxy, Logs} = epoch(Servers, #{batch_ms => 2000}),
     Start = erlang:monotonic_time(millisecond),
     ?assertEqual({ok, 2, 0}, redwall_epoch:commit_with_index(Proxy, #{writes => [{a, 1}]}, 5000)),
     ?assertEqual({ok, 3, 0}, redwall_epoch:commit_with_index(Proxy, #{writes => [{a, 2}]}, 5000)),
@@ -192,8 +179,8 @@ idle_batches(Ids) ->
 %% each of them, and the requests that arrive during a confirmation share
 %% the next confirmation. A Proxy with `read_version_share => false' has
 %% one confirmation for each request.
-shared_read_versions(Ids) ->
-    {_Sequencer, Proxy, _Logs} = epoch(Ids),
+shared_read_versions(Servers) ->
+    {_Sequencer, Proxy, _Logs} = epoch(Servers),
     {ok, 2} = redwall_epoch:commit(Proxy, #{writes => [{a, 1}]}),
     Ask = fun(P) ->
         Self = self(),
@@ -214,7 +201,7 @@ shared_read_versions(Ids) ->
     ?assertEqual({ok, 3}, redwall_epoch:read_version(Proxy)),
     %% The process of a second epoch. Its first version is the Recovery
     %% Version 3 plus 1,000.
-    {_, Single, _} = epoch(Ids, #{read_version_share => false}),
+    {_, Single, _} = epoch(Servers, #{read_version_share => false}),
     ?assertEqual([{ok, 1003}], lists:usort(Ask(Single))),
     ?assertMatch(#{stats := #{read_versions := 300, read_rounds := 300}}, redwall_epoch:info(Single)).
 
@@ -223,8 +210,8 @@ order(Answers) ->
 
 %% Two transactions of one batch read and write one key. The Resolver admits
 %% the first one. The second one has a conflict with the first one.
-conflict_in_batch(Ids) ->
-    {_Sequencer, Proxy, Logs} = epoch(Ids, #{batch_ms => 300, batch_idle => false}),
+conflict_in_batch(Servers) ->
+    {_Sequencer, Proxy, Logs} = epoch(Servers, #{batch_ms => 300, batch_idle => false}),
     {ok, 1} = redwall_epoch:read_version(Proxy),
     Answers = commit_at_once(Proxy, [
         #{read_version => 1, reads => [x], writes => [{x, a}]},
@@ -244,10 +231,10 @@ conflict_in_batch(Ids) ->
 
 %% A recovery keeps every record that the Proxy acknowledged. The Proxy of
 %% the ended epoch stops at its next commit.
-recovery_keeps_commits(Ids) ->
-    {_S1, P1, Logs1} = epoch(Ids),
+recovery_keeps_commits(Servers) ->
+    {_S1, P1, Logs1} = epoch(Servers),
     [{ok, N} = redwall_epoch:commit(P1, {one, N}) || N <- [2, 3, 4]],
-    {S2, P2, Logs2} = epoch(Ids),
+    {S2, P2, Logs2} = epoch(Servers),
     ?assertMatch(
         {ok, #{epoch := 2, recovery_version := 4, previous_epoch_end_version := 3, recovery_transaction_version := 1004}},
         redwall_epoch:recovered(S2)
@@ -264,8 +251,8 @@ recovery_keeps_commits(Ids) ->
     ?assertEqual(#{epoch => 2, kcv => 1005, waiting => 0}, maps:remove(stats, redwall_epoch:info(P2))).
 
 %% One LogServer is not alive. The Proxy cannot acknowledge a commit.
-log_down(Ids) ->
-    {_Sequencer, Proxy, [L1 | _]} = epoch(Ids),
+log_down(Servers) ->
+    {_Sequencer, Proxy, [L1 | _]} = epoch(Servers),
     {ok, 2} = redwall_epoch:commit(Proxy, a),
     ok = redwall_log:stop(redwall_log:ref(L1)),
     Monitor = erlang:monitor(process, Proxy),
@@ -276,8 +263,8 @@ log_down(Ids) ->
 %% One LogServer runs and does not answer. The Proxy stops when the
 %% record has waited `push_timeout_ms', and does not wait for the time
 %% limit of the client.
-log_silent(Ids) ->
-    {_Sequencer, Proxy, [L1 | _]} = epoch(Ids, #{push_timeout_ms => 100}),
+log_silent(Servers) ->
+    {_Sequencer, Proxy, [L1 | _]} = epoch(Servers, #{push_timeout_ms => 100}),
     {ok, 2} = redwall_epoch:commit(Proxy, a),
     Log = redwall_log:ref(L1),
     ok = sys:suspend(Log),
@@ -293,8 +280,8 @@ log_silent(Ids) ->
 
 %% Transactions with read keys. The Resolver rejects a transaction that
 %% read a key below a later write.
-transactions(Ids) ->
-    {_Sequencer, Proxy, Logs} = epoch(Ids),
+transactions(Servers) ->
+    {_Sequencer, Proxy, Logs} = epoch(Servers),
     %% The first read version of an epoch is the LSN of the recovery
     %% transaction.
     {ok, 1} = redwall_epoch:read_version(Proxy),
@@ -345,9 +332,9 @@ transactions(Ids) ->
 %% The commit versions follow the clock, and a new epoch starts above the
 %% MVCC window. A transaction with a read version of the first epoch is too
 %% old in the second epoch.
-versions(Ids) ->
+versions(Servers) ->
     Options = #{versions_per_second => 1000000},
-    {_S1, P1, _} = epoch(Ids, Options),
+    {_S1, P1, _} = epoch(Servers, Options),
     {ok, V1} = redwall_epoch:commit(P1, #{writes => [{x, 1}]}),
     timer:sleep(20),
     {ok, V2} = redwall_epoch:commit(P1, #{read_version => V1, reads => [x], writes => [{x, 2}]}),
@@ -355,7 +342,7 @@ versions(Ids) ->
     ?assert(V2 >= V1 + 15000, {V1, V2}),
     ?assert(V2 < V1 + 1000000, {V1, V2}),
     {ok, V2} = redwall_epoch:read_version(P1),
-    {S2, P2, _} = epoch(Ids, Options),
+    {S2, P2, _} = epoch(Servers, Options),
     {ok, #{recovery_version := V2, recovery_transaction_version := First}} = redwall_epoch:recovered(S2),
     ?assertEqual(V2 + 100000000, First),
     ?assertEqual({ok, First}, redwall_epoch:read_version(P2)),
@@ -369,11 +356,11 @@ versions(Ids) ->
     ?assert(V4 > First, {V4, First}).
 
 %% The process of an ended epoch gives no read version, and stops.
-read_version_of_ended_epoch(Ids) ->
-    {_S1, P1, _} = epoch(Ids),
+read_version_of_ended_epoch(Servers) ->
+    {_S1, P1, _} = epoch(Servers),
     {ok, 2} = redwall_epoch:commit(P1, a),
     {ok, 2} = redwall_epoch:read_version(P1),
-    {_S2, P2, _} = epoch(Ids),
+    {_S2, P2, _} = epoch(Servers),
     {ok, 1003} = redwall_epoch:commit(P2, b),
     Monitor = erlang:monitor(process, P1),
     ?assertMatch({error, _}, redwall_epoch:read_version(P1)),
@@ -382,8 +369,8 @@ read_version_of_ended_epoch(Ids) ->
 
 %% With 3 LogServers and a replication degree of 2, the Proxy gives a read
 %% version when 1 LogServer does not run, and stops when 2 do not run.
-read_version_with_log_down(Ids) ->
-    {_Sequencer, Proxy, [L1, L2 | _]} = epoch(Ids),
+read_version_with_log_down(Servers) ->
+    {_Sequencer, Proxy, [L1, L2 | _]} = epoch(Servers),
     {ok, 2} = redwall_epoch:commit(Proxy, a),
     ok = redwall_log:stop(redwall_log:ref(L1)),
     ?assertEqual({ok, 2}, redwall_epoch:read_version(Proxy)),
@@ -395,13 +382,13 @@ read_version_with_log_down(Ids) ->
 %% The process measures the lag of the StorageServers of its list. It has
 %% no measurement without a list, starts another sampler after a failure of
 %% the sampler, and the sampler stops with it.
-storage_lag(Ids) ->
+storage_lag(Servers) ->
     List = ets:new(storages, [public]),
     true = ets:insert(List, {storages, undefined}),
     Storages = fun() -> ets:lookup_element(List, storages, 2) end,
-    {Proxy, _, _} = epoch(Ids, #{storages => Storages, rate_sample_ms => 5}),
+    {Proxy, _, _} = epoch(Servers, #{storages => Storages, rate_sample_ms => 5}),
     ?assertMatch(#{rate := #{rate := infinity, storages := None}} when map_size(None) =:= 0, redwall_epoch:info(Proxy)),
-    {ok, Storage} = redwall_storage:start(#{coordinators => Ids, poll_ms => 5}),
+    {ok, Storage} = redwall_storage:start(#{coordinators => Servers, poll_ms => 5}),
     true = ets:insert(List, {storages, [Storage]}),
     {ok, LSN} = redwall_epoch:commit(Proxy, #{writes => [{a, 1}]}),
     Applied = fun(Version) ->
@@ -459,8 +446,8 @@ await_true(Condition, N) ->
 %% applied `10 * Rate * Ms / 1000' mutations in `Ms' milliseconds, and
 %% its lag is above the target, so the factor is 0.1. The limit lasts 1 s
 %% after the last sample.
-limited(Ids, Rate, Options) ->
-    {Proxy, _, Logs} = epoch(Ids, maps:merge(#{storages => [], rate_sample_ms => 60000}, Options)),
+limited(Servers, Rate, Options) ->
+    {Proxy, _, Logs} = epoch(Servers, maps:merge(#{storages => [], rate_sample_ms => 60000}, Options)),
     {ok, #{recovery_transaction_version := First}} = redwall_epoch:recovered(Proxy),
     timer:sleep(20),
     Storage = spawn(fun() -> ok end),
@@ -481,8 +468,8 @@ limited(Ids, Rate, Options) ->
 %% Of 12 transactions with 100 mutations each, the Proxy rejects the ones
 %% behind more than 500 waiting mutations. The others commit in the order
 %% of their arrival, and the last one waits for about 100 ms.
-delayed_commits(Ids) ->
-    {Proxy, Logs} = limited(Ids, 5000, #{rate_max_wait_ms => 100}),
+delayed_commits(Servers) ->
+    {Proxy, Logs} = limited(Servers, 5000, #{rate_max_wait_ms => 100}),
     Start = erlang:monotonic_time(millisecond),
     Requests = [gen_server:send_request(Proxy, {commit, #{writes => [{{N, K}, N} || K <- lists:seq(1, 100)]}}) || N <- lists:seq(1, 12)],
     #{rate := #{delayed := Delayed, rejected := Rejected}} = redwall_epoch:info(Proxy),
@@ -508,8 +495,8 @@ delayed_commits(Ids) ->
 
 %% The limit ends while transactions wait. The Proxy then commits them in
 %% batches of at most `batch_max' transactions, in their order.
-delayed_batches(Ids) ->
-    {Proxy, _Logs} = limited(Ids, 1000, #{batch_max => 4, rate_max_wait_ms => 5000}),
+delayed_batches(Servers) ->
+    {Proxy, _Logs} = limited(Servers, 1000, #{batch_max => 4, rate_max_wait_ms => 5000}),
     Large = gen_server:send_request(Proxy, {commit, #{mutations => lists:duplicate(4000, {set, big, 1})}}),
     Requests = [gen_server:send_request(Proxy, {commit, #{writes => [{N, N}]}}) || N <- lists:seq(1, 50)],
     #{rate := #{delayed := Delayed}} = redwall_epoch:info(Proxy),
@@ -524,8 +511,8 @@ delayed_batches(Ids) ->
 %% The process stops after the stop of a LogServer that did not answer the
 %% record of a batch. The transactions that wait for the limit are not
 %% committed.
-delayed_at_stop(Ids) ->
-    {Proxy, Logs} = limited(Ids, 1000, #{rate_max_wait_ms => 5000}),
+delayed_at_stop(Servers) ->
+    {Proxy, Logs} = limited(Servers, 1000, #{rate_max_wait_ms => 5000}),
     Monitor = monitor(process, Proxy),
     ok = sys:suspend(redwall_log:ref(hd(Logs))),
     Request = gen_server:send_request(Proxy, {commit, #{mutations => lists:duplicate(900, {set, a, 1})}}),
@@ -537,14 +524,14 @@ delayed_at_stop(Ids) ->
     [?assertEqual({reply, {error, process_behind}}, gen_server:receive_response(R, 5000)) || R <- Waiting].
 
 %% The planted defects of the simulation have the stated effect.
-planted_rate_defects(Ids) ->
-    {Commits, Logs} = limited(Ids, 1000, #{rate_max_wait_ms => 100, rate_defect => commit}),
+planted_rate_defects(Servers) ->
+    {Commits, Logs} = limited(Servers, 1000, #{rate_max_wait_ms => 100, rate_defect => commit}),
     [First, Second] = [gen_server:send_request(Commits, {commit, #{writes => [{{N, K}, N} || K <- lists:seq(1, 150)]}}) || N <- [1, 2]],
     _ = gen_server:receive_response(First, 5000),
     ?assertEqual({reply, {error, process_behind}}, gen_server:receive_response(Second, 5000)),
     ok = await_true(fun() -> [x || Log <- Logs, {_, [{set, {2, _}, _} | _]} <- bodies(Log)] =/= [] end, 200),
     ok = redwall_epoch:stop(Commits),
-    {Loses, _} = limited(Ids, 1000, #{rate_defect => lose}),
+    {Loses, _} = limited(Servers, 1000, #{rate_defect => lose}),
     Lost = [gen_server:send_request(Loses, {commit, #{writes => [{N, N}]}}) || N <- lists:seq(1, 20)],
     ?assert(lists:member(timeout, [gen_server:receive_response(R, 300) || R <- Lost])),
     ok = redwall_epoch:stop(Loses).

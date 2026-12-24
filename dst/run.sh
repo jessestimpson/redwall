@@ -48,7 +48,7 @@ if [ "$1" = "--one" ]; then
     *trace_tests) name=$module.$test ;;
     esac
     paths=
-    for dir in "$PWD/$logs"/lib/redwall/ebin "$PWD/$logs"/lib/redwall/dst "$PWD/$logs"/lib/redwall/test "$PWD/$logs"/lib/eta/ebin "$PWD/$logs"/lib/peace/ebin; do
+    for dir in "$PWD/$logs"/lib/redwall/ebin "$PWD/$logs"/lib/redwall/dst "$PWD/$logs"/lib/redwall/test "$PWD/$logs"/lib/eta/ebin "$PWD/$logs"/lib/peace/ebin "$PWD/$logs"/lib/redwall_peace/ebin; do
         paths="$paths -pa $dir"
     done
     # The directory of the simulated disk of the test. The tests run at
@@ -135,8 +135,9 @@ rebar3 as dst,test compile >"$logs/compile.log" 2>&1 || {
 }
 build=_build/dst+test
 rm -rf "${logs:?}/lib"
-mkdir -p "$logs/lib/redwall" "$logs/lib/eta" "$logs/lib/peace"
+mkdir -p "$logs/lib/redwall" "$logs/lib/redwall_peace" "$logs/lib/eta" "$logs/lib/peace"
 cp -R "$build/lib/redwall/ebin" "$build/lib/redwall/dst" "$build/lib/redwall/test" "$logs/lib/redwall"
+cp -R "$build/lib/redwall_peace/ebin" "$logs/lib/redwall_peace"
 for dep in eta peace; do
     if [ -d "$build/checkouts/$dep" ]; then
         cp -R "$build/checkouts/$dep/ebin" "$logs/lib/$dep"

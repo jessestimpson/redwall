@@ -1,0 +1,15 @@
+{application, redwall_postgres, [
+    {description, "The coordinated state of redwall in a PostgreSQL database"},
+    {vsn, "0.1.0"},
+    {registered, []},
+    {applications, [
+        kernel,
+        stdlib,
+        epgsql,
+        redwall
+    ]},
+    {env, []},
+    {modules, []},
+    {licenses, ["Apache-2.0"]},
+    {links, []}
+]}.
