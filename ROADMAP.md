@@ -318,14 +318,14 @@ functions. The remaining parts, in the planned order:
       cleanup by the ClusterController, and their simulation.
 - [x] Use owned keys in `layers/redwall_registry`, with a stop of the
       supervisor in its simulation.
-- [ ] Add `redwall_session:close/2`, which ends a session without the wait
-      for `grace_ms`.
+- [x] Add `redwall_session:close/2`, which ends a session without the wait
+      for `grace_ms`, with its part of `formal/Session.tla`.
 - [ ] Measure the cleanup of the owned keys with several values of
       `cleanup_batch`.
 - [ ] Check the lease of a session with clocks that differ between the
       nodes, and check the events of a subscriber, in the simulation.
 - [x] Validate the traces of the simulation runs with sessions against
-      `formal/Session.tla`: 280 runs, and 5 planted defects that TLC
+      `formal/Session.tla`: 380 runs, and 8 planted defects that TLC
       rejects. The model now has registrations and answers as messages,
       and a transaction of a leader that commits after the leader has
       stopped its process.

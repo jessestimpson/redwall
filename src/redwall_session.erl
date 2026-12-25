@@ -72,6 +72,34 @@
 %% has no session and receives a new one. The session of the earlier
 %% process ends after `grace_ms'.
 %%
+%% == End of a session by its worker ==
+%%
+%% `close/2' ends the session of the worker of a node, without the wait
+%% for `grace_ms'. An application uses the function before it stops a
+%% node:
+%%
+%% <ol>
+%% <li>The application stops the processes that depend on the
+%%   session.</li>
+%% <li>The application calls `close/2'.</li>
+%% <li>The worker ends its lease, and sends the event `{lost, Id}' if the
+%%   lease lasted. `state/1' returns `{lost, Id}'.</li>
+%% <li>The worker asks the ClusterController for the end of the session,
+%%   and repeats the request at each poll. The ClusterController ends the
+%%   session with its next transaction for the sessions.</li>
+%% <li>After that transaction, the worker sends the event `{ended, Id}',
+%%   and `close/2' returns `ok'. The cleanup of the owned keys follows.</li>
+%% </ol>
+%%
+%% The worker process holds no session after the call. A worker that starts
+%% again receives a new session. The other functions of the worker
+%% continue.
+%%
+%% The result `{error, timeout}' states that the session can be open. The
+%% worker continues to repeat its request, and a second call of `close/2'
+%% waits for the end again. If the worker stops, the session ends at the
+%% latest after `grace_ms'.
+%%
 %% == Change of the ClusterController ==
 %%
 %% The ClusterController keeps no session on a disk. A new
@@ -225,7 +253,12 @@
 %%   version writes no end record, and no transaction then clears the
 %%   owned keys of the session.</li>
 %% <li>A worker that stops does not end its session. The session ends
-%%   after `grace_ms'.</li>
+%%   after `grace_ms', unless the application calls `close/2' first.</li>
+%% <li>`close/2' does not wait for the subscribers of the events, and does
+%%   not wait for the cleanup of the owned keys.</li>
+%% <li>A ClusterController of an earlier version of redwall does not know
+%%   the request of `close/2'. The session then ends after
+%%   `grace_ms'.</li>
 %% <li>The ClusterController needs an epoch to open or to end a session.
 %%   While the cluster has no epoch, a session does not end.</li>
 %% <li>After a reset of the database (see `redwall_recovery'), every
@@ -236,7 +269,7 @@
 -include("redwall_eta.hrl").
 
 -export([options/1]).
--export([state/1, subscribe/1, unsubscribe/1]).
+-export([state/1, subscribe/1, unsubscribe/1, close/2]).
 -export([key/2, range/0, range/1, range/2, check/2, set/4, sessions/1]).
 -export([set_owned/4, get_owned/2, clear_owned/3, owned/2, is_open/2]).
 -export([manage/3, clean/3]).
@@ -333,6 +366,14 @@ state(Cluster) ->
 -spec subscribe(redwall_cluster:name()) -> {ok, state()}.
 subscribe(Cluster) ->
     redwall_worker:subscribe(redwall_cluster:worker(Cluster), self(), Cluster).
+
+%% @doc Ends the session of the worker of the cluster `Cluster' on this
+%% node, and waits at most `Timeout' milliseconds. See "End of a session by
+%% its worker". The result is `ok' also if the worker holds no session. The
+%% call exits if the node has no such worker.
+-spec close(redwall_cluster:name(), timeout()) -> ok | {error, timeout}.
+close(Cluster, Timeout) ->
+    redwall_worker:close(redwall_cluster:worker(Cluster), Timeout).
 
 -spec unsubscribe(redwall_cluster:name()) -> ok.
 unsubscribe(Cluster) ->

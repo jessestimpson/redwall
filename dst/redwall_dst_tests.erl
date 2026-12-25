@@ -12,7 +12,7 @@
 -export([watch_clear_live/2, watch_clear_faults/2, watch_late/2, watch_late_pop/2]).
 -export([preempt_controller/2, preempt_pop/2]).
 -export([owned/2, owned_cuts/2]).
--export([sessions/2, sessions_calm/1, sessions_cuts/2, sessions_partitions/2]).
+-export([sessions/2, sessions_calm/1, sessions_cuts/2, sessions_partitions/2, closes/3]).
 
 %% The limit for one test, in seconds.
 -define(TIMEOUT, 600).
@@ -1192,6 +1192,62 @@ owned_cuts(Seed, Mode) ->
 owned_keys(Opts = #{config := Config}) ->
     Opts#{max_ops := 160, config := Config#{owned => true, last_op => 160}}.
 
+%% Runs with sessions in which clients also end the session of a worker
+%% (`redwall_session:close/2').
+closes(calm, Seed, _Mode) -> closing(sessions_calm(Seed));
+closes(cuts, Seed, Mode) -> closing(sessions_cuts(Seed, Mode));
+closes(faults, Seed, Mode) -> closing(sessions(Seed, Mode)).
+
+closing(Opts = #{config := Config}) ->
+    Opts#{config := Config#{closes => true}}.
+
+%% Runs without faults in which clients end sessions. 30 seeds.
+closes_calm_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        ok = redwall_dst:reset_stats(),
+        sweep(seeds(1, 30), fun(Seed) -> closes(calm, Seed, correct) end),
+        Stats = session_stats(closes_calm),
+        %% Each call returned `ok' before `grace_ms'.
+        ?assertEqual(0, maps:get(session_closes_failed, Stats, 0), Stats),
+        ?assertEqual(maps:get(session_closes_ok, Stats), maps:get(session_closes_fast, Stats), Stats),
+        ?assertCount(maps:get(session_closes_fast, Stats, 0) > 40, Stats),
+        ?assertCount(maps:get(session_closes_checked, Stats, 0) > 40, Stats),
+        ?assertCount(maps:get(sessions_ended, Stats, 0) > 40, Stats)
+    end}.
+
+%% The same runs with the cut of a worker node from the
+%% ClusterControllers. 100 seeds in 2 shards.
+closes_cuts_1_test_() -> closes_shard(cuts, 1).
+closes_cuts_2_test_() -> closes_shard(cuts, 2).
+
+%% The same runs with every fault. 100 seeds in 2 shards.
+closes_faults_1_test_() -> closes_shard(faults, 1).
+closes_faults_2_test_() -> closes_shard(faults, 2).
+
+closes_shard(Faults, Shard) ->
+    {timeout, ?TIMEOUT, fun() ->
+        ok = redwall_dst:reset_stats(),
+        sweep(shard_seeds(Shard, 50), fun(Seed) -> closes(Faults, Seed, correct) end),
+        Stats = session_stats({list_to_atom("closes_" ++ atom_to_list(Faults)), Shard}),
+        ?assertCount(maps:get(session_closes_ok, Stats, 0) > 80, Stats),
+        ?assertCount(maps:get(session_closes_checked, Stats, 0) > 10, Stats)
+    end}.
+
+%% A planted defect: a worker that ends its session keeps its lease
+%% (`session_lease').
+session_close_held_is_found_test_() ->
+    session_defect(session_close_held, fun(Seed, Mode) -> closes(cuts, Seed, Mode) end, session_lease).
+
+%% A planted defect: a worker that ends its session accepts an answer with
+%% a session (`session_lease').
+session_close_answer_is_found_test_() ->
+    session_defect(session_close_answer, fun(Seed, Mode) -> closes(cuts, Seed, Mode) end, session_lease).
+
+%% A planted defect: a leader answers a request for the end of a session at
+%% the start of its transaction (`session_closed').
+session_close_early_is_found_test_() ->
+    session_defect(session_close_early, fun(Seed, Mode) -> closes(cuts, Seed, Mode) end, session_closed).
+
 %% Runs with sessions, without faults. No session ends in these runs.
 %% 30 seeds.
 sessions_calm_test_() ->
@@ -1257,11 +1313,12 @@ sessions_partitions_test_() ->
 
 %% The same seed gives the same trace, the trace replays, and the audit
 %% of eta reports nothing, for the runs with sessions: with cuts of
-%% worker nodes, with every fault, and with owned keys. 4 seeds each, 3 runs for each
+%% worker nodes, with every fault, with owned keys, and with ends of sessions by
+%% `redwall_session:close/2'. 4 seeds each, 3 runs for each
 %% seed.
 sessions_determinism_test_() ->
     {timeout, ?TIMEOUT, fun() ->
-        Kinds = [fun(Seed) -> sessions_cuts(Seed, correct) end, fun(Seed) -> sessions(Seed, correct) end, fun(Seed) -> owned_cuts(Seed, correct) end],
+        Kinds = [fun(Seed) -> sessions_cuts(Seed, correct) end, fun(Seed) -> sessions(Seed, correct) end, fun(Seed) -> owned_cuts(Seed, correct) end, fun(Seed) -> closes(faults, Seed, correct) end],
         lists:foreach(
             fun({Kind, Seed}) ->
                 Opts = Kind(Seed),

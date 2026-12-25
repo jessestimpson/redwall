@@ -246,7 +246,8 @@ the complete interface.
   applied a second time.
 - **Sessions.** A worker holds a session with the ClusterController.
   Each session has one key range, and the ClusterController clears the
-  key range when the session ends (`redwall_session`). An application can
+  key range when the session ends (`redwall_session`). A node that stops
+  can end its session at once with `redwall_session:close/2`. An application can
   also give a session [owned keys](docs/cluster.md#owned-keys) outside the
   range. FoundationDB has no such feature.
 - **Fault tolerance.** With the defaults, each log record is on 2 of 3
@@ -317,14 +318,14 @@ Each module also has its design in its module documentation.
 
 | Level | What it checks | Command | Time |
 |---|---|---|---|
-| Unit tests | Each module, and clusters on one node, on two Erlang nodes and on four Erlang nodes. 171 tests | `make test` | 40 seconds |
+| Unit tests | Each module, and clusters on one node, on two Erlang nodes and on four Erlang nodes. 172 tests | `make test` | 40 seconds |
 | Mutations | The 6 unit tests with random inputs that VERIFIED.md names can fail. Each of 8 changes of the source makes one of these tests fail | `make mutations` | about 80 seconds |
 | Unit tests of `redwall_peace`, `redwall_ra` and `redwall_postgres` | The coordinated state in a peace cluster, on one node and on two Erlang nodes, with 11 tests. The coordinated state in a ra cluster, on one node and on three Erlang nodes, with 8 tests. The coordinated state in PostgreSQL, on one node and on three Erlang nodes, with 12 tests | `make coordinators` | 40 seconds |
 | Unit tests of `redwall_erlfdb` | The coordinated state in FoundationDB, on one node and on three Erlang nodes. 9 tests | `make coordinators-erlfdb` | 30 seconds |
-| Simulation | The whole system under the scheduler and the simulated network of [eta](https://github.com/jessestimpson/eta), with kills, partitions, and lost and delayed messages. 112 tests with about 3,380 seeds and 46 planted defects | `make dst` | about 13 minutes |
+| Simulation | The whole system under the scheduler and the simulated network of [eta](https://github.com/jessestimpson/eta), with kills, partitions, and lost and delayed messages. 120 tests with about 3,610 seeds and 49 planted defects | `make dst` | about 15 minutes |
 | Strict serializability | The client histories of 400 simulation runs, with [Porcupine](https://github.com/anishathalye/porcupine), a checker that shares no code with redwall. 18 tests with 9 planted defects | `make porcupine` | 7 minutes |
-| Trace validation | 220 simulation runs are behaviours of the TLA+ model of the logging protocol, the recovery, the read versions and the StorageServer, and 280 simulation runs with sessions are behaviours of the TLA+ model of the sessions, checked with TLC. 26 tests with 12 planted defects | `make trace` | 9 minutes |
-| Model checking | Five TLA+ models with TLC: the logging protocol, the recovery, the read versions and the StorageServer; the Resolver; the watch; the sessions; and the owned keys of a session. 25 planted bugs | `make tlc` | about 20 minutes |
+| Trace validation | 220 simulation runs are behaviours of the TLA+ model of the logging protocol, the recovery, the read versions and the StorageServer, and 380 simulation runs with sessions are behaviours of the TLA+ model of the sessions, checked with TLC. 31 tests with 15 planted defects | `make trace` | about 6 minutes |
+| Model checking | Five TLA+ models with TLC: the logging protocol, the recovery, the read versions and the StorageServer; the Resolver; the watch; the sessions; and the owned keys of a session. 28 planted bugs | `make tlc` | about 20 minutes |
 | Model checking | The recovery with 3 epochs | `make tlc-long` | about 4 hours |
 
 The simulation checks 24 invariants after every step, for example: no

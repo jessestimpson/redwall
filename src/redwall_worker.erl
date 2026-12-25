@@ -84,6 +84,21 @@
 %%   has ended.</li>
 %% </ol>
 %%
+%% `close/2' ends the session of the worker:
+%%
+%% <ol>
+%% <li>The worker ends its lease. From then on it ignores each answer with
+%%   a session.</li>
+%% <li>Each registration of the worker has the key `close' with the
+%%   identifier of the session, in the place of the key `session'. The
+%%   worker sends a registration at once, and then at each poll. A new
+%%   ClusterController therefore also receives the request.</li>
+%% <li>The ClusterController answers with the message `session_closed'
+%%   after a transaction. The registrations of the worker then have
+%%   neither of the two keys, and the worker holds no session until it
+%%   starts again.</li>
+%% </ol>
+%%
 %% The worker keeps the identifier and the end of the lease in its ETS
 %% table, and `session/1' reads the table without a message.
 %%
@@ -104,12 +119,12 @@
 -behaviour(gen_server).
 
 -include("redwall_eta.hrl").
--eta_observe({state, [controller, registered, db_info, session_id, lease_end]}).
+-eta_observe({state, [controller, registered, db_info, session_id, lease_end, closing]}).
 
 -export([start/1, start_link/1, stop/1]).
 -export([start_role/3, db_info/1, info/1]).
 -export([register_storage/2, storages/1]).
--export([session/1, subscribe/3, unsubscribe/2]).
+-export([session/1, subscribe/3, unsubscribe/2, close/2]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 -export_type([options/0, role/0, class/0, db_info/0]).
@@ -202,6 +217,9 @@
     held = false :: boolean(),
     lease_end :: integer() | undefined,
     lease_timer :: reference() | undefined,
+    %% Whether the worker ends its session (`close/2'), with the callers
+    %% that wait for the end.
+    closing :: undefined | {closing, [gen_server:from()]} | closed,
     %% The subscribers of the events of the session, each with the tag of
     %% its messages and its monitor.
     subscribers = #{} :: #{pid() => {term(), reference()}}
@@ -309,6 +327,17 @@ subscribe(Name, Pid, Tag) when is_pid(Pid) ->
 unsubscribe(Name, Pid) when is_pid(Pid) ->
     gen_server:call(Name, {unsubscribe, Pid}).
 
+%% @doc Ends the session of the worker with the name `Name' of this node.
+%% See `redwall_session:close/2'.
+-spec close(atom(), timeout()) -> ok | {error, timeout}.
+close(Name, Timeout) ->
+    try
+        gen_server:call(Name, close, Timeout)
+    catch
+        exit:{timeout, _Call} ->
+            {error, timeout}
+    end.
+
 %% @doc Returns the term and the process of the ClusterController that the
 %% worker with the name `Name' of this node knows, whether that
 %% ClusterController has answered the registration, and the candidate that
@@ -368,6 +397,20 @@ handle_call({unsubscribe, Pid}, _From, State = #state{subscribers = Subscribers}
         error ->
             {reply, ok, State}
     end;
+handle_call(close, _From, State = #state{options = Options}) when
+    not is_map_key(session, Options)
+->
+    {reply, ok, State};
+handle_call(close, _From, State = #state{closing = closed}) ->
+    {reply, ok, State};
+handle_call(close, From, State = #state{closing = {closing, Callers}}) ->
+    {noreply, State#state{closing = {closing, [From | Callers]}}};
+handle_call(close, From, State = #state{closing = undefined}) ->
+    Ended = end_lease(State#state{closing = {closing, [From]}}),
+    _ = ?ETA_LOG(
+        {session_trace, {close, self(), erlang:monotonic_time(millisecond), Ended#state.lease_end}}
+    ),
+    {noreply, send_registration(Ended)};
 handle_call(info, _From, State) ->
     Info = #{
         controller => State#state.controller,
@@ -417,6 +460,11 @@ handle_cast(
                 Answered#state.session_id, Answered#state.lease_end}}
     ),
     {noreply, Answered};
+handle_cast(session_closed, State = #state{closing = {closing, Callers}, session_id = Id}) ->
+    _ = ?ETA_LOG({session_trace, {closed_in, self(), erlang:monotonic_time(millisecond)}}),
+    ok = notify_if(Id =/= undefined, {ended, Id}, State),
+    ok = lists:foreach(fun(Caller) -> gen_server:reply(Caller, ok) end, lists:reverse(Callers)),
+    {noreply, State#state{closing = closed}};
 handle_cast(_Message, State) ->
     {noreply, State}.
 
@@ -477,7 +525,16 @@ handle_info(_Message, State) ->
 %% Handles the answer of the ClusterController to a registration with a
 %% session: the session of this worker is `Id', and its lease ends at
 %% `LeaseEnd'. Another identifier than the known one means that the known
-%% session has ended.
+%% session has ended. A worker that ends its session ignores the answer:
+%% the ClusterController can have sent it before it received the request.
+%% The key `close_ignore' of the option `session' plants a defect for the
+%% simulation: the worker accepts the answer.
+session_answer(
+    _Id, _LeaseEnd, State = #state{closing = Closing, options = #{session := Session}}
+) when
+    Closing =/= undefined, not is_map_key(close_ignore, Session)
+->
+    State;
 session_answer(Id, LeaseEnd, State = #state{session_id = Id, lease_end = Known}) when
     LeaseEnd =< Known
 ->
@@ -504,6 +561,31 @@ renew_lease(Id, LeaseEnd, State = #state{options = #{name := Name}, lease_timer 
             ok = notify_if(State#state.lease_end =:= undefined, {lost, Id}, State),
             expire_lease(State#state{lease_end = LeaseEnd, lease_timer = undefined})
     end.
+
+%% Ends the lease of a worker that ends its session. The lease ends before
+%% the worker sends the request to the ClusterController, so that the
+%% session does not end while the lease lasts. With `close_lease => false'
+%% in the option `session', a planted defect for the simulation, the worker
+%% keeps its lease.
+end_lease(State = #state{session_id = undefined}) ->
+    State;
+end_lease(State = #state{options = #{session := Session}}) ->
+    case maps:get(close_lease, Session, true) of
+        true -> end_held_lease(State);
+        false -> State
+    end.
+
+end_held_lease(State) ->
+    #state{
+        options = #{name := Name},
+        session_id = Id,
+        lease_end = Known,
+        lease_timer = Timer
+    } = State,
+    _ = is_reference(Timer) andalso erlang:cancel_timer(Timer),
+    LeaseEnd = min(Known, erlang:monotonic_time(millisecond)),
+    true = ets:insert(Name, {session, Id, LeaseEnd}),
+    expire_lease(State#state{lease_end = LeaseEnd, lease_timer = undefined}).
 
 %% Sends the event `lost' if the lease has ended.
 expire_lease(State = #state{held = true, session_id = Id, lease_end = LeaseEnd}) ->
@@ -611,7 +693,10 @@ send_registration(State = #state{controller = {Term, Pid}, options = Options}) -
     _ = ?ETA_LOG(
         {session_trace,
             {register, self(), erlang:monotonic_time(millisecond), Term,
-                maps:get(session, Registration, undefined)}}
+                case Registration of
+                    #{close := Close} -> {close, Close};
+                    #{} -> maps:get(session, Registration, undefined)
+                end}}
     ),
     State#state{controller_monitor = Monitor}.
 
@@ -621,7 +706,12 @@ controller_monitor(Monitor, _Pid) ->
     Monitor.
 
 %% A worker with the option `session' adds the identifier of its session
-%% and the start time of the lease to a registration.
+%% and the start time of the lease to a registration. A worker that ends
+%% its session adds the request `close' with the identifier.
+with_session(#state{closing = {closing, _Callers}, session_id = Id}, Registration) ->
+    Registration#{close => Id};
+with_session(#state{closing = closed}, Registration) ->
+    Registration;
 with_session(
     #state{options = #{session := _}, session_id = Id, lease_start = LeaseStart}, Registration
 ) when is_integer(LeaseStart) ->

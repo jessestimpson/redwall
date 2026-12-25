@@ -213,6 +213,7 @@ seconds=$(($(date +%s) - start))
          peace_calm, peace_faults, peace_controller_faults, peace_controller_partitions,
          pop_calm, pop_faults, pop_storage_kills,
          sessions_calm, sessions_cuts, sessions_faults, sessions_partitions,
+         closes_calm, closes_cuts, closes_faults,
          owned_cuts, owned_faults]),
     halt().' -- "$logs"
 

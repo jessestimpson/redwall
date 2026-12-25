@@ -371,19 +371,25 @@ handle({read_end, Pid, _Now, Reason}, S) ->
     end;
 handle({register, _Pid, _Now, _Term, undefined}, S) ->
     S;
-handle({register, Pid, _Now, Term, {Id, Start}}, S = #{regs := Regs}) ->
+handle({register, Pid, _Now, Term, Request}, S = #{regs := Regs}) ->
     {W, _} = P = worker(Pid, S),
-    M = #{term => Term, pid => P, id => id(Id, S), ls => Start},
+    M = registration(Term, P, Request, S),
     act(#{act => "Register", w => W, chk => [{reg, 0, 0, M}]}, S#{regs := count(M, 1, Regs)});
 handle({reg_in, _Leader, _Now, Term, Pid, undefined}, S) ->
     case maps:get(pids, S) of
         #{Pid := P} -> act(#{act => "Forget", t => Term, p => P}, S);
         _ -> S
     end;
-handle({reg_in, _Leader, _Now, Term, Pid, {Id, Start}}, S = #{regs := Regs}) ->
-    M = #{term => Term, pid => worker(Pid, S), id => id(Id, S), ls => Start},
+handle({reg_in, _Leader, _Now, Term, Pid, Request}, S = #{regs := Regs}) ->
+    M = registration(Term, worker(Pid, S), Request, S),
     Left = count(M, -1, Regs),
     act(#{act => "Deliver", t => Term, m => M, keep => maps:get(M, Left, 0) > 0}, S#{regs := Left});
+handle({close, Pid, _Now, LeaseEnd}, S) ->
+    {W, _} = worker(Pid, S),
+    act(#{act => "Close", w => W, chk => [{wend, W, 0, lease_end(LeaseEnd)}]}, S);
+handle({closed_in, Pid, _Now}, S) ->
+    {W, _} = worker(Pid, S),
+    act(#{act => "ReceiveClosed", w => W}, S);
 handle({reg_drop, _Leader, _Now, Term, Pid}, S) ->
     case maps:get(pids, S) of
         #{Pid := P} -> act(#{act => "Forget", t => Term, p => P}, S);
@@ -398,20 +404,20 @@ handle({answer_in, Pid, _Now, {Term, Id, Start}, After, LeaseEnd}, S = #{answers
     {W, _} = P = worker(Pid, S),
     M = #{term => Term, pid => P, id => id(Id, S), ls => Start},
     Left = count(M, -1, Answers),
-    Chk = [{wsid, W, 0, id(After, S)}, {wend, W, 0, LeaseEnd}],
+    Chk = [{wsid, W, 0, id(After, S)}, {wend, W, 0, lease_end(LeaseEnd)}],
     act(#{act => "Receive", w => W, m => M, keep => maps:get(M, Left, 0) > 0, chk => Chk}, S#{answers := Left});
-handle({job_start, _Leader, _Now, Term, Ends, Creates}, S0 = #{jobs := Jobs}) ->
+handle({job_start, _Leader, _Now, Term, Ends, Creates, Closes}, S0 = #{jobs := Jobs}) ->
     S = lists:foldl(fun({Id, _Pid}, Acc) -> number(Id, Acc) end, S0, lists:sort(Creates)),
     Job = #{
         ends => lists:usort([id(Id, S) || Id <- Ends]),
         creates => lists:usort([{id(Id, S), worker(Pid, S)} || {Id, Pid} <- Creates]),
         committed => false
     },
-    Chk = [{jobEnds, Term, 0, {set, maps:get(ends, Job)}}, {jobCreates, Term, 0, {set, maps:get(creates, Job)}}],
+    Chk = [{jobEnds, Term, 0, {set, maps:get(ends, Job)}}, {jobCreates, Term, 0, {set, maps:get(creates, Job)}}, {jobCloses, Term, 0, {set, [worker(Pid, S) || Pid <- Closes]}}],
     act(#{act => "JobStart", t => Term, creates => maps:get(creates, Job), chk => Chk}, S#{jobs := Jobs#{Term => Job}});
 handle({commit, _Now, LSN, Txns}, S) ->
     lists:foldl(fun(Txn, Acc) -> committed(LSN, Txn, Acc) end, S, Txns);
-handle({job_return, _Leader, _Now, Term, {ok, ReadVersion}, Sessions}, S0 = #{jobs := Jobs}) ->
+handle({job_return, _Leader, _Now, Term, {ok, ReadVersion, Closed}, Sessions}, S0 = #{jobs := Jobs}) ->
     S =
         case Jobs of
             #{Term := #{committed := true}} -> S0;
@@ -421,7 +427,7 @@ handle({job_return, _Leader, _Now, Term, {ok, ReadVersion}, Sessions}, S0 = #{jo
         end,
     Have = {set, [{id(Id, S), Heard, pid_or_none(Pid, S)} || {Id, Heard, false, Pid} <- Sessions]},
     _ = length(Sessions) =:= length(element(2, Have)) orelse throw({invalid, ending_after_result}),
-    act(#{act => "JobReturn", t => Term, chk => [{sessions, Term, 0, Have}]}, S#{jobs := maps:remove(Term, Jobs)});
+    act(#{act => "JobReturn", t => Term, chk => [{sessions, Term, 0, Have}, {closed, Term, 0, {set, [worker(Pid, S) || Pid <- Closed]}}]}, S#{jobs := maps:remove(Term, Jobs)});
 handle({job_return, _Leader, _Now, Term, superseded, _}, S0 = #{jobs := Jobs}) ->
     _ = is_map_key(Term, Jobs) orelse throw({invalid, result_without_transaction}),
     S = act(#{act => "JobCommit", t => Term, chk => [{jobState, Term, 0, "superseded"}]}, S0),
@@ -535,6 +541,17 @@ mutation({clear_range, Begin, End}, S = #{keys := Keys}) ->
 db_keys(S = #{keys := Keys}) ->
     {set, [id(Id, S) || Id := [_ | _] <- Keys]}.
 
+%% A worker without a lease has the end 0 in the model.
+lease_end(undefined) -> 0;
+lease_end(LeaseEnd) -> LeaseEnd.
+
+%% The content of a registration. A registration that asks for the end of
+%% the session has no start time.
+registration(Term, P, {close, Id}, S) ->
+    #{term => Term, pid => P, id => id(Id, S), ls => 0, close => true};
+registration(Term, P, {Id, Start}, S) ->
+    #{term => Term, pid => P, id => id(Id, S), ls => Start, close => false}.
+
 %% The worker process of the model.
 worker(Pid, #{pids := Pids}) ->
     case Pids of
@@ -580,7 +597,7 @@ write(Dir, {Constants, Actions}) ->
         "EXTENDS Naturals, Sequences\n",
         io_lib:format("TraceWorkers == 1..~b~nTraceClients == {\"c\"}~nTraceClient == \"c\"~n", [Workers]),
         io_lib:format("TraceMaxTerm == ~b~nTraceMaxNumber == ~b~nTraceMaxClock == ~b~n", [MaxTerm, MaxNumber, MaxClock]),
-        io_lib:format("TraceMaxRestarts == ~b~nTraceMaxRegs == ~b~nTraceMaxZombies == ~b~n", [MaxRestarts, length(Actions) + 1, length(Actions) + 1]),
+        io_lib:format("TraceMaxRestarts == ~b~nTraceMaxRegs == ~b~nTraceMaxZombies == ~b~nTraceMaxCloses == ~b~n", [MaxRestarts, length(Actions) + 1, length(Actions) + 1, Workers]),
         io_lib:format("TraceTimeout == ~b~nTraceGrace == ~b~n", [Timeout, Grace]),
         "Trace == <<\n",
         lists:join(",\n", [tla_action(Action) || Action <- Actions]),
@@ -603,6 +620,9 @@ tla(true) -> "TRUE";
 tla(false) -> "FALSE";
 tla(Value) when is_integer(Value) -> integer_to_list(Value);
 tla({set, Elements}) -> ["{", lists:join(", ", [tla(Element) || Element <- Elements]), "}"];
+tla(M = #{close := Close}) ->
+    [$] | Fields] = lists:reverse(lists:flatten(tla(maps:remove(close, M)))),
+    [lists:reverse(Fields), ", close |-> ", tla(Close), "]"];
 tla(#{term := Term, pid := Pid, id := Id, ls := Start}) ->
     ["[term |-> ", tla(Term), ", pid |-> ", tla(Pid), ", id |-> ", tla(Id), ", ls |-> ", tla(Start), "]"];
 tla(Value) when is_tuple(Value) -> ["<<", lists:join(", ", [tla(Element) || Element <- tuple_to_list(Value)]), ">>"];

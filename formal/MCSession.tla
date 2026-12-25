@@ -52,4 +52,19 @@ NeverStaleRead == \A w \in Workers : wread[w] # None \/ wctl[w] = 0 \/ wctl[w] =
 NeverHeldWithDrift ==
     \A w \in Workers : ~(Held(w) /\ wclock[w] # lclock[wsid[w][1]])
 
+\* A worker has the answer that its session has ended, and no leader has
+\* been without a registration for `Grace'.
+NeverClosed ==
+    \A w \in Workers : ~(wclose[w] = "closed" /\ wsid[w] # None /\ \A t \in Terms : lclock[t] < Grace)
+
+\* A leader ends a session that a leader of an earlier term opened, because
+\* its worker asks for the end of the session.
+NeverClosedTakeover ==
+    \A w \in Workers, t \in Terms :
+        ~(/\ ljob[t] # None
+          /\ ljob[t].state = "ok"
+          /\ Pid(w) \in ljob[t].closes
+          /\ wsid[w] \in ljob[t].ends
+          /\ wsid[w][1] < t)
+
 =============================================================================

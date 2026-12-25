@@ -32,12 +32,15 @@ Opt(x) == IF x = <<>> THEN None ELSE x
 
 Msg(m) == [term |-> m.term, pid |-> m.pid, id |-> Opt(m.id), ls |-> m.ls]
 
+\* A registration, which can ask for the end of a session.
+Reg(m) == [term |-> m.term, pid |-> m.pid, id |-> Opt(m.id), ls |-> m.ls, close |-> m.close]
+
 Clock(v) ==
     /\ \A w \in Workers : wclock[w] <= v
     /\ \A t \in Terms : lclock[t] <= v
     /\ wclock' = [w \in Workers |-> v]
     /\ lclock' = [t \in Terms |-> v]
-    /\ UNCHANGED <<cstate, dbVars, leaderVars, workerVars, regs, answers, txn>>
+    /\ UNCHANGED <<cstate, dbVars, leaderVars, workerVars, regs, answers, txn, closeds>>
 
 Step(a) ==
     CASE a.act = "Clock"        -> Clock(a.v)
@@ -48,7 +51,9 @@ Step(a) ==
       [] a.act = "Register"     -> Register(a.w)
       [] a.act = "Restart"      -> Restart(a.w)
       [] a.act = "Receive"      -> Receive(a.w, Msg(a.m), a.keep)
-      [] a.act = "Deliver"      -> Deliver(a.t, Msg(a.m), a.keep)
+      [] a.act = "Close"        -> Close(a.w)
+      [] a.act = "ReceiveClosed" -> ReceiveClosed(a.w)
+      [] a.act = "Deliver"      -> Deliver(a.t, Reg(a.m), a.keep)
       [] a.act = "Forget"       -> Forget(a.t, a.p)
       [] a.act = "Answer"       -> Answer(a.t, a.p)
       [] a.act = "JobStart"     -> JobStartWith(a.t, a.creates)
@@ -67,11 +72,14 @@ Holds(c) ==
       [] c.k = "wctl"       -> wctl'[c.a] = c.v
       [] c.k = "wsid"       -> wsid'[c.a] = Opt(c.v)
       [] c.k = "wend"       -> wend'[c.a] = c.v
-      [] c.k = "reg"        -> Msg(c.v) \in regs'
+      [] c.k = "reg"        -> Reg(c.v) \in regs'
       [] c.k = "answer"     -> Msg(c.v) \in answers'
       [] c.k = "heard"      -> lsess'[c.a][c.b].heard = c.v
       [] c.k = "jobEnds"    -> ljob'[c.a].ends = c.v
       [] c.k = "jobCreates" -> ljob'[c.a].creates = c.v
+      [] c.k = "jobCloses"  -> ljob'[c.a].closes = c.v
+      \* The leader has answered the requests of these workers.
+      [] c.k = "closed"     -> c.v \subseteq closeds' /\ c.v \cap DOMAIN lreg'[c.a] = {}
       [] c.k = "jobState"   -> ljob'[c.a].state = c.v
       [] c.k = "dbTerm"     -> dbTerm' = c.v
       [] c.k = "dbOpen"     -> dbOpen' = c.v

@@ -100,6 +100,50 @@ bound_keys() ->
     end).
 
 %% ---------------------------------------------------------------------------
+%% The end of a session by its worker
+%% ---------------------------------------------------------------------------
+
+close_test_() ->
+    {timeout, 60, fun close/0}.
+
+close() ->
+    with_cluster(fun(_Coordinators, A, Db) ->
+        Id = await_held(),
+        {ok, {held, Id}} = redwall_worker:subscribe(?WORKER, self(), ?TAG),
+        ok = redwall:transactional(Db, fun(Tx) ->
+            ok = redwall_session:set(Tx, Id, [name, a], 1),
+            redwall_session:set_owned(Tx, Id, [owned], 2)
+        end),
+        %% The leader does not answer while its process is suspended. The
+        %% lease has ended.
+        ok = sys:suspend(A),
+        ?assertEqual({error, timeout}, redwall_worker:close(?WORKER, 50)),
+        ?assertEqual({lost, Id}, redwall_worker:session(?WORKER)),
+        ?assertEqual({lost, Id}, next_event()),
+        ok = sys:resume(A),
+        Start = erlang:monotonic_time(millisecond),
+        ?assertEqual(ok, redwall_worker:close(?WORKER, 5000)),
+        %% The session has ended before `grace_ms', which is 600.
+        ?assert(erlang:monotonic_time(millisecond) - Start < 500),
+        ?assertEqual({ended, Id}, next_event()),
+        ?assertEqual([], redwall_cluster_controller:sessions(A)),
+        ?assertEqual([], session_rows(Db, Id, [])),
+        ?assertError(
+            {session_ended, Id},
+            redwall:transactional(Db, fun(Tx) -> redwall_session:set(Tx, Id, [name, b], 1) end)
+        ),
+        ok = await(
+            fun() -> redwall:transactional(Db, fun(Tx) -> redwall_session:get_owned(Tx, [owned]) end) =:= not_found end, 400
+        ),
+        %% The worker registers and receives no new session.
+        timer:sleep(300),
+        ?assertEqual(ok, redwall_worker:close(?WORKER, 1000)),
+        ?assertEqual({lost, Id}, redwall_worker:session(?WORKER)),
+        ?assertEqual([], redwall_cluster_controller:sessions(A)),
+        ?assertEqual([], events())
+    end).
+
+%% ---------------------------------------------------------------------------
 %% Owned keys
 %% ---------------------------------------------------------------------------
 

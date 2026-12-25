@@ -585,8 +585,8 @@ session ended before the last operation, and no seed found the planted
 defects `session_long_lease` and `session_no_check`. The runs now use
 the shorter times, the operation `session_cut` and the late writes.
 
-Results of `make dst` on 2026-12-25. The 112 tests of that run pass in
-782 s, with 8 tests at the same time:
+Results of `make dst` on 2026-12-25. The 120 tests of that run pass in
+861 s, with 8 tests at the same time:
 
 | Test | Runs | Result |
 |---|---|---|
@@ -594,7 +594,7 @@ Results of `make dst` on 2026-12-25. The 112 tests of that run pass in
 | `sessions_cuts_1_test_`, `sessions_cuts_2_test_` | 100 seeds, cuts of a worker node only | No violation. 625 cuts. 887 sessions opened, and the leaders reported the end of 120. 886 acknowledged writes, 162 writes with the error `session_ended`, 473 audits. The mean length of a run is 1,882 ms |
 | `sessions_faults_1_test_`, `sessions_faults_2_test_` | 100 seeds, every fault | No violation. 237 kills of a worker node, 64 partitions, 212 cuts. 852 sessions opened, 83 reported ends. 77 acknowledged writes, 73 writes with the error `session_ended`, 322 audits. The mean length of a run is 828 ms |
 | `sessions_partitions_test_` | 50 seeds, kills, and partitions between ClusterController nodes | No violation. 16 runs with two leaders at the same time. 431 sessions opened, 35 reported ends, 148 audits |
-| `sessions_determinism_test_` | 12 seeds, 3 runs each, of which 4 with owned keys | Pass |
+| `sessions_determinism_test_` | 16 seeds, 3 runs each, of which 4 with owned keys and 4 with ends of sessions | Pass |
 | Planted defect `session_long_lease`: the lease of a worker lasts 3000 ms | Seeds from 1, cuts only | Found at seed 2, `session_lease` |
 | Planted defect `session_no_check`: a client does not call `redwall_session:check/2` | Seeds from 1, cuts only | Found at seed 5, `session_keys` |
 | Planted defect `session_no_clear`: the end of a session does not clear its key range | Seeds from 1, cuts only | Found at seed 3, `session_keys` |
@@ -618,8 +618,39 @@ The model `formal/Session.tla` covers three of these cases within its
 bounds: clocks that differ by at most 1, a write of a client between
 the read and the commit of the end of its session, and a transaction of
 a leader whose process stops after the commit. Trace validation checks
-the 280 runs against the model. See "Trace validation" below, and
+the 280 runs, and 100 of the runs with ends of sessions, against the model. See "Trace validation" below, and
 [formal/README.md](../formal/README.md), "Contents of Session.tla".
+
+### Runs with ends of sessions
+
+The config `closes => true` adds calls of `redwall_session:close/2` to the
+runs with sessions. 1 operation in 25 is such a call: a client on a node with
+a worker calls the function with a `Timeout` of 2,000. The client then checks
+the result `ok`:
+
+- The worker has no lease that lasts.
+- The session is not open in a transaction that starts after the result.
+  The client starts the transaction again after an error, at most 20 times.
+
+A violation has the name `session_closed`. The invariants of the runs with
+sessions also apply. The check `session_final` has one more condition: a
+worker that ends its session has received the answer, and has no open session.
+
+Results of `make dst` on 2026-12-25:
+
+| Test | Runs | Result |
+|---|---|---|
+| `closes_calm_test_` | 30 seeds, no faults | No violation. Each of the 89 calls returned `ok` within 500 ms, which is the `grace_ms`. 73 checks in a transaction. 229 sessions opened, 60 reported ends |
+| `closes_cuts_1_test_`, `closes_cuts_2_test_` | 100 seeds, cuts of a worker node only | No violation. 294 calls returned `ok`, 284 of them within 500 ms. 245 checks in a transaction. 820 sessions opened, 292 reported ends |
+| `closes_faults_1_test_`, `closes_faults_2_test_` | 100 seeds, every fault | No violation. 242 calls returned `ok`, 215 of them within 500 ms. 6 calls had another result. 41 checks in a transaction. 679 sessions opened, 116 reported ends, 241 kills of a worker node |
+| Planted defect `session_close_held`: a worker that ends its session keeps its lease | Seeds from 1, cuts only | Found at seed 2, `session_lease` |
+| Planted defect `session_close_answer`: a worker that ends its session accepts an answer with a session | Seeds from 1, cuts only | Found at seed 32, `session_lease` |
+| Planted defect `session_close_early`: a leader answers the request at the start of its transaction | Seeds from 1, cuts only | Found at seed 2, `session_closed` |
+
+A call can return `ok` without a check in a transaction: the worker had no
+session, or each transaction of the client ended with an error.
+
+No run has both calls of `redwall_session:close/2` and owned keys.
 
 ### Runs with owned keys
 
@@ -760,9 +791,9 @@ behaviour of `formal/Recovery.tla`, for the logging protocol, the
 recovery, the read versions and the StorageServer. [formal/README.md](../formal/README.md), "Trace validation",
 has the method, the results and the limitations.
 
-`make trace` also checks that each of the 280 simulation runs with
+`make trace` also checks that each of 380 simulation runs with
 sessions is a behaviour of `formal/Session.tla`, and that TLC rejects
-the traces of 5 planted defects of the sessions. The trace does not
+the traces of 8 planted defects of the sessions. The trace does not
 have the read of a client, and a run has one virtual clock.
 [formal/README.md](../formal/README.md), "Trace validation of
 Session.tla", has the method, the results and the limitations.
@@ -919,7 +950,7 @@ VERIFIED.md before the convention excluded example-based tests.
 | Subject | Removed entry | What the tests show | Tests |
 |---|---|---|---|
 | The recovery | `K9` | The recovery handles the first epoch, a second epoch with records to copy, 1 and 2 LogServers down, and two recoveries at the same time. | `test/redwall_recovery_tests.erl`: one Erlang node, with a `redwall_cstate_local` process as the coordinated state. |
-| Sessions | `S6` | `redwall_session:options/1` gives the defaults and rejects a `grace_ms` at or below the `timeout_ms`. On one Erlang node: a worker receives a session, `set/4` and `check/2` raise `session_ended` for a session that is not open, `range/2` selects the keys of a prefix, the session of a stopped worker ends after `grace_ms` with its key range cleared and a key outside the range kept, a new leader keeps the open sessions, a subscriber receives `lost`, `held` and `ended`, and a transaction of a lower term returns `superseded`. The functions of the owned keys, a cleanup by the leader with a batch of 2, a key that `redwall:set/3` has replaced, and each transaction of a cleanup with a key that another session has taken. | The 5 tests of `test/redwall_session_tests.erl`. |
+| Sessions | `S6` | `redwall_session:options/1` gives the defaults and rejects a `grace_ms` at or below the `timeout_ms`. On one Erlang node: a worker receives a session, `set/4` and `check/2` raise `session_ended` for a session that is not open, `range/2` selects the keys of a prefix, the session of a stopped worker ends after `grace_ms` with its key range cleared and a key outside the range kept, a new leader keeps the open sessions, a subscriber receives `lost`, `held` and `ended`, and a transaction of a lower term returns `superseded`. The functions of the owned keys, a cleanup by the leader with a batch of 2, a key that `redwall:set/3` has replaced, and each transaction of a cleanup with a key that another session has taken. `redwall_session:close/2` ends the session before `grace_ms`, returns `{error, timeout}` while the leader does not answer, clears the key range and the owned key of the session, and gives the worker no new session. | The 6 tests of `test/redwall_session_tests.erl`. |
 | The application and two nodes | `U1` | On one Erlang node, the application starts without a cluster, and `redwall:open/0` raises `no_cluster`. `redwall:start_cluster/2` starts a cluster, a second call returns `{error, {already_started, Pid}}`, and `redwall:open/0` returns a database of that cluster. The database writes and reads before and after the stop of the process of an epoch. `redwall:stop_cluster/1` stops the worker, the candidate and the StorageServer of the cluster, and a second call returns `{error, not_found}`. The cluster starts again after the stop, and the stop of the application stops it. A coordinator that `start_cluster/2` starts keeps the coordinated state over a stop of the cluster and a stop of the application. On two Erlang nodes, a database with the Proxy of one node and the StorageServers of both nodes writes and reads on both nodes, and the worker of each node receives the same information about the database from the ClusterController. | `application_test_` in `test/redwall_cluster_controller_tests.erl` and `application_test_` in `coordinators/redwall_peace/test/redwall_peace_tests.erl` on one node. `two_nodes_test_` and `controller_test_` in `test/redwall_nodes_tests.erl` on two nodes: these tests start the application without a cluster and start the roles with their own functions. No test cuts the connection between the two nodes. |
 | One LogServer | `U2` | One LogServer keeps the order of the LSNs, the Known Committed Version, repeated records and the lock. | `test/redwall_log_tests.erl`: one LogServer on one Erlang node. |
 | The Proxy | `U3` | The Proxy handles commits in sequence, 50 commits at the same time, a recovery after commits, a LogServer down and the Sequencer down. With a LogServer that runs and does not answer, the Proxy answers `{error, commit_unknown_result}` and stops with `{shutdown, {log, LSN, push_timeout}}`. | `log_silent` in `test/redwall_epoch_tests.erl`: one Erlang node, a suspended LogServer, `push_timeout_ms` of 100. The test fails when the Proxy has no time limit for a record. |
@@ -1081,7 +1112,16 @@ names an entry of VERIFIED.md.
   also closes a batch at the end of the time of the batch.
 - **A process that stops during a step of the recovery**, in the unit
   tests. The simulation kills the process of an epoch during its recovery.
-- **Sessions, outside `S1` to `S5`, `S7` to `S10`, `L1` to `L7` and `V4`.**
+- **Sessions, outside `S1` to `S5`, `S7` to `S11`, `L1` to `L8` and `V4`.**
+  - No check covers `redwall_session:close/2` with a ClusterController of an
+    earlier version of redwall, which ends the session after `grace_ms`.
+  - No property states that `redwall_session:close/2` returns `ok` within a
+    time. The runs without faults check that each call returns before
+    `grace_ms`.
+  - No run has both `redwall_session:close/2` and owned keys. One example-based
+    test has both.
+  - No config of `Session.tla` has a worker that ends its session together with
+    a second worker, or with clocks that differ.
   - `V4` does not validate the read of a client. The trace has the
     commit of a client and not its read, so the trace does not show
     that a commit of a client fails after a clear of the key of its

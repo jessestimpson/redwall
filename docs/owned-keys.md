@@ -1,8 +1,8 @@
 # Owned keys of a session
 
-Status: partly implemented. redwall has the owned keys, the end record and the
-cleanup, and `redwall_registry` uses the owned keys. redwall does not have
-`redwall_session:close/2` yet. See [Changes](#changes).
+Status: implemented. redwall has the owned keys, the end record, the cleanup and
+`redwall_session:close/2`, and `redwall_registry` uses the owned keys. See
+[Changes](#changes).
 
 This document describes keys that belong to a session and that are outside
 the key range of the session. The ClusterController clears these keys after
@@ -225,8 +225,8 @@ cleared them.
 
 ### End of a session by its worker
 
-A worker that stops does not end its session today. The names of a node that
-stops for a deployment stay for `grace_ms`. The function
+A worker that stops does not end its session. Without a call of `close/2`, the
+names of a node that stops for a deployment stay for `grace_ms`. The function
 `redwall_session:close(Cluster, Timeout)` ends the session of the worker of the
 node:
 
@@ -234,17 +234,27 @@ node:
 2. The application calls `close/2`.
 3. The worker ends its lease, sends the event `{lost, Id}`, and requests no
    session until it starts again. `state/1` returns `{lost, Id}`.
-4. The worker sends the request to the ClusterController.
+4. The worker sends a registration with the key `close` and without the key
+   `session`. The worker repeats this registration at each poll, so that a new
+   ClusterController also receives the request.
 5. The ClusterController ends the session with its next transaction for the
    sessions, without the wait for `grace_ms`.
+6. The ClusterController sends the message `session_closed` to the worker after a
+   transaction that started after the request, if no session of the worker is
+   open.
+7. The worker sends the event `{ended, Id}`, and `close/2` returns `ok`.
 
-The result is `ok` after the transaction has committed, or
-`{error, timeout}`. After `{error, timeout}`, the session ends as after a stop
-of the worker, unless the ClusterController has received the request.
+The result is `ok` after step 7, or `{error, timeout}`. After
+`{error, timeout}`, the worker continues to repeat the request until step 7. A
+second call of `close/2` waits for the same end.
 
 The lease ends before the request is sent, so the rule of the lease holds: a
 session does not end while its lease lasts. The worker ignores an answer to a
 registration that arrives after step 3.
+
+A ClusterController of an earlier version of redwall ignores the key `close`. The
+registration has no key `session`, so such a ClusterController ends the session
+after `grace_ms`.
 
 ## Use in redwall_registry
 
@@ -350,7 +360,7 @@ The order of the work:
    end record and the cleanup, with the simulation. This step is done.
 4. `redwall_registry` on owned keys, with a stop of the supervisor in its
    simulation. This step is done.
-5. `close/2`, with its part of the model `formal/Session.tla`.
+5. `close/2`, with its part of the model `formal/Session.tla`. This step is done.
 
 ## Verification
 
@@ -396,10 +406,14 @@ The model gave these results for the design:
 - `ForeignKeyKept` also holds without the read of the owned keys in the
   cleanup, if every application uses the functions of this document.
 
-The function `close/2` depends on the lease, so step 5 of the work adds it to
-`formal/Session.tla`: a request to end a session, the invariant `LeaseSafe`,
-and the planted bug that `close/2` sends the request before the end of the
-lease.
+The function `close/2` depends on the lease, so `formal/Session.tla` contains it.
+The invariant `LeaseSafe` covers the lease of a worker that ends its session. The
+invariant `ClosedSafe` states that the session of a worker is not open after the
+result `ok`. The model has 3 planted bugs of `close/2`:
+
+- The worker sends the request and keeps its lease.
+- The worker accepts an answer with a session after the request.
+- The leader answers the request before its transaction has committed.
 
 ### Simulation
 
@@ -420,7 +434,14 @@ records at one read version.
 The 6 planted defects are those of the model. Each one is found.
 [verification.md](verification.md#runs-with-owned-keys) has the runs and the
 results. The entries `L4` to `L7` and `S7` to `S10` of
-[VERIFIED.md](../VERIFIED.md) state the bounds.
+[VERIFIED.md](../VERIFIED.md) state the bounds. The entries `L8` and `S11` cover
+`close/2`.
+
+In other runs with sessions, clients call `close/2`. The invariant
+`session_closed` states that the lease of the worker does not last and that the
+session is not open after the result `ok`. The 3 planted bugs of the model are
+also planted in the code. [verification.md](verification.md#runs-with-ends-of-sessions)
+has the runs. Trace validation covers `close/2`.
 
 Trace validation does not cover the owned keys, the ownership rows, the end
 records or the cleanup.

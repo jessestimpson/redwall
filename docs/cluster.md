@@ -656,6 +656,7 @@ Names = redwall:transactional(Db, fun(Tx) -> redwall:get_range(Tx, Begin, End) e
 | `redwall_session:state(Cluster)` | The state of the session of the worker of the node: `none`, `{held, Id}` or `{lost, Id}`. The function sends no message |
 | `redwall_session:subscribe(Cluster)` | Returns `{ok, State}`. The calling process then receives `{redwall_session, Cluster, Event}` for each change |
 | `redwall_session:unsubscribe(Cluster)` | Ends the subscription |
+| `redwall_session:close(Cluster, Timeout)` | Ends the session of the worker of the node, without the wait for `grace_ms`. Returns `ok` after the end, or `{error, timeout}` |
 | `redwall_session:key(Id, Suffix)` | The key of the session `Id` for the list `Suffix`: `{'$redwall', session_key, [Id \| Suffix]}` |
 | `redwall_session:range(Id)` | The key range `{Begin, End}` of the session: every key of `key/2`, and no other key |
 | `redwall_session:range(Id, Prefix)` | The range of the keys of the session whose suffix starts with the list `Prefix` |
@@ -671,7 +672,7 @@ Names = redwall:transactional(Db, fun(Tx) -> redwall:get_range(Tx, Begin, End) e
 |---|---|---|
 | `{held, Id}` | The worker has received the session `Id`, or the lease of the session lasts again | Write keys of `Id` |
 | `{lost, Id}` | The lease has ended. The session is open, and it ends `grace_ms - timeout_ms` later at the earliest | Stop the processes that depend on the keys of the session |
-| `{ended, Id}` | The session has ended, and the ClusterController has cleared its key range. Owned keys can remain until the cleanup | None. An event of a new session follows |
+| `{ended, Id}` | The session has ended, and the ClusterController has cleared its key range. Owned keys can remain until the cleanup | None. An event of a new session follows, except after `close/2` |
 
 Rules of a session:
 
@@ -680,7 +681,8 @@ Rules of a session:
   A new ClusterController reads the sessions from the database, and each
   session has `grace_ms` from that moment.
 - Only the ClusterController ends a session. It ends a session when it
-  has received no registration of the session for `grace_ms`. A worker
+  has received no registration of the session for `grace_ms`, or when the
+  worker of the session asks for the end with `close/2`. A worker
   sends a registration every `poll_ms`. A lost connection between two
   workers ends no session.
 - A ClusterController writes its term to the database before it answers
@@ -688,7 +690,7 @@ Rules of a session:
   session.
 - A session belongs to one worker process. A worker that starts again
   receives a new session, and the session of the earlier process ends
-  after `grace_ms`.
+  after `grace_ms`, unless `close/2` has ended the session.
 - The lease of a worker ends `timeout_ms` after the start of the last
   read of the coordinated state whose ClusterController answered the
   registration of the worker. The session does not end during the
@@ -696,6 +698,19 @@ Rules of a session:
   than `timeout_ms` on the clock of the worker. The times are intervals
   of the monotonic clock of each node. No time of one node is compared
   with a time of another node.
+
+To stop a node without the wait for `grace_ms`:
+
+1. Stop the processes that depend on the session.
+2. Call `redwall_session:close(Cluster, Timeout)`. The worker ends its
+   lease, and then asks the ClusterController for the end of the session.
+   The worker receives no new session until it starts again.
+3. Stop the node after the result `ok`. The key range of the session is
+   clear. The cleanup of the owned keys follows.
+
+After the result `{error, timeout}`, the worker continues to ask for the
+end of the session. A second call waits for the end again. If the worker
+stops first, the session ends at the latest after `grace_ms`.
 
 Rules of the keys of a session:
 

@@ -226,6 +226,10 @@ seeds failed, so the simulation does not show that this kill is necessary.
   node.
 - The names of a node that stops stay in the database for `grace_ms`, and
   `register_name/2` returns `no` for these names during that time.
+  `redwall_session:close/2` ends the session without this wait. The function
+  does not wait for the kill of the registered processes, so an application
+  stops these processes first. No test of `redwall_registry` calls
+  `redwall_session:close/2`.
 - `whereis_name/1` returns the pid of a process that has ended until the
   ClusterController has cleared the name. That is after `grace_ms`, and later
   if the cluster has no epoch or is overloaded.

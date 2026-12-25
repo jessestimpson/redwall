@@ -14,7 +14,7 @@
 -export([coordinators/1, coordinator_ids/0, coordinator_id/1, coordinator_node/1, coordinator/3, form_cluster/2]).
 -export([term_key/0, change_coordinators/4, replace_coordinator/3]).
 -export([b_transaction/5, b_final/3]).
--export([session_write/3, session_late_write/3, session_audit/2, session_auditor/2]).
+-export([session_write/3, session_late_write/3, session_audit/2, session_auditor/2, session_close/2]).
 -export([owned_write/3, owned_take/4, owned_late_write/3]).
 
 %% Starts the process of a new epoch and waits for the end of its
@@ -150,6 +150,12 @@ with_candidate(Options, true, Tab, Node, Mode) ->
 %%   every session.</li>
 %% <li>`session_no_end': the `grace_ms' of the ClusterController is
 %%   1,000,000,000, so a leader ends no session.</li>
+%% <li>`session_close_held': a worker that ends its session keeps its
+%%   lease.</li>
+%% <li>`session_close_answer': a worker that ends its session accepts an
+%%   answer with a session.</li>
+%% <li>`session_close_early': a leader answers a request for the end of a
+%%   session at the start of its transaction.</li>
 %% <li>`owned_no_end_record': the end of a session writes no end
 %%   record.</li>
 %% <li>`owned_clear_record': each transaction of the cleanup clears the
@@ -170,6 +176,8 @@ with_sessions(Options, Tab) ->
             Session =
                 case Mode of
                     session_long_lease -> #{timeout_ms => 3000, grace_ms => 4000};
+                    session_close_held -> #{timeout_ms => ?SESSION_TIMEOUT_MS, grace_ms => ?SESSION_GRACE_MS, close_lease => false};
+                    session_close_answer -> #{timeout_ms => ?SESSION_TIMEOUT_MS, grace_ms => ?SESSION_GRACE_MS, close_ignore => false};
                     _ -> #{timeout_ms => ?SESSION_TIMEOUT_MS, grace_ms => ?SESSION_GRACE_MS}
                 end,
             [{cleanup_batch, Batch}] = ets:lookup(Tab, cleanup_batch),
@@ -186,6 +194,7 @@ with_sessions(Options, Tab) ->
                         _ -> ?SESSION_GRACE_MS
                     end,
                 fence => Mode =/= session_no_fence,
+                close_commit => Mode =/= session_close_early,
                 clear =>
                     case Mode of
                         session_no_clear -> false;
@@ -257,6 +266,56 @@ session_write(Tab, C, Mode, Id) ->
         end,
     Stamp = ets:update_counter(Tab, stamp, 1, {stamp, 0}),
     ets:insert(Tab, {{session_write, C}, #{id => Id, outcome => Outcome, stamp => Stamp}}).
+
+%% A client of a run with sessions, on a worker node. The client ends the
+%% session of the worker of the node (`redwall_session:close/2'), and
+%% waits at most 2000 ms. It records the row `{session_close, C}' with the
+%% outcome and the time that the call took. After the result `ok', the
+%% client checks two statements. A violation is `session_closed':
+%%
+%% <ul>
+%% <li>The lease of the worker does not last.</li>
+%% <li>The session is not open in a transaction that starts after the
+%%   result.</li>
+%% </ul>
+session_close(Tab, C) ->
+    ?ETA_LABEL({session_client, C}),
+    Start = erlang:monotonic_time(millisecond),
+    Outcome =
+        try
+            redwall_worker:close(worker_name(), 2000)
+        catch
+            exit:_WorkerStopped -> stopped
+        end,
+    Row = #{outcome => Outcome, ms => erlang:monotonic_time(millisecond) - Start},
+    case {Outcome, redwall_worker:session(worker_name())} of
+        {ok, {held, Id}} -> session_violation(Tab, session_closed, #{held => Id, client => C});
+        {ok, {lost, Id}} -> session_check_closed(Tab, C, Id, 20);
+        _ -> true
+    end,
+    ets:insert(Tab, {{session_close, C}, Row}).
+
+session_check_closed(_Tab, _C, _Id, 0) ->
+    true;
+session_check_closed(Tab, C, Id, Tries) ->
+    Tx = {redwall_transaction, Table} = redwall:create_transaction(session_db(Tab)),
+    Open =
+        try
+            redwall_session:is_open(Tx, Id)
+        catch
+            _:_ -> unknown
+        after
+            ets:delete(Table)
+        end,
+    case Open of
+        true ->
+            session_violation(Tab, session_closed, #{open => Id, client => C});
+        false ->
+            ets:update_counter(Tab, session_closes_checked, 1, {session_closes_checked, 0});
+        unknown ->
+            timer:sleep(20),
+            session_check_closed(Tab, C, Id, Tries - 1)
+    end.
 
 %% A late write of a run with sessions, on the node `clients'. The client
 %% waits until a ClusterController has reported the end of a session, for
