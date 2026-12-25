@@ -14,7 +14,9 @@ registry_test_() ->
         {timeout, 30, fun one_process/0},
         {timeout, 30, fun process_ends/0},
         {timeout, 30, fun unregister/0},
-        {timeout, 30, fun via_name/0}
+        {timeout, 30, fun via_name/0},
+        {timeout, 30, fun session_ended/0},
+        {timeout, 30, fun supervisor_stops/0}
     ]}.
 
 setup() ->
@@ -35,10 +37,11 @@ setup() ->
     ok = redwall_peace:form([Id]),
     ok = await(fun is_session_held/0, 1000),
     {ok, Sup} = redwall_registry_sup:start_link(),
-    {Sup, Dir}.
+    true = is_pid(Sup),
+    Dir.
 
-cleanup({Sup, Dir}) ->
-    ok = gen_server:stop(Sup),
+cleanup(Dir) ->
+    ok = gen_server:stop(redwall_registry_sup),
     ok = redwall:stop_cluster(redwall_registry),
     ok = application:stop(redwall_registry),
     ok = application:stop(redwall_peace),
@@ -102,6 +105,38 @@ via_name() ->
     ?assertEqual(7, gen_server:call(Via, value)),
     ?assertEqual({error, {already_started, Server}}, gen_server:start(Via, ?MODULE, 8, [])),
     ok = gen_server:stop(Via).
+
+%% The name of a session that is not open is free, also before the cleanup
+%% has cleared the key.
+session_ended() ->
+    Db = redwall_registry_db:open(),
+    Ended = {1000000, 1},
+    Earlier = holder(),
+    Later = holder(),
+    ok = redwall:transactional(Db, fun(Tx) ->
+        redwall:set(Tx, [redwall_registry, left], {redwall_owned, Ended, Earlier})
+    end),
+    ?assertEqual(no, redwall_registry_db:register_name(Db, Ended, other, Earlier)),
+    ?assertEqual(Earlier, redwall_registry:whereis_name(left)),
+    ?assertEqual(yes, redwall_registry:register_name(left, Later)),
+    ?assertEqual(Later, redwall_registry:whereis_name(left)).
+
+%% The registered processes of the node end with the supervisor. The next
+%% supervisor removes their names, because the session is still open.
+supervisor_stops() ->
+    Pid = holder(),
+    Monitor = erlang:monitor(process, Pid),
+    ?assertEqual(yes, redwall_registry:register_name(supervised, Pid)),
+    ok = gen_server:stop(redwall_registry_sup),
+    receive
+        {'DOWN', Monitor, process, Pid, Reason} ->
+            ?assertEqual(killed, Reason)
+    after 5000 ->
+        error(timeout)
+    end,
+    {ok, _Sup} = redwall_registry_sup:start_link(),
+    ok = await(fun() -> redwall_registry:whereis_name(supervised) =:= undefined end, 1000),
+    ?assertEqual(yes, redwall_registry:register_name(supervised, holder())).
 
 init(Value) ->
     {ok, Value}.

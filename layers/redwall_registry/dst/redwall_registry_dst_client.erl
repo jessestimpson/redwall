@@ -11,7 +11,7 @@
 
 -include_lib("redwall/include/redwall_eta.hrl").
 
--export([node/3, form/1, holder/0, stop/1, kill_registered/2]).
+-export([node/4, form/1, holder/0, stop/1, kill_registered/2, stop_supervisor/2]).
 -export([register/5, unregister/3, whereis/3, final/2]).
 
 %% Starts the supervisor of the redwall application, the cluster
@@ -20,9 +20,11 @@
 %% this process takes the place of the redwall application and of the
 %% application that uses redwall_registry. The times of the sessions are
 %% shorter than the defaults, so that a session ends during a partition of a
-%% run.
-node(Tab, Coordinators, Dir) ->
+%% run. When the supervisor of redwall_registry ends, the process starts it
+%% again after `RestartMs'.
+node(Tab, Coordinators, Dir, RestartMs) ->
     ?ETA_LABEL(redwall_registry_node),
+    _ = process_flag(trap_exit, true),
     {ok, _RedwallSup} = redwall_sup:start_link(),
     {ok, _Cluster} = redwall:start_cluster(redwall_registry, #{
         coordinators => redwall_peace:coordinators(Coordinators),
@@ -31,11 +33,27 @@ node(Tab, Coordinators, Dir) ->
         storage => #{},
         sessions => #{timeout_ms => 2000, grace_ms => 3000}
     }),
-    {ok, _Supervisor} = redwall_registry_sup:start_link(),
+    Supervisor = start_supervisor(RestartMs),
     true = ets:insert(Tab, {{started, node()}, true}),
+    supervise(Supervisor, RestartMs).
+
+%% The operation `stop_supervisor' can kill the supervisor during its start.
+start_supervisor(RestartMs) ->
+    case redwall_registry_sup:start_link() of
+        {ok, Supervisor} ->
+            Supervisor;
+        {error, killed} ->
+            ok = timer:sleep(RestartMs),
+            start_supervisor(RestartMs)
+    end.
+
+supervise(Supervisor, RestartMs) ->
     receive
-        stop ->
-            ok
+        {'EXIT', Supervisor, _Reason} ->
+            ok = timer:sleep(RestartMs),
+            supervise(start_supervisor(RestartMs), RestartMs);
+        {'EXIT', _Killed, killed} ->
+            supervise(Supervisor, RestartMs)
     end.
 
 form(Coordinators) ->
@@ -71,6 +89,38 @@ kill_registered(Tab, Name) ->
             ok
     end.
 
+%% Kills `redwall_registry_sup' on the node of the caller. With the planted
+%% defect `no_table_kill', the function first kills `redwall_registry_table',
+%% so that no process kills the registered processes.
+stop_supervisor(Tab, no_table_kill) ->
+    ok = kill_table(whereis(redwall_registry_table)),
+    stop_supervisor(Tab, correct);
+stop_supervisor(Tab, _Mode) ->
+    case whereis(redwall_registry_sup) of
+        undefined ->
+            ok;
+        Sup ->
+            _ = ets:update_counter(Tab, supervisor_stops, 1, {supervisor_stops, 0}),
+            _ = ets:update_counter(Tab, supervisor_rows, rows(), {supervisor_rows, 0}),
+            true = exit(Sup, kill),
+            ok
+    end.
+
+%% The number of registered processes of the node.
+rows() ->
+    try
+        ets:select_count(redwall_registry_sup, [{{'_', '_', '_'}, [], [true]}])
+    catch
+        error:badarg ->
+            0
+    end.
+
+kill_table(undefined) ->
+    ok;
+kill_table(Table) ->
+    true = exit(Table, kill),
+    ok.
+
 register(Tab, OpNumber, Name, Holder, Mode) ->
     true = ets:insert(Tab, {{attempt, OpNumber}, Name, Holder}),
     Start = stamp(Tab),
@@ -79,8 +129,6 @@ register(Tab, OpNumber, Name, Holder, Mode) ->
     true = ets:insert(Tab, {{registered, OpNumber}, Row}),
     ok.
 
-register_in_mode(correct, Name, Holder) ->
-    redwall_registry:register_name(Name, Holder);
 %% A planted defect: the read and the write are two transactions.
 register_in_mode(split_register, Name, Holder) ->
     Db = redwall_registry_db:open(),
@@ -88,8 +136,7 @@ register_in_mode(split_register, Name, Holder) ->
     case redwall_registry_db:whereis_name(Db, Name) of
         undefined ->
             ok = redwall:transactional(Db, fun(Tx) ->
-                ok = redwall_session:set(Tx, Id, [redwall_registry, Name], Holder),
-                redwall:set(Tx, [redwall_registry, Name], {Id, Holder})
+                redwall_session:set_owned(Tx, Id, [redwall_registry, Name], Holder)
             end),
             yes;
         _Registered ->
@@ -98,7 +145,9 @@ register_in_mode(split_register, Name, Holder) ->
 %% A planted defect: no monitor learns of the registration.
 register_in_mode(unmonitored, Name, Holder) ->
     {held, Id} = redwall_session:state(redwall_registry_db:cluster()),
-    redwall_registry_db:register_name(redwall_registry_db:open(), Id, Name, Holder).
+    redwall_registry_db:register_name(redwall_registry_db:open(), Id, Name, Holder);
+register_in_mode(_Correct, Name, Holder) ->
+    redwall_registry:register_name(Name, Holder).
 
 unregister(Tab, OpNumber, Name) ->
     Row = #{name => Name, start => stamp(Tab), 'end' => undefined},

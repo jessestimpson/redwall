@@ -1,8 +1,8 @@
 # Owned keys of a session
 
 Status: partly implemented. redwall has the owned keys, the end record and the
-cleanup. `redwall_registry` does not use owned keys yet, and redwall does not
-have `redwall_session:close/2`. See [Changes](#changes).
+cleanup, and `redwall_registry` uses the owned keys. redwall does not have
+`redwall_session:close/2` yet. See [Changes](#changes).
 
 This document describes keys that belong to a session and that are outside
 the key range of the session. The ClusterController clears these keys after
@@ -18,22 +18,22 @@ The end of a session clears one key range: the keys of the form
 comes first in the key. An application that searches by another order needs an
 index outside the range. The ClusterController does not clear the index.
 
-[redwall_registry](../layers/redwall_registry) has this problem. A client that
-looks up a name does not know the session of the name. The registry therefore
-writes two keys for each name:
+[redwall_registry](../layers/redwall_registry) had this problem before it used
+owned keys. A client that looks up a name does not know the session of the
+name. The registry therefore wrote two keys for each name:
 
 | Key | Value | After the end of the session |
 |---|---|---|
 | `{'$redwall', session_key, [Id, redwall_registry, Name]}` | The pid | Cleared |
 | `[redwall_registry, Name]` | `{Id, Pid}` | Stays in the database |
 
-The effects are:
+The effects were:
 
-- The index key stays until a process registers the same name again. A
-  registry with names that are not used again grows without a limit.
-- A lookup reads both keys, because an index key can be abandoned.
-- A watch on the index key does not become ready when the node of the process
-  stops.
+- The index key stayed until a process registered the same name again. A
+  registry with names that are not used again grew without a limit.
+- A lookup read both keys, because an index key could be abandoned.
+- A watch on the index key did not become ready when the node of the process
+  stopped.
 
 ## Terms
 
@@ -253,14 +253,14 @@ the value `Pid`.
 
 | Operation | Steps in one transaction |
 |---|---|
-| `register_name/2` | Read the owned key. If the owner is another session that is open, return `no`. Otherwise call `set_owned/4` |
+| `register_name/2` | Read the owned key, and call `is_open/2` for its owner. If the owner is open, return `yes` for the same pid and `no` for another pid. Otherwise call `set_owned/4` |
 | `whereis_name/1` | Read the owned key |
 | `unregister_name/1` | Call `clear_owned/3`, if the value is the pid |
-| Start of a monitor | Read `owned/2` of the held session, and then each key |
+| Start of a monitor | Read `owned/2` of the session of the node, and then each key |
 
-A registration of another pid in the same session also returns `no`, as today.
+A registration of another pid in the same session also returns `no`.
 
-| Property | Today | With owned keys |
+| Property | With an index key | With owned keys |
 |---|---|---|
 | Reads of a lookup | 2 | 1 |
 | Reads of a registration of a free name | 2 | 3. `set_owned/4` reads the name again |
@@ -271,17 +271,17 @@ A registration of another pid in the same session also returns `no`, as today.
 | Result of `whereis_name/1` after the end of the session, before the cleanup | `undefined` | The pid of the stopped process |
 
 The last row is a disadvantage of the design. A lookup that needs `undefined`
-at once also calls `is_open/2`, and has the 2 reads of today.
+at once also calls `is_open/2`, and then has 2 reads.
 
 ### Processes of a session
 
 Owned keys do not change which process stops the registered processes of a node.
 `redwall_registry_lease` on the node kills them when the lease ends. The
-ClusterController does not wait for that. Two cases need separate work:
+ClusterController does not wait for that. Two cases need more than the lease:
 
-| Case | Effect | Work |
+| Case | Effect | Solution |
 |---|---|---|
-| `redwall_registry_sup` stops while its node holds the session | The table of the registered processes is lost. If the lease ends before a new supervisor reads the names, no process kills the registered processes | Kill the processes, or read the names again before the lease ends. Add a stop of the supervisor to the simulation |
+| `redwall_registry_sup` stops while its node holds the session | If the lease ends before a new supervisor reads the names, `redwall_registry_lease` does not kill the registered processes | `redwall_registry_table`, which is not a child of the supervisor, kills the registered processes when the supervisor ends. The simulation kills the supervisor |
 | A node is suspended for longer than `grace_ms - timeout_ms` | Its processes can run after another node has registered their names | Fencing by the application |
 
 For fencing, a process calls `redwall_session:check(Tx, Id)` with the session of
@@ -349,7 +349,7 @@ The order of the work:
 3. `set_owned/4`, `get_owned/2`, `clear_owned/3`, `owned/2`, `is_open/2`, the
    end record and the cleanup, with the simulation. This step is done.
 4. `redwall_registry` on owned keys, with a stop of the supervisor in its
-   simulation.
+   simulation. This step is done.
 5. `close/2`, with its part of the model `formal/Session.tla`.
 
 ## Verification
@@ -444,7 +444,7 @@ records or the cleanup.
 
 - `whereis_name/1` uses 1 read. It can return the pid of a stopped process
   until the cleanup has cleared the name. It returns such a pid for up to
-  `grace_ms` also today.
+  `grace_ms` also without owned keys.
 
 - `redwall:get/2` returns a future for a read that needs an answer. This was the
   first step of the work, and it is done.

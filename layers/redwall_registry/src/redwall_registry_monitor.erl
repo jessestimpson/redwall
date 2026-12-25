@@ -3,8 +3,8 @@
 %%
 %% Each node runs one monitor, as a child of `redwall_registry_sup'.
 %%
-%% The names of the processes of a node are keys of the session of the
-%% worker of the node (`redwall_session'). redwall clears the keys when the
+%% The names of the processes of a node are owned keys of the session of the
+%% worker of the node (`redwall_session'). redwall clears the keys after the
 %% session ends, so no monitor watches another node.
 %%
 %% A monitor does three jobs:
@@ -17,9 +17,9 @@
 %%     `redwall_registry_lease' kills the processes of the table when the
 %%     lease of their session ends.
 %%   - When the monitor starts, it monitors the processes of the table. It
-%%     then reads the names of the held session from the database and
-%%     monitors their processes. This removes the names of the processes
-%%     that ended while no monitor ran.
+%%     then reads the names of the session of the node from the database
+%%     and monitors their processes. This removes the names of the
+%%     processes that ended while no monitor ran.
 %%
 %% A transaction waits while the redwall cluster has no epoch, and the
 %% monitor waits with it. `redwall_registry_lease' is another process for
@@ -57,14 +57,16 @@ init([]) ->
     {ok, #state{db = redwall_registry_db:open()}, {continue, monitor_registered}}.
 
 %% The rows of the table need no transaction, so the monitor has them also
-%% while the node is cut off from the redwall cluster.
+%% while the node is cut off from the redwall cluster. The lease of a
+%% session can last again after it has ended, so the monitor also reads the
+%% names of a session whose lease has ended.
 handle_continue(monitor_registered, State = #state{db = Db}) ->
     Monitored = monitor_rows(ets:tab2list(?TABLE), State),
     case redwall_session:state(redwall_registry_db:cluster()) of
-        {held, Id} ->
-            {noreply, monitor_names(redwall_registry_db:names_of_session(Db, Id), Id, Monitored)};
-        _NoLease ->
-            {noreply, Monitored}
+        none ->
+            {noreply, Monitored};
+        {_HeldOrLost, Id} ->
+            {noreply, monitor_names(redwall_registry_db:names_of_session(Db, Id), Id, Monitored)}
     end.
 
 handle_call({register_name, Name, Pid}, _From, State = #state{db = Db}) ->

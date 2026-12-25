@@ -68,15 +68,15 @@ properties_violated(Seeds, Config) ->
 determinism_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         lists:foreach(
-            fun(Seed) ->
-                Opts = opts(Seed, #{}),
+            fun({Seed, Config}) ->
+                Opts = opts(Seed, Config),
                 [First, Second] = [run(Opts) || _ <- [1, 2]],
                 ?assertEqual(maps:get(trace, First), maps:get(trace, Second), {seed, Seed}),
                 ?assertEqual(ok, eta_run:audit(First), {seed, Seed, eta_run:summary(First)}),
                 Replayed = eta_run:replay(redwall_registry_dst, maps:get(trace, First), Opts),
                 ?assertEqual({maps:get(outcome, First), 0}, {maps:get(outcome, Replayed), maps:get(skipped, Replayed)}, {seed, Seed})
             end,
-            lists:seq(1, 5)
+            [{Seed, #{}} || Seed <- lists:seq(1, 5)] ++ [{Seed, #{supervisor_stops => true, stops => false}} || Seed <- [1, 2]]
         )
     end}.
 
@@ -112,12 +112,12 @@ node_stays_down_test_() ->
     end}.
 
 %% Runs in which the lease of a node with registered processes ends. With
-%% the kill in `redwall_registry_lease' turned off by hand on 2026-12-24,
-%% each of these seeds violated `unique' or `final'. The seeds 14, 16 and 40
-%% of `faults_1_test_' and `faults_2_test_' did so too.
+%% the kill in `redwall_registry_lease' turned off by hand on 2026-12-25,
+%% each of these seeds violated `unique' or `final'. The seed 26 of
+%% `faults_2_test_' did so too.
 lease_ends_test_() ->
     {timeout, ?TIMEOUT, fun() ->
-        sweep("lease ends", [61, 97, 107, 159, 162, 166, 215, 243, 323, 325, 340, 348, 350], #{})
+        sweep("lease ends", [42, 57, 97, 122, 128, 150, 159, 171, 190, 205, 219, 234, 271, 289, 305, 332], #{})
     end}.
 
 %% Runs with faults and kills of `redwall_registry_monitor' and
@@ -130,6 +130,21 @@ crashes_shard(Shard, Seeds) ->
         Stats = sweep(io_lib:format("crashes ~b", [Shard]), Seeds, #{crashes => true}),
         ?assert(maps:get(registered, Stats, 0) > 40, Stats),
         ?assert(maps:get(crashes, Stats, 0) >= 80, Stats)
+    end}.
+
+%% Runs with faults and kills of `redwall_registry_sup'. No client stops a
+%% process, so that more processes are registered at each kill. 80 seeds in
+%% 2 shards.
+supervisor_stops_1_test_() -> supervisor_stops_shard(1, lists:seq(1, 40)).
+supervisor_stops_2_test_() -> supervisor_stops_shard(2, lists:seq(41, 80)).
+
+supervisor_stops_shard(Shard, Seeds) ->
+    {timeout, ?TIMEOUT, fun() ->
+        Stats = sweep(io_lib:format("supervisor stops ~b", [Shard]), Seeds, #{supervisor_stops => true, stops => false}),
+        ?assert(maps:get(registered, Stats, 0) > 80, Stats),
+        ?assert(maps:get(supervisor_stops, Stats, 0) >= 80, Stats),
+        ?assert(maps:get(cut_off, Stats, 0) >= 80, Stats),
+        ?assert(maps:get(supervisor_rows, Stats, 0) >= 40, Stats)
     end}.
 
 %% A planted defect: a registration reads and writes in two transactions.
@@ -145,4 +160,13 @@ split_register_is_found_test_() ->
 unmonitored_is_found_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ?assertEqual([final], properties_violated(lists:seq(1, 5), #{mode => unmonitored, faults => false}))
+    end}.
+
+%% A planted defect: no process kills the registered processes after the end
+%% of `redwall_registry_sup'.
+no_table_kill_is_found_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        Properties = properties_violated(lists:seq(1, 40), #{mode => no_table_kill, supervisor_stops => true, stops => false}),
+        ?debugFmt("no_table_kill: ~0p", [Properties]),
+        ?assert(lists:member(unique, Properties), Properties)
     end}.
