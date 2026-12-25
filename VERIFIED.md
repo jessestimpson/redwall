@@ -51,11 +51,13 @@ test supports no entry in this file.
 [docs/verification.md](docs/verification.md), "Example-based tests", lists
 what these tests cover.
 
-The four models are [formal/Recovery.tla](formal/Recovery.tla),
+The five models are [formal/Recovery.tla](formal/Recovery.tla),
 [formal/Resolver.tla](formal/Resolver.tla),
-[formal/Watch.tla](formal/Watch.tla) and
-[formal/Session.tla](formal/Session.tla). The models are separate. No
-model contains two of the four subjects.
+[formal/Watch.tla](formal/Watch.tla),
+[formal/Session.tla](formal/Session.tla) and
+[formal/Owned.tla](formal/Owned.tla). The models are separate. No model
+contains two of the five subjects. `Owned.tla` is a model of a proposal for
+a feature that redwall does not have, so no entry is about it.
 
 ## Assumptions
 
@@ -388,8 +390,8 @@ Every run has:
 
 | Method | Changes that the method must reject | Count |
 |---|---|---|
-| `TLC` | Configs with a planted bug. Each config produces a counterexample. | 19: 7 of Recovery, 3 of Resolver, 3 of Watch, 6 of Session |
-| `TLC` | Reachability configs. Each config reaches a state that the properties depend on. | 26 |
+| `TLC` | Configs with a planted bug. Each config produces a counterexample. | 25: 7 of Recovery, 3 of Resolver, 3 of Watch, 6 of Session, 6 of Owned |
+| `TLC` | Reachability configs. Each config reaches a state that the properties depend on. | 32 |
 | `SIM` | Planted defects in the code or in the harness. Each one is found by an invariant or by a check at the end of a run. `watch_no_trigger` and `watch_no_verify` are also found in the runs with clears, and `watch_no_trigger` in the runs of `H6`. `row_before_history` is found only in a run with preemption points: at seed 11 of the runs with the pop of `G4`, and in none of the 60 runs of seeds 1 to 60 without the option. The 6 planted defects of the sessions are found in the runs of `S1`: `session_long_lease` and `session_no_fence` by `session_lease`, `session_no_check` and `session_no_clear` by `session_keys`, `session_clear_all` by `session_range`, and `session_no_end` by `session_final`. `rate_commit` is found by `rejected_not_in_log`, and `rate_lose` by `commit_answered`. | 40 |
 | `SIM` | Defects that were planted in the source on 2026-11-23 and are not in the repository | 6 |
 | `GEN` | Mutations of the source ([test/mutations.sh](test/mutations.sh)): 3 for `T3`, one for each test, 1 for `C1`, 2 for `C2`, 1 for `C3`, 1 for `X4` and 1 for `C5` | 9 |
@@ -458,8 +460,8 @@ this file is also not verified. [docs/verification.md](docs/verification.md),
   clocks differ by more than `A9` permits.
 - **The code against `Resolver.tla` and `Watch.tla`.** Trace validation
   covers `Recovery.tla` and `Session.tla` only. No model contains two of the
-  four subjects, so the composition of the models is an argument.
-- **Liveness.** `W2` is the only liveness property of a model. `E2`, `E3`,
+  five subjects, so the composition of the models is an argument.
+- **Liveness.** `W2` is the only liveness property of a model of redwall. `E2`, `E3`,
   `H3`, `H5`, `H6`, `P5`, `S5` and `B2` are generated checks of the end of
   a run. No check supports a bound of the lag of a StorageServer or a lowest
   commit rate.
@@ -505,7 +507,7 @@ this file is also not verified. [docs/verification.md](docs/verification.md),
 | `SIM` | `make dst` | about 10 minutes | Yes, on each push | |
 | `TRACE` | `make trace`. The command needs Java. | 9 minutes with 4 nodes | Yes, on each push | |
 | `PORC` | `make porcupine`. The command needs Go. | about 7 minutes with 8 nodes | Yes, on each push | |
-| `TLC`, quick configs | `make tlc` | about 10 minutes | Yes, on each change in `formal/` | 2026-12-21: the 13 configs that must pass passed, and the 19 configs with a planted bug and the 26 reachability configs each produced a violation, in 9 min 27 s. |
+| `TLC`, quick configs | `make tlc` | about 20 minutes | Yes, on each change in `formal/` | 2026-12-24: the 17 configs that must pass passed, and the 25 configs with a planted bug and the 32 reachability configs each produced a violation, in 18 min 45 s. |
 | `TLC`, Recovery with 3 epochs | `make tlc-long` | about 4 hours | On a manual start | Commit `1b56582` of 2026-11-22. `Recovery.tla` has changed only in comments since that commit. |
 
 The 3-epoch bounds of `R1` to `R5`, `R7` and `R8` rest on the last row.

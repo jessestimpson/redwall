@@ -1,8 +1,8 @@
 # Owned keys of a session
 
 Status: proposal. The design is of 2026-12-24. redwall does not have this
-feature. The first step of the work, the futures of `redwall:get/2`, is done.
-See [Futures of reads](#futures-of-reads).
+feature. Two steps of the work are done: the futures of `redwall:get/2`, and
+the model of the owned keys. See [Changes](#changes).
 
 This document describes keys that belong to a session and that are outside
 the key range of the session. The ClusterController clears these keys after
@@ -166,6 +166,8 @@ The ClusterController runs the cleanup in this way:
 - One process performs the cleanup, one transaction after another. The process
   is not the process of the transactions for the sessions (`session_job`), so a
   long cleanup does not delay the start or the end of another session.
+- The process takes the sessions with an end record in turn, so that a session
+  whose cleanup fails does not stop the cleanup of another session.
 - If the process stops, or a transaction has no result, the leader starts the
   cleanup again at the next poll. The end record is still in the database.
 
@@ -337,12 +339,12 @@ record, and the owned keys of the sessions that it ends are abandoned.
 The order of the work:
 
 1. The futures of `get/2`. This step is done.
-2. The model of the owned keys.
+2. The model of the owned keys, `formal/Owned.tla`. This step is done.
 3. `set_owned/4`, `get_owned/2`, `clear_owned/3`, `owned/2`, `is_open/2`, the
    end record and the cleanup, with the simulation.
 4. `redwall_registry` on owned keys, with a stop of the supervisor in its
    simulation.
-5. `close/2`.
+5. `close/2`, with its part of the model `formal/Session.tla`.
 
 ## Verification
 
@@ -355,18 +357,19 @@ time. The clients of the simulation also start such reads.
 
 ### Model
 
-`formal/Session.tla` gets the owners of the owned keys, the ownership rows and
-the end records. New actions are a transaction of a client that sets an owned
-key, a transaction that takes a key of an ended session, one transaction of the
-cleanup, and a request to end a session.
+[formal/Owned.tla](../formal/Owned.tla) is the model of the owned keys, their
+ownership rows, the end records and the cleanup. It is a model of its own, and
+not a part of `formal/Session.tla`, because the cleanup does not depend on the
+lease. [formal/README.md](../formal/README.md) has the bounds and the results.
+All configs passed on 2026-12-24.
 
 | Property | Statement |
 |---|---|
 | `RowsMatch` | R-1 |
 | `NoAbandonedKey` | R-2 |
-| `ForeignKeyKept` | A transaction of the cleanup clears no key of an open session |
-| `LeaseSafe` | The present invariant, with a request to end a session |
+| `ForeignKeyKept` | A transaction of the cleanup clears no key of another session |
 | `CleanupEnds`, a temporal property | Each owned key of an ended session is cleared or gets another owner, under fairness of the leader |
+| `RecordsEnd`, a temporal property | Each end record is cleared, under fairness of the leader |
 
 | Planted bug | Property that must fail |
 |---|---|
@@ -375,7 +378,22 @@ cleanup, and a request to end a session.
 | `set_owned/4` keeps the ownership row of the earlier owner | `RowsMatch` |
 | The cleanup clears the end record while rows remain | `NoAbandonedKey` |
 | The cleanup does not compare the owner, and `set_owned/4` keeps the row of the earlier owner | `ForeignKeyKept` |
-| `close/2` sends the request before the end of the lease | `LeaseSafe` |
+
+The model gave these results for the design:
+
+- `RowsMatch`, `NoAbandonedKey` and `ForeignKeyKept` hold with two leaders that
+  clean one session at the same time, and with a second transaction that ends
+  a session after its cleanup.
+- The cleanup of each session must run again and again until it succeeds. If
+  the cleanup of one session always fails, and the leader only completes the
+  cleanup of other sessions, the keys of the first session stay.
+- `ForeignKeyKept` also holds without the read of the owned keys in the
+  cleanup, if every application uses the functions of this document.
+
+The function `close/2` depends on the lease, so step 5 of the work adds it to
+`formal/Session.tla`: a request to end a session, the invariant `LeaseSafe`,
+and the planted bug that `close/2` sends the request before the end of the
+lease.
 
 ### Simulation
 

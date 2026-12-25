@@ -323,7 +323,7 @@ Each module also has its design in its module documentation.
 | Simulation | The whole system under the scheduler and the simulated network of [eta](https://github.com/jessestimpson/eta), with kills, partitions, and lost and delayed messages. 100 tests with about 3,230 seeds and 40 planted defects | `make dst` | about 10 minutes |
 | Strict serializability | The client histories of 400 simulation runs, with [Porcupine](https://github.com/anishathalye/porcupine), a checker that shares no code with redwall. 18 tests with 9 planted defects | `make porcupine` | 7 minutes |
 | Trace validation | 220 simulation runs are behaviours of the TLA+ model of the logging protocol, the recovery, the read versions and the StorageServer, and 280 simulation runs with sessions are behaviours of the TLA+ model of the sessions, checked with TLC. 26 tests with 12 planted defects | `make trace` | 9 minutes |
-| Model checking | Four TLA+ models with TLC: the logging protocol, the recovery, the read versions and the StorageServer; the Resolver; the watch; and the sessions. 19 planted bugs | `make tlc` | about 10 minutes |
+| Model checking | Five TLA+ models with TLC: the logging protocol, the recovery, the read versions and the StorageServer; the Resolver; the watch; the sessions; and a proposal for keys that belong to a session. 25 planted bugs | `make tlc` | about 20 minutes |
 | Model checking | The recovery with 3 epochs | `make tlc-long` | about 4 hours |
 
 The simulation checks 21 invariants after every step, for example: no

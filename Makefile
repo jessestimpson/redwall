@@ -76,7 +76,7 @@ bench:
 
 # Model checking with TLC. This target needs Java. formal/README.md states
 # which configs a change needs: `formal/check_all.sh resolver' takes about
-# 30 seconds, `make tlc' about 10 minutes and `make tlc-long' about 4 hours.
+# 30 seconds, `make tlc' about 20 minutes and `make tlc-long' about 4 hours.
 tlc:
 	formal/check_all.sh quick
 

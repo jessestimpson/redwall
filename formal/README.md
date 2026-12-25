@@ -1,6 +1,6 @@
 # Formal model
 
-The directory has four models:
+The directory has five models:
 
 | Model | Contents | Module for model checking |
 |---|---|---|
@@ -8,6 +8,7 @@ The directory has four models:
 | [Resolver.tla](Resolver.tla) | The Resolver and the versions that protect a Resolver without history (paper, section 2.4.2 and Algorithm 1) | [MCResolver.tla](MCResolver.tla) |
 | [Watch.tla](Watch.tla) | The watch: the request to the StorageServer, the answer, and the read of the client after the answer (FoundationDB 7.3, `watchValue` and `watchWaitForValueChange`). The paper does not describe watches | [MCWatch.tla](MCWatch.tla) |
 | [Session.tla](Session.tla) | The sessions of the workers: the lease of a worker, the transactions of the leaders that open and end sessions, and the writes of clients to the key range of a session. FoundationDB has no sessions of workers | [MCSession.tla](MCSession.tla) |
+| [Owned.tla](Owned.tla) | A proposal: the owned keys of a session, and the cleanup of these keys after the end of the session. FoundationDB has no sessions of workers | [MCOwned.tla](MCOwned.tla) |
 
 The models are separate:
 
@@ -20,6 +21,9 @@ The models are separate:
 - A session depends on the transactions of the database only. In
   `Session.tla`, a transaction of a leader is one atomic step, and the
   database is three values.
+- The cleanup of the owned keys depends on the start and the end of a
+  session only, and not on the lease. `Owned.tla` has no workers and no
+  clocks. `SessionSafe` already has 17 million states without owned keys.
 
 ## Contents of Recovery.tla
 
@@ -156,6 +160,34 @@ keys inside a key range, or the subscribers of the events of a session.
    term of the leader.
 5. A new leader gives each session that it reads from the database
    `Grace` from the time of the result of its first transaction.
+
+## Contents of Owned.tla
+
+`Owned.tla` is a model of a proposal. redwall does not have owned keys.
+[docs/owned-keys.md](../docs/owned-keys.md) has the design and the terms.
+
+| Part | In the model |
+|---|---|
+| Session | `Open` starts a session, and `End` ends it at any time. `EndAgain` is a second transaction that ends the same session, also after the cleanup |
+| Database | The open sessions, the end records, the owner of each owned key, and the ownership rows |
+| Transaction of a client | Two steps. `SetBegin` has the reads of `set_owned/4`, and `ClearBegin` has the read of `clear_owned/3`. `TxnCommit` is the commit |
+| Transaction of the cleanup | Two steps. `CleanBegin` reads at most `Batch` ownership rows, and the owned key of each row. `CleanCommit` is the commit. `CleanLose` stops the process before the commit |
+| Conflict | A commit fails if another commit has written a key that the transaction read. The range read of a full batch conflicts up to the last row of the batch only |
+
+The model does not contain workers, leases, clocks, terms, the values of the
+owned keys, a reset of the database, or an application that changes an owned
+key with `redwall:set/3` or `redwall:clear/2`.
+
+`CleanupEnds` and `RecordsEnd` are liveness properties. They need two fairness
+conditions for one leader and for each session:
+
+1. The leader starts the cleanup of a session with an end record again and
+   again.
+2. If the cleanup of a session starts again and again, its transaction reaches
+   the commit again and again. The process of the cleanup can stop any number
+   of times between these commits.
+
+Clients and the other leaders have no fairness condition.
 
 ## Trace validation
 
@@ -326,6 +358,11 @@ Limitations:
 | Session | `LeaseSafe` | While the lease of a worker lasts, the session of the worker is open |
 | Session | `KeysOfOpen` | The database has a key in the key range of an open session only |
 | Session | `OneHolder` | No two workers have a lease that lasts for one session |
+| Owned | `RowsMatch` | A session is the owner of a key exactly if the session has the ownership row of the key |
+| Owned | `NoAbandonedKey` | A session with an ownership row is open or has an end record |
+| Owned | `ForeignKeyKept` | The cleanup of a session clears no key of another session |
+| Owned | `CleanupEnds` (temporal property) | Each owned key of an ended session is cleared or gets another owner |
+| Owned | `RecordsEnd` (temporal property) | Each end record is cleared |
 
 ## Configs and results
 
@@ -334,7 +371,8 @@ All Recovery configs have 3 LogServers, a replication degree of 2 and a
 versions and a `MaxStep` of 2. All Watch configs have 2 values. All
 Session configs have a `Timeout` of 1. The results are from one machine
 with 10 processors, on 2026-11-22 for Recovery and Resolver, on
-2026-11-24 for Watch, and on 2026-12-21 for Session.
+2026-11-24 for Watch, on 2026-12-21 for Session, and on 2026-12-24 for
+Owned.
 
 ### Configs that must pass
 
@@ -355,6 +393,10 @@ with 10 processors, on 2026-11-22 for Recovery and Resolver, on
 | `SessionDrift` | 1 worker, 1 leader, 1 session, no restart, clock times 0 to 4, `Grace` 3, `Drift` 1, 1 stopped transaction that commits later | As `SessionSafe` | 605,900 | 5 s |
 | `SessionKeys` | 1 worker, 1 transaction of a client at a time, 1 leader, 1 session, no restart, clock times 0 to 3, `Grace` 2, `Drift` 0, 1 stopped transaction that commits later | As `SessionSafe` | 249,010 | 2 s |
 | `SessionZombie` | 1 worker, 2 leaders, 1 session for each leader, no restart, clock times 0 and 1, `Grace` 1, `Drift` 0, 1 stopped transaction that commits later | As `SessionSafe` | 1,979,727 | 17 s |
+| `OwnedSafe` | 3 sessions, 2 owned keys, 2 clients, 2 leaders, `Batch` 1, 1 second end of a session | `RowsMatch`, `NoAbandonedKey`, `ForeignKeyKept` | 9,888,874 | 41 s |
+| `OwnedBatch` | 2 sessions, 3 owned keys, 2 clients, 2 leaders, `Batch` 2, 1 second end of a session | As `OwnedSafe` | 3,638,700 | 16 s |
+| `OwnedCleanup` | 2 sessions, 3 owned keys, 1 client, 2 leaders, `Batch` 1, 1 second end of a session | As `OwnedSafe`, and the temporal properties `CleanupEnds` and `RecordsEnd` | 56,456 | 47 s |
+| `OwnedNoCompare` | As `OwnedSafe`, with `CompareOwner = FALSE` | As `OwnedSafe` | 9,888,874 | 58 s |
 
 Every config also checks `TypeOK`. Only `SessionKeys` has a transaction
 of a client, so `KeysOfOpen` has no key to check in the other 5 Session
@@ -386,6 +428,12 @@ Each config must produce a counterexample.
 | `SessionShortGrace` | `Grace = 2` with a `Timeout` of 1 and a `Drift` of 1 | `LeaseSafe` | 1 s |
 | `SessionNoCheck` | `Check = FALSE` | `KeysOfOpen` | under 1 s |
 | `SessionNoClear` | `Clear = FALSE` | `KeysOfOpen` | under 1 s |
+| `OwnedNoEndRecord` | `EndRecord = FALSE` | `NoAbandonedKey` | under 1 s |
+| `OwnedNoCheck` | `CheckSession = FALSE` | `NoAbandonedKey` | under 1 s |
+| `OwnedKeepRow` | `MoveRow = FALSE` | `RowsMatch` | under 1 s |
+| `OwnedClearRecord` | `KeepRecord = FALSE` | `NoAbandonedKey` | under 1 s |
+| `OwnedClearForeign` | `MoveRow = FALSE` and `CompareOwner = FALSE` | `ForeignKeyKept` | under 1 s |
+| `OwnedNoCleanup` | `EndRecord = FALSE` | `CleanupEnds` | 1 s |
 
 - **`RecoveryAckReplicasOnly`**. A Proxy answers a client after the `K`
   LogServers that store the body have persisted the LSN. A LogServer that
@@ -459,6 +507,28 @@ Each config must produce a counterexample.
 - **`SessionNoClear`**. The end of a session clears the key of the
   session and not its key range.
 
+- **`OwnedNoEndRecord`**. A session with an owned key ends. No record names
+  the session, so no leader finds its ownership rows.
+- **`OwnedNoCheck`**. A session ends, and its cleanup clears the end record.
+  A client then sets an owned key of the session.
+- **`OwnedKeepRow`**. A session takes a key of another session, and the
+  ownership row of the first session stays.
+- **`OwnedClearRecord`**. A session has 2 owned keys. The first transaction
+  of the cleanup reads 1 row and clears the end record.
+- **`OwnedClearForeign`**. A session takes a key of another session, and the
+  row of the first session stays. The cleanup of the first session clears the
+  key of the second session.
+- **`OwnedNoCleanup`**. A session has no end record, so no cleanup starts.
+
+### The read of the owned keys in the cleanup
+
+`OwnedNoCompare` passes without the read of the owned keys in the cleanup
+(`CompareOwner = FALSE`). `OwnedClearForeign` has the same constant, and fails
+because `set_owned/4` also keeps the row of the earlier owner. The read is
+therefore necessary only if a row can name a key of another session. The
+design keeps the read, because an application can cause that state with
+`redwall:set/3`.
+
 ### The smallest gap
 
 `ResolverSmallestGap` passes with a `Gap` of 2 and a window of 3, and
@@ -500,8 +570,14 @@ Each config must reach the state that its invariant says is never reached.
 | `SessionReachEndWithDrift` | A transaction ends the session of a worker, with a `Drift` of 1 |
 | `SessionReachLateCommit` | A transaction whose process stopped before the commit ends the session of a worker |
 | `SessionReachStaleRead` | The read of a worker returns an earlier term than the term of the coordinated state |
+| `OwnedReachTake` | A client takes a key of an ended session before the cleanup |
+| `OwnedReachLateSet` | The end of a session makes a commit of `set_owned/4` fail |
+| `OwnedReachCleanConflict` | A commit of a client makes the commit of a cleanup fail |
+| `OwnedReachTwoCleanups` | Two leaders clean the same rows of one session |
+| `OwnedReachSecondBatch` | The cleanup of a session needs more than one transaction |
+| `OwnedReachRecordAgain` | A session has an end record after a second end, and has no ownership row |
 
-All 26 configs reach their state in 2 s or less, except
+All 32 configs reach their state in 2 s or less, except
 `SessionReachSwitch`, which takes 9 s.
 
 ### The smallest grace
@@ -532,7 +608,8 @@ invariant now applies to the records of clients, and the comments in
 ./check_all.sh watch               # the Watch configs, about 40 seconds
 ./check_all.sh session             # the Session configs, about 5 minutes
 ./check_all.sh recovery            # the quick Recovery configs, about 5 minutes
-./check_all.sh quick               # resolver, watch, session and recovery
+./check_all.sh owned               # the Owned configs, about 3 minutes
+./check_all.sh quick               # resolver, watch, session, owned and recovery
 ./check_all.sh long                # the Recovery configs with 3 epochs, about 4 hours
 ```
 
@@ -548,6 +625,7 @@ every config. The rule is:
 | `Resolver.tla` or `MCResolver.tla` | `./check_all.sh resolver` | about 30 seconds |
 | `Watch.tla` or `MCWatch.tla` | `./check_all.sh watch` | about 40 seconds |
 | `Session.tla` or `MCSession.tla` | `./check_all.sh session`, and `make trace` | about 5 minutes, and 9 minutes |
+| `Owned.tla` or `MCOwned.tla` | `./check_all.sh owned` | about 3 minutes |
 | `Recovery.tla` or `MCRecovery.tla` | `./check_all.sh recovery` | about 5 minutes |
 | `Recovery.tla`, before the end of a milestone or before a release | `./check_all.sh long`, as a background job | about 4 hours |
 
@@ -561,15 +639,21 @@ again.
 
 - The bounds are small: 3 LogServers, at most 3 epochs and 7 versions in
   Recovery; 2 keys, 3 transactions and at most 3 epochs in Resolver; at
-  most 2 workers, 2 leaders, 2 sessions and 5 clock times in Session.
-- The four models are not composed. Session assumes that a transaction
+  most 2 workers, 2 leaders, 2 sessions and 5 clock times in Session; at
+  most 3 sessions, 3 owned keys, 2 clients and 2 leaders in Owned.
+- The five models are not composed. Session assumes that a transaction
   of a leader is one atomic step, and that the commit of a client fails
   after a commit that cleared a key that the client read. Resolver
   states the second assumption as `NoConflict`. Resolver assumes that a recovery keeps
   every record, and Recovery treats every transaction as admitted. Watch
   assumes that a read at a read version returns the value of the last
   acknowledged record, which Recovery states as `StorageSafe` and
-  `StorageComplete`.
+  `StorageComplete`. Owned assumes that no session has the identifier of an
+  ended session. `Session.tla` gives each session a new identifier.
+- Owned is a model of a proposal. No code of redwall has its rules, and no
+  trace validation covers it.
+- The liveness properties of Owned are checked with 1 client, 2 sessions and
+  3 owned keys only.
 - Watch has one key, one watch, one StorageServer, 2 values, at most 6
   LSNs and at most 2 recoveries. It has no LogServers and no epochs.
 - Recovery has no keys and no values. `StorageSafe` and `StorageComplete`
@@ -588,8 +672,8 @@ again.
   version.
 - A Sequencer whose lock fails is not modelled, because that Sequencer
   changes nothing.
-- Recovery, Resolver and Session check safety only. Watch has one
-  liveness property, `Fires`. No property states that a leader ends the
+- Recovery, Resolver and Session check safety only. Watch has the
+  liveness property `Fires`, and Owned has `CleanupEnds` and `RecordsEnd`. No property states that a leader ends the
   session of a stopped worker.
 - No Session config has 2 workers with 2 leaders, a restart with 2
   leaders, a transaction of a client with 2 leaders or with a restart,

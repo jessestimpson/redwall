@@ -311,6 +311,12 @@ functions. The remaining parts, in the planned order:
       with clocks that differ, a leader of an earlier term, a write of
       a client at the time of the end of its session, and a
       transaction of a leader without a result.
+- [x] Model the owned keys of a session, in the separate model
+      `formal/Owned.tla`. [docs/owned-keys.md](docs/owned-keys.md) is the
+      design.
+- [ ] Owned keys of a session: the functions of `redwall_session`, the
+      cleanup by the ClusterController, and their simulation. Then the
+      use in `layers/redwall_registry`, and `redwall_session:close/2`.
 - [ ] Check the lease of a session with clocks that differ between the
       nodes, and check the events of a subscriber, in the simulation.
 - [x] Validate the traces of the simulation runs with sessions against

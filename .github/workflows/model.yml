@@ -23,6 +23,7 @@ on:
           - resolver
           - watch
           - session
+          - owned
           - recovery
           - quick
           - long
