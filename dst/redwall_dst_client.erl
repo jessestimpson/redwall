@@ -15,6 +15,7 @@
 -export([term_key/0, change_coordinators/4, replace_coordinator/3]).
 -export([b_transaction/5, b_final/3]).
 -export([session_write/3, session_late_write/3, session_audit/2, session_auditor/2]).
+-export([owned_write/3, owned_take/4, owned_late_write/3]).
 
 %% Starts the process of a new epoch and waits for the end of its
 %% recovery. This is the work of a ClusterController. The runs without the
@@ -149,7 +150,18 @@ with_candidate(Options, true, Tab, Node, Mode) ->
 %%   every session.</li>
 %% <li>`session_no_end': the `grace_ms' of the ClusterController is
 %%   1,000,000,000, so a leader ends no session.</li>
+%% <li>`owned_no_end_record': the end of a session writes no end
+%%   record.</li>
+%% <li>`owned_clear_record': each transaction of the cleanup clears the
+%%   end record.</li>
+%% <li>`owned_clear_foreign': the cleanup does not compare the owner of a
+%%   key with its session, and a client keeps the ownership row of the
+%%   earlier owner.</li>
+%% <li>`owned_no_cleanup': a leader performs no cleanup.</li>
 %% </ul>
+%%
+%% One transaction of the cleanup clears at most 1 or 2 owned keys, so that
+%% the cleanup of a session has several transactions.
 with_sessions(Options, Tab) ->
     case ets:lookup(Tab, sessions) of
         [] ->
@@ -160,7 +172,13 @@ with_sessions(Options, Tab) ->
                     session_long_lease -> #{timeout_ms => 3000, grace_ms => 4000};
                     _ -> #{timeout_ms => ?SESSION_TIMEOUT_MS, grace_ms => ?SESSION_GRACE_MS}
                 end,
-            Sessions = #{
+            [{cleanup_batch, Batch}] = ets:lookup(Tab, cleanup_batch),
+            NoCleanup = maps:from_list([{cleanup, false} || Mode =:= owned_no_cleanup]),
+            Sessions = NoCleanup#{
+                cleanup_batch => Batch,
+                end_record => Mode =/= owned_no_end_record,
+                keep_record => Mode =/= owned_clear_record,
+                compare => Mode =/= owned_clear_foreign,
                 timeout_ms => ?SESSION_TIMEOUT_MS,
                 grace_ms =>
                     case Mode of
@@ -267,6 +285,172 @@ session_late_write(Tab, C, Mode, Id, Tries) ->
             true
     end.
 
+%% A client of a run with owned keys, on a worker node. The client sets or
+%% clears 2 to 5 of the 24 owned keys of the run in one transaction. It
+%% selects the session as `session_write/3' does. 1 client in 6 clears the
+%% keys, and the other clients set them:
+%%
+%% <ul>
+%% <li>The client reads each key first. If the owner is another session
+%%   that is open, 2 clients in 3 leave the key in place.</li>
+%% <li>Otherwise the client sets the key with `redwall_session:set_owned/4'
+%%   to `{owned, C}'.</li>
+%% </ul>
+%%
+%% The client records the row `{owned_write, C}' before the commit, with
+%% the keys that it changes and the outcome `unknown'. It replaces the
+%% outcome after the commit: `{acked, Version}', `ended', `conflict', or
+%% `unknown' for another error. `takes' is the number of keys that the
+%% client took from a session that is not open.
+%%
+%% With the planted defect `owned_no_check', the transaction does not read
+%% the key of the session. With `owned_keep_row' and
+%% `owned_clear_foreign', it keeps the ownership row of the earlier owner.
+owned_write(Tab, C, R) ->
+    ?ETA_LABEL({owned_client, C}),
+    case owned_session(Tab, R) of
+        none ->
+            true;
+        Id ->
+            Keys = lists:usort([[owned, (R div 7 + 3 * I) rem 24] || I <- lists:seq(0, R rem 4 + 1)]),
+            Kind =
+                case R div 5 rem 6 of
+                    0 -> clear;
+                    _ -> set
+                end,
+            owned_write(Tab, C, R, Id, Kind, Keys)
+    end.
+
+%% A client of a run with owned keys, on a worker node. The harness starts
+%% the client when a leader has the session `Ended' in its list for the
+%% cleanup. The client sets the 3 highest keys that a client has set for
+%% that session, for the session of the worker of the node. The cleanup
+%% clears the keys in their order, so these keys are the last ones.
+owned_take(Tab, C, R, Ended) ->
+    ?ETA_LABEL({owned_client, C}),
+    Keys = lists:usort([
+        Key
+     || [#{id := Id, keys := Keys, kind := set, outcome := {acked, _}}] <- ets:match(Tab, {{owned_write, '_'}, '$1'}),
+        Id =:= Ended,
+        Key <- Keys
+    ]),
+    case {redwall_worker:session(worker_name()), Keys} of
+        {{held, Held}, [_ | _]} when Held =/= Ended ->
+            owned_write(Tab, C, R, Held, set, lists:nthtail(max(0, length(Keys) - 3), Keys));
+        _ ->
+            true
+    end.
+
+owned_session(Tab, R) ->
+    Held =
+        case redwall_worker:session(worker_name()) of
+            {held, HeldId} -> [HeldId];
+            {lost, LostId} when R rem 2 =:= 1 -> [LostId];
+            _ -> []
+        end,
+    Ended = [Id || [Id] <- ets:match(Tab, {{session_ended, '$1'}, '_'})],
+    case {R rem 8, Held, Ended} of
+        {0, _, [_ | _]} -> lists:nth(R div 8 rem length(Ended) + 1, Ended);
+        {_, [Id], _} -> Id;
+        _ -> none
+    end.
+
+owned_write(Tab, C, R, Id, Kind, Keys) ->
+    [{sessions, Mode}] = ets:lookup(Tab, sessions),
+    Tx = {redwall_transaction, Table} = redwall:create_transaction(session_db(Tab)),
+    Row = #{id => Id, kind => Kind, keys => [], takes => 0, outcome => unknown},
+    Record = fun(Changes) -> true = ets:insert(Tab, {{owned_write, C}, maps:merge(Row, Changes)}) end,
+    try
+        Taken = [owned_change(Tx, Kind, Mode, Id, Key, {owned, C}, R rem 3 =:= 0) || Key <- Keys],
+        Changed = #{
+            keys => [Key || {Key, Change} <- lists:zip(Keys, Taken), Change =/= none],
+            takes => length([take || take <- Taken])
+        },
+        true = Record(Changed),
+        try redwall:wait(redwall:commit(Tx)) of
+            ok -> Record(Changed#{outcome => {acked, redwall:get_committed_version(Tx)}})
+        catch
+            error:{redwall_error, 1020} -> Record(Changed#{outcome => conflict});
+            error:{redwall_error, _Code} -> Record(Changed)
+        end
+    catch
+        error:{session_ended, Id} -> Record(#{outcome => ended});
+        %% The transaction has not reached its commit.
+        error:{redwall_error, _} -> Record(#{outcome => failed})
+    after
+        ets:delete(Table)
+    end.
+
+%% Changes one owned key. Returns `take' if the client took the key from a
+%% session that is not open, `change' for another change, and `none' if it
+%% left the key in place.
+owned_change(Tx, clear, _Mode, Id, Key, _Value, _Replace) ->
+    Before = redwall_session:get_owned(Tx, Key),
+    ok = redwall_session:clear_owned(Tx, Id, Key),
+    case Before of
+        {Id, _} -> change;
+        _ -> none
+    end;
+owned_change(Tx, set, Mode, Id, Key, Value, Replace) ->
+    case redwall_session:get_owned(Tx, Key) of
+        {Owner, _} when Owner =/= Id ->
+            case redwall_session:is_open(Tx, Owner) of
+                true when Replace ->
+                    ok = owned_set(Tx, Mode, Id, Key, Value, Owner),
+                    change;
+                true ->
+                    none;
+                false ->
+                    ok = owned_set(Tx, Mode, Id, Key, Value, Owner),
+                    take
+            end;
+        _ ->
+            ok = owned_set(Tx, Mode, Id, Key, Value, none),
+            change
+    end.
+
+%% With `owned_no_check', the client performs the writes of
+%% `redwall_session:set_owned/4' without the read of the key of the
+%% session.
+owned_set(Tx, owned_no_check, Id, Key, Value, Owner) ->
+    _ = Owner =/= none andalso redwall:clear(Tx, redwall_session:owned_row(Owner, Key)),
+    ok = redwall:set(Tx, Key, {redwall_owned, Id, Value}),
+    redwall:set(Tx, redwall_session:owned_row(Id, Key), true);
+owned_set(Tx, Mode, Id, Key, Value, Owner) ->
+    ok = redwall_session:set_owned(Tx, Id, Key, Value),
+    _ =
+        Owner =/= none andalso lists:member(Mode, [owned_keep_row, owned_clear_foreign]) andalso
+            redwall:set(Tx, redwall_session:owned_row(Owner, Key), true),
+    ok.
+
+%% A late write of a run with owned keys, on the node `clients'. The client
+%% waits for the end of a session as `session_late_write/3' does, and then
+%% sets owned keys for that session. It runs the transaction again after
+%% an error of the database, at most 100 times. The transaction waits for
+%% 1 s after the end of the session, so that the cleanup of the session
+%% can be complete.
+owned_late_write(Tab, C, I) ->
+    ?ETA_LABEL({owned_client, C}),
+    case session_await_end(Tab, 50) of
+        [] ->
+            true;
+        Ended ->
+            ok = timer:sleep(1000),
+            owned_late_write(Tab, C, I, lists:nth(I rem length(Ended) + 1, Ended), 100)
+    end.
+
+owned_late_write(_Tab, _C, _R, _Id, 0) ->
+    true;
+owned_late_write(Tab, C, R, Id, Tries) ->
+    true = owned_write(Tab, C, R, Id, set, [[owned, 24], [owned, 25], [owned, 26]]),
+    case ets:lookup(Tab, {owned_write, C}) of
+        [{_, #{outcome := Outcome}}] when Outcome =:= conflict; Outcome =:= failed ->
+            ok = timer:sleep(100),
+            owned_late_write(Tab, C, R, Id, Tries - 1);
+        _ ->
+            true
+    end.
+
 session_await_end(Tab, Tries) ->
     case [Id || [Id] <- ets:match(Tab, {{session_ended, '$1'}, '_'})] of
         [] when Tries > 0 ->
@@ -320,17 +504,21 @@ session_auditor_loop(Tab, C) ->
 %% <li>`session_range': the database does not have the key of an
 %%   acknowledged write, and the session of the key is open.</li>
 %% </ul>
+%%
+%% In a run with owned keys, the audit also reads the owned keys, the
+%% ownership rows and the end records (`owned_audit/6').
 audit(Tab, C, Final) ->
     Ended = [Id || [Id] <- ets:match(Tab, {{session_ended, '$1'}, '_'})],
     Acked = [{Id, Client} || [Client, #{id := Id, outcome := acked}] <- ets:match(Tab, {{session_write, '$1'}, '$2'})],
+    OwnedAcked = owned_acked(Tab),
     Tx = {redwall_transaction, Table} = redwall:create_transaction(session_db(Tab)),
     try
         Open = redwall_session:sessions(Tx),
         {Begin, End} = redwall_session:range(),
         Rows = redwall:wait(redwall:get_range(Tx, Begin, End)),
-        {Open, Rows, redwall:wait(redwall:get_read_version(Tx))}
+        {Open, Rows, owned_read(Tab, Tx), redwall:wait(redwall:get_read_version(Tx))}
     of
-        {Open, Rows, Version} ->
+        {Open, Rows, Owned, Version} ->
             Ids = [Id || {Id, _Node} <- Open],
             Keys = [{Id, Suffix} || {{'$redwall', session_key, [Id | Suffix]}, _Value} <- Rows],
             Detail = #{audit => C, read_version => Version, open => Ids},
@@ -342,7 +530,8 @@ audit(Tab, C, Final) ->
             ],
             _ = ets:update_counter(Tab, session_audits, 1, {session_audits, 0}),
             _ = ets:update_counter(Tab, session_audit_keys, length(Keys), {session_audit_keys, 0}),
-            _ = Final andalso ets:insert(Tab, {session_latest, #{open => Open, read_version => Version}}),
+            true = owned_audit(Tab, Owned, OwnedAcked, Ids, Detail),
+            _ = Final andalso ets:insert(Tab, {session_latest, Owned#{open => Open, read_version => Version}}),
             true
     catch
         error:{redwall_error, _Code} ->
@@ -350,6 +539,104 @@ audit(Tab, C, Final) ->
     after
         ets:delete(Table)
     end.
+
+%% The owned keys with their owners and values, the ownership rows and the
+%% end records, at the read version of the transaction. The result has no
+%% keys in a run without owned keys.
+owned_read(Tab, Tx) ->
+    case ets:member(Tab, owned) of
+        false ->
+            #{};
+        true ->
+            {Begin, End} = redwall_session:owned_rows(),
+            {KeyBegin, KeyEnd} = redwall_key:range([owned]),
+            #{
+                owned => [{Key, Id, Value} || {Key, {redwall_owned, Id, Value}} <- redwall:wait(redwall:get_range(Tx, KeyBegin, KeyEnd))],
+                rows => [{Id, Key} || {{'$redwall', session_owned, [Id, Key]}, true} <- redwall:wait(redwall:get_range(Tx, Begin, End))],
+                ended => redwall_session:ended(Tx)
+            }
+    end.
+
+%% The acknowledged change of each owned key with the highest commit
+%% version. Two transactions that change one key conflict, so they have
+%% different versions.
+owned_acked(Tab) ->
+    lists:foldl(
+        fun({Key, Change = #{version := Version}}, Acc) ->
+            case Acc of
+                #{Key := #{version := Higher}} when Higher > Version -> Acc;
+                _ -> Acc#{Key => Change}
+            end
+        end,
+        #{},
+        [
+            {Key, #{version => Version, client => C, kind => Kind, id => Id}}
+         || [C, #{keys := Keys, kind := Kind, id := Id, outcome := {acked, Version}}] <- ets:match(Tab, {{owned_write, '$1'}, '$2'}),
+            Key <- Keys
+        ]
+    ).
+
+%% Compares the owned keys of an audit with the sessions `Ids', which are
+%% open, and with the changes `Acked' that the clients had an answer for
+%% before the audit started. The violations are:
+%%
+%% <ul>
+%% <li>`owned_rows': an owned key has no ownership row of its owner, or an
+%%   ownership row names a key with another owner or an absent key.</li>
+%% <li>`owned_abandoned': a session has an ownership row, is not open, and
+%%   has no end record.</li>
+%% <li>`owned_kept': the database does not have the value of the last
+%%   acknowledged set of a key, the session of the set is open, and no
+%%   other client can have changed the key after the set.</li>
+%% </ul>
+%%
+%% The planted defect `owned_clear_foreign' also breaks `owned_rows' in
+%% most runs. The audit does not check `owned_rows' with that defect, so
+%% that the runs reach a violation of `owned_kept'.
+owned_audit(_Tab, Owned, _Acked, _Ids, _Detail) when map_size(Owned) =:= 0 ->
+    true;
+owned_audit(Tab, #{owned := Owned, rows := Rows, ended := Ended}, Acked, Ids, Detail) ->
+    [{sessions, Mode}] = ets:lookup(Tab, sessions),
+    Pairs = lists:sort([{Id, Key} || {Key, Id, _Value} <- Owned]),
+    _ =
+        Mode =/= owned_clear_foreign andalso Pairs =/= lists:sort(Rows) andalso
+            session_violation(Tab, owned_rows, Detail#{owned => Pairs, rows => Rows}),
+    _ = [
+        session_violation(Tab, owned_abandoned, Detail#{id => Id, key => Key, ended => Ended})
+     || {Id, Key} <- Rows, not lists:member(Id, Ids), not lists:member(Id, Ended)
+    ],
+    %% The changes of the clients after the read of the audit, so that they
+    %% include every change that the audit can have read.
+    Writes = [{C, Write} || [C, Write] <- ets:match(Tab, {{owned_write, '$1'}, '$2'})],
+    _ = [
+        session_violation(Tab, owned_kept, Detail#{key => Key, set => Set, found => lists:keyfind(Key, 1, Owned)})
+     || {Key, Set = #{kind := set, id := Id, client := C, version := Version}} <- lists:sort(maps:to_list(Acked)),
+        lists:member(Id, Ids),
+        not owned_explained(lists:keyfind(Key, 1, Owned), Key, Id, C, Version, Writes)
+    ],
+    _ = ets:update_counter(Tab, session_owned_audit_keys, length(Owned), {session_owned_audit_keys, 0}),
+    Waiting = length([Id || {_Key, Id, _Value} <- Owned, not lists:member(Id, Ids)]),
+    _ = ets:update_counter(Tab, session_owned_audit_ended, Waiting, {session_owned_audit_ended, 0}),
+    true.
+
+%% Whether the state of the key `Key' in an audit agrees with the
+%% acknowledged set of the client `C' at the version `Version'.
+owned_explained({_Key, Id, {owned, C}}, _, Id, C, _Version, _Writes) ->
+    true;
+owned_explained({_, _Id, {owned, Other}}, Key, _, _C, Version, Writes) ->
+    [] =/= [W || {Client, W = #{kind := set}} <- Writes, Client =:= Other, owned_can_follow(W, Key, Version)];
+owned_explained(false, Key, _Id, C, Version, Writes) ->
+    %% A client has cleared the key, or another session has taken the key
+    %% and has ended.
+    [] =/= [W || {Client, W} <- Writes, Client =/= C, owned_can_follow(W, Key, Version)].
+
+owned_can_follow(#{keys := Keys, outcome := Outcome}, Key, Version) ->
+    lists:member(Key, Keys) andalso
+        case Outcome of
+            {acked, Later} -> Later > Version;
+            unknown -> true;
+            _ -> false
+        end.
 
 session_violation(Tab, Property, Detail) ->
     ets:insert_new(Tab, {{session_violation, Property}, Detail}).
@@ -555,6 +842,9 @@ event(Tab, _Node, {sessions, #{ends := Ends, before := Before, open := Open}}) -
      || {Id, Node} <- Open -- Before
     ],
     true;
+event(Tab, _Node, {cleanup, Result}) ->
+    Count = ets:update_counter(Tab, events, 1, {events, 0}),
+    ets:insert(Tab, {{session_cleanup, Count}, Result});
 event(_Tab, _Node, _Event) ->
     true.
 

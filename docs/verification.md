@@ -7,8 +7,8 @@
 | Unit tests of `redwall_ra` | The coordinated state in a ra cluster of three servers on one node: the values, a restart, a second formation, coordinators that do not answer, concurrent locks while the leader stops, and a snapshot. A cluster of redwall on three nodes with a coordinator on each, and the stop of the node of the leader | `make coordinators` | 40 seconds, with the tests of `redwall_peace` and `redwall_postgres` |
 | Unit tests of `redwall_postgres` | The coordinated state in a PostgreSQL database: the values, 8 connections at the same time, the first use of a database without the table, a statement that another transaction blocks, a server that does not answer, a crash of the server, and a standby server. A cluster of redwall on one node, with a node that returns with the same name and with a new name. A cluster on three nodes that commits while PostgreSQL does not run | `make coordinators` | 40 seconds, with the tests of `redwall_peace` and `redwall_ra` |
 | Unit tests of `redwall_erlfdb` | The coordinated state in a FoundationDB database: the values, 8 processes at the same time, a coordinated state above the limit of a value, a server that does not answer, and the end of the process of the server. A cluster of redwall on one node, with a node that returns with the same name and with a new name. A cluster on three nodes that commits while FoundationDB does not run | `make coordinators-erlfdb` | 30 seconds |
-| Simulation | The LogServer, the recovery, the Sequencer, the Resolver, the Proxy and the StorageServer under the scheduler and the simulated network of eta, with kills, partitions, and lost and delayed messages. Changes and replacements of the coordinators, and two clusters on the same nodes | `make dst` | about 10 minutes |
-| Model checking | The logging protocol, the recovery, the read versions, the StorageServer and the Resolver, with 2 epochs, the watch, the sessions, and the proposal in [owned-keys.md](owned-keys.md) | `make tlc` | about 20 minutes |
+| Simulation | The LogServer, the recovery, the Sequencer, the Resolver, the Proxy and the StorageServer under the scheduler and the simulated network of eta, with kills, partitions, and lost and delayed messages. Changes and replacements of the coordinators, and two clusters on the same nodes. Sessions and owned keys | `make dst` | about 13 minutes |
+| Model checking | The logging protocol, the recovery, the read versions, the StorageServer and the Resolver, with 2 epochs, the watch, the sessions, and the owned keys of a session | `make tlc` | about 20 minutes |
 | Model checking | The logging protocol, the recovery and the StorageServer, with 3 epochs | `make tlc-long` | about 4 hours |
 
 The models have 19 planted bugs. TLC finds a counterexample for each. See
@@ -585,23 +585,22 @@ session ended before the last operation, and no seed found the planted
 defects `session_long_lease` and `session_no_check`. The runs now use
 the shorter times, the operation `session_cut` and the late writes.
 
-Results of `make dst` on 2026-12-21. The 93 tests of that run pass in
-596 s. The tests of the planted defects `session_clear_all` and
-`session_no_end` were added after that run:
+Results of `make dst` on 2026-12-25. The 112 tests of that run pass in
+782 s, with 8 tests at the same time:
 
 | Test | Runs | Result |
 |---|---|---|
-| `sessions_calm_test_` | 30 seeds, no faults | No violation. 240 sessions opened, 0 ended. 273 acknowledged writes of a key of a session, 154 audits. The mean length of a run is 1,044 ms |
-| `sessions_cuts_1_test_`, `sessions_cuts_2_test_` | 100 seeds, cuts of a worker node only | No violation. 663 cuts. 916 sessions opened, and the leaders reported the end of 117. 809 acknowledged writes, 192 writes with the error `session_ended`, 1 write that the Resolver rejected, 503 audits. The mean length of a run is 1,861 ms |
-| `sessions_faults_1_test_`, `sessions_faults_2_test_` | 100 seeds, every fault | No violation. 232 kills of a worker node, 58 partitions, 255 cuts. 853 sessions opened, 63 reported ends. 77 acknowledged writes, 60 writes with the error `session_ended`, 316 audits. The mean length of a run is 835 ms |
-| `sessions_partitions_test_` | 50 seeds, kills, and partitions between ClusterController nodes | No violation. 8 runs with two leaders at the same time. 427 sessions opened, 29 reported ends, 156 audits |
-| `sessions_determinism_test_` | 8 seeds, 3 runs each | Pass |
-| Planted defect `session_long_lease`: the lease of a worker lasts 3000 ms | Seeds from 1, cuts only | Found at seed 4, `session_lease` |
-| Planted defect `session_no_check`: a client does not call `redwall_session:check/2` | Seeds from 1, cuts only | Found at seed 8, `session_keys` |
-| Planted defect `session_no_clear`: the end of a session does not clear its key range | Seeds from 1, cuts only | Found at seed 4, `session_keys` |
-| Planted defect `session_clear_all`: the end of a session clears the key range of every session | Seeds from 1, cuts only | Found at seed 4, `session_range` |
-| Planted defect `session_no_fence`: the transaction of a ClusterController does not compare the terms, and a leader does not step down | Seeds from 1, partitions between ClusterController nodes | Found at seed 1, `session_lease`. |
-| Planted defect `session_no_end`: a leader ends no session | Seeds from 1, every fault | Found at seed 1, `session_final` |
+| `sessions_calm_test_` | 30 seeds, no faults | No violation. 240 sessions opened, 0 ended. 270 acknowledged writes of a key of a session, 161 audits. The mean length of a run is 1,063 ms |
+| `sessions_cuts_1_test_`, `sessions_cuts_2_test_` | 100 seeds, cuts of a worker node only | No violation. 625 cuts. 887 sessions opened, and the leaders reported the end of 120. 886 acknowledged writes, 162 writes with the error `session_ended`, 473 audits. The mean length of a run is 1,882 ms |
+| `sessions_faults_1_test_`, `sessions_faults_2_test_` | 100 seeds, every fault | No violation. 237 kills of a worker node, 64 partitions, 212 cuts. 852 sessions opened, 83 reported ends. 77 acknowledged writes, 73 writes with the error `session_ended`, 322 audits. The mean length of a run is 828 ms |
+| `sessions_partitions_test_` | 50 seeds, kills, and partitions between ClusterController nodes | No violation. 16 runs with two leaders at the same time. 431 sessions opened, 35 reported ends, 148 audits |
+| `sessions_determinism_test_` | 12 seeds, 3 runs each, of which 4 with owned keys | Pass |
+| Planted defect `session_long_lease`: the lease of a worker lasts 3000 ms | Seeds from 1, cuts only | Found at seed 2, `session_lease` |
+| Planted defect `session_no_check`: a client does not call `redwall_session:check/2` | Seeds from 1, cuts only | Found at seed 5, `session_keys` |
+| Planted defect `session_no_clear`: the end of a session does not clear its key range | Seeds from 1, cuts only | Found at seed 3, `session_keys` |
+| Planted defect `session_clear_all`: the end of a session clears the key range of every session | Seeds from 1, cuts only | Found at seed 2, `session_range` |
+| Planted defect `session_no_fence`: the transaction of a ClusterController does not compare the terms, and a leader does not step down | Seeds from 1, partitions between ClusterController nodes | Found at seed 18, `session_lease` |
+| Planted defect `session_no_end`: a leader ends no session | Seeds from 1, every fault | Found at seed 2, `session_final` |
 
 In each of the 6 tests, the run of the same seed without the defect
 passes.
@@ -621,6 +620,53 @@ the read and the commit of the end of its session, and a transaction of
 a leader whose process stops after the commit. Trace validation checks
 the 280 runs against the model. See "Trace validation" below, and
 [formal/README.md](../formal/README.md), "Contents of Session.tla".
+
+### Runs with owned keys
+
+The config `owned => true` adds owned keys to the runs with sessions.
+[dst/redwall_dst.erl](../dst/redwall_dst.erl), "Runs with owned keys",
+describes the runs:
+
+- A client on a worker node sets or clears 2 to 5 of 24 owned keys in one
+  transaction.
+- While a leader has a session in its list for the cleanup, 1 operation in
+  2 takes owned keys of that session for another session, and 1 operation
+  in 5 kills the node of the leader.
+- One transaction of the cleanup clears at most 1 or 2 owned keys.
+- An audit also reads the owned keys, the ownership rows and the end
+  records.
+- After the last operation, a client sets owned keys of a session that has
+  ended.
+
+| Invariant | Statement |
+|---|---|
+| `owned_rows` | Each owned key has the ownership row of its owner, and each ownership row names a key of its session |
+| `owned_abandoned` | Each session with an ownership row is open or has an end record |
+| `owned_kept` | The database has the last acknowledged value of an owned key, if the session of the set is open and no other client can have changed the key after the set |
+
+The check at the end of a run is `owned_final`: no end record remains, and
+the owner of each owned key is open.
+
+Results of `make dst` on 2026-12-25:
+
+| Test | Runs | Result |
+|---|---|---|
+| `owned_cuts_1_test_` to `owned_cuts_4_test_` | 100 seeds, cuts of a worker node and kills of a leader during a cleanup | No violation. 34 kills of a leader. 2,204 acknowledged transactions with owned keys, 23 owned keys taken from a session that was not open, 103 transactions that the Resolver rejected, 54 with the error `session_ended`. 287 transactions of the cleanup, 206 ownership rows cleared, 12 sessions with a cleanup by two leaders, 800 audits |
+| `owned_faults_1_test_`, `owned_faults_2_test_` | 50 seeds, every fault | No violation. 206 kills of a worker node. 79 acknowledged transactions with owned keys, 94 transactions of the cleanup, 26 ownership rows cleared, 234 audits. No owned key taken from an ended session, and no cleanup by two leaders |
+| Planted defect `owned_no_end_record`: the end of a session writes no end record | Seeds from 1, cuts and kills of a leader | Found at seed 3, `owned_abandoned` |
+| Planted defect `owned_no_check`: a client does not read the key of the session | Seeds from 1, cuts and kills of a leader | Found at seed 6, `owned_abandoned` |
+| Planted defect `owned_keep_row`: a client keeps the ownership row of the earlier owner | Seeds from 1, cuts and kills of a leader | Found at seed 1, `owned_rows` |
+| Planted defect `owned_clear_record`: each transaction of the cleanup clears the end record | Seeds from 1, cuts and kills of a leader | Found at seed 3, `owned_abandoned` |
+| Planted defect `owned_clear_foreign`: `owned_keep_row`, and the cleanup does not compare the owner of a key | Seeds from 1, cuts and kills of a leader | Found at seed 3, `owned_kept` |
+| Planted defect `owned_no_cleanup`: a leader performs no cleanup | Seeds from 1, cuts and kills of a leader | Found at seed 2, `owned_final` |
+
+Limits of these runs:
+
+- No client changes an owned key without the functions of
+  `redwall_session`.
+- Trace validation does not cover the owned keys, the ownership rows, the
+  end records or the cleanup.
+- No run has a batch of more than 2 owned keys.
 
 ### Runs with a limit of the commit rate
 
@@ -873,7 +919,7 @@ VERIFIED.md before the convention excluded example-based tests.
 | Subject | Removed entry | What the tests show | Tests |
 |---|---|---|---|
 | The recovery | `K9` | The recovery handles the first epoch, a second epoch with records to copy, 1 and 2 LogServers down, and two recoveries at the same time. | `test/redwall_recovery_tests.erl`: one Erlang node, with a `redwall_cstate_local` process as the coordinated state. |
-| Sessions | `S6` | `redwall_session:options/1` gives the defaults and rejects a `grace_ms` at or below the `timeout_ms`. On one Erlang node: a worker receives a session, `set/4` and `check/2` raise `session_ended` for a session that is not open, `range/2` selects the keys of a prefix, the session of a stopped worker ends after `grace_ms` with its key range cleared and a key outside the range kept, a new leader keeps the open sessions, a subscriber receives `lost`, `held` and `ended`, and a transaction of a lower term returns `superseded`. | The 4 tests of `test/redwall_session_tests.erl`. |
+| Sessions | `S6` | `redwall_session:options/1` gives the defaults and rejects a `grace_ms` at or below the `timeout_ms`. On one Erlang node: a worker receives a session, `set/4` and `check/2` raise `session_ended` for a session that is not open, `range/2` selects the keys of a prefix, the session of a stopped worker ends after `grace_ms` with its key range cleared and a key outside the range kept, a new leader keeps the open sessions, a subscriber receives `lost`, `held` and `ended`, and a transaction of a lower term returns `superseded`. The functions of the owned keys, a cleanup by the leader with a batch of 2, a key that `redwall:set/3` has replaced, and each transaction of a cleanup with a key that another session has taken. | The 5 tests of `test/redwall_session_tests.erl`. |
 | The application and two nodes | `U1` | On one Erlang node, the application starts without a cluster, and `redwall:open/0` raises `no_cluster`. `redwall:start_cluster/2` starts a cluster, a second call returns `{error, {already_started, Pid}}`, and `redwall:open/0` returns a database of that cluster. The database writes and reads before and after the stop of the process of an epoch. `redwall:stop_cluster/1` stops the worker, the candidate and the StorageServer of the cluster, and a second call returns `{error, not_found}`. The cluster starts again after the stop, and the stop of the application stops it. A coordinator that `start_cluster/2` starts keeps the coordinated state over a stop of the cluster and a stop of the application. On two Erlang nodes, a database with the Proxy of one node and the StorageServers of both nodes writes and reads on both nodes, and the worker of each node receives the same information about the database from the ClusterController. | `application_test_` in `test/redwall_cluster_controller_tests.erl` and `application_test_` in `coordinators/redwall_peace/test/redwall_peace_tests.erl` on one node. `two_nodes_test_` and `controller_test_` in `test/redwall_nodes_tests.erl` on two nodes: these tests start the application without a cluster and start the roles with their own functions. No test cuts the connection between the two nodes. |
 | One LogServer | `U2` | One LogServer keeps the order of the LSNs, the Known Committed Version, repeated records and the lock. | `test/redwall_log_tests.erl`: one LogServer on one Erlang node. |
 | The Proxy | `U3` | The Proxy handles commits in sequence, 50 commits at the same time, a recovery after commits, a LogServer down and the Sequencer down. With a LogServer that runs and does not answer, the Proxy answers `{error, commit_unknown_result}` and stops with `{shutdown, {log, LSN, push_timeout}}`. | `log_silent` in `test/redwall_epoch_tests.erl`: one Erlang node, a suspended LogServer, `push_timeout_ms` of 100. The test fails when the Proxy has no time limit for a record. |
@@ -1035,14 +1081,15 @@ names an entry of VERIFIED.md.
   also closes a batch at the end of the time of the batch.
 - **A process that stops during a step of the recovery**, in the unit
   tests. The simulation kills the process of an epoch during its recovery.
-- **Sessions, outside `S1` to `S5`, `L1` to `L3` and `V4`.**
+- **Sessions, outside `S1` to `S5`, `S7` to `S10`, `L1` to `L7` and `V4`.**
   - `V4` does not validate the read of a client. The trace has the
     commit of a client and not its read, so the trace does not show
     that a commit of a client fails after a clear of the key of its
     session. `L2` has this failure as a rule of the model.
-  - No trace of `V4` has a transaction of a leader that commits after
-    the leader has stopped its process (`ZombieCommit`). `L1` covers
-    that commit in the model. No trace has a second worker process on
+  - One trace of `V4` has a transaction of a leader that commits after
+    the leader has stopped its process (`ZombieCommit`). The transaction
+    ends and opens no session. `L1` covers a commit that ends a session
+    in the model. No trace has a second worker process on
     one node (`Restart`).
   - `V4` has no trace with the planted defect `session_no_end`. The
     model has no liveness property that the defect violates.
@@ -1064,10 +1111,11 @@ names an entry of VERIFIED.md.
     tests cover the events on one node.
   - No simulation run has a reset of the database, a clear of a key of a
     session by a client, or a client that reads a key of a session.
-  - The Resolver rejected 1 write of a client in the runs of `S2`. A
-    write that commits at the same time as the end of its session is
-    seldom reached in the simulation. `L2` covers that write in the
-    model.
+  - The Resolver rejected no write of a client in the runs of `S2`. No
+    run has a write of a key of a session that commits at the same time
+    as the end of its session. `L2` covers that write in the model.
+  - No benchmark has measured the cleanup of the owned keys, and no
+    simulation run has a batch of more than 2 owned keys.
   - `S1` does not cover a session whose end no leader reported. `L1`
     covers that end in the model. `V4` reads each end from the records
     of the LogServers, in the checked runs.

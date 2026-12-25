@@ -11,6 +11,7 @@
 -export([mixed_controller/1, mixed_pop/1, mixed_peace/1]).
 -export([watch_clear_live/2, watch_clear_faults/2, watch_late/2, watch_late_pop/2]).
 -export([preempt_controller/2, preempt_pop/2]).
+-export([owned/2, owned_cuts/2]).
 -export([sessions/2, sessions_calm/1, sessions_cuts/2, sessions_partitions/2]).
 
 %% The limit for one test, in seconds.
@@ -1179,6 +1180,18 @@ sessions_calm(Seed) ->
 sessions_partitions(Seed, Mode) ->
     (opts(Seed, #{controller => true, pop => true, sessions => true, last_op => 80, partitions => controllers, mode => Mode}))#{settle_steps => 30000}.
 
+%% Runs with owned keys. See "Runs with owned keys" in `redwall_dst'. The
+%% runs have more operations than the other runs with sessions, so that a
+%% session has several owned keys at its end.
+owned(Seed, Mode) ->
+    owned_keys(sessions(Seed, Mode)).
+
+owned_cuts(Seed, Mode) ->
+    (owned_keys(sessions_cuts(Seed, Mode)))#{op_p := 0.01}.
+
+owned_keys(Opts = #{config := Config}) ->
+    Opts#{max_ops := 160, config := Config#{owned => true, last_op => 160}}.
+
 %% Runs with sessions, without faults. No session ends in these runs.
 %% 30 seeds.
 sessions_calm_test_() ->
@@ -1244,11 +1257,11 @@ sessions_partitions_test_() ->
 
 %% The same seed gives the same trace, the trace replays, and the audit
 %% of eta reports nothing, for the runs with sessions: with cuts of
-%% worker nodes, and with every fault. 4 seeds each, 3 runs for each
+%% worker nodes, with every fault, and with owned keys. 4 seeds each, 3 runs for each
 %% seed.
 sessions_determinism_test_() ->
     {timeout, ?TIMEOUT, fun() ->
-        Kinds = [fun(Seed) -> sessions_cuts(Seed, correct) end, fun(Seed) -> sessions(Seed, correct) end],
+        Kinds = [fun(Seed) -> sessions_cuts(Seed, correct) end, fun(Seed) -> sessions(Seed, correct) end, fun(Seed) -> owned_cuts(Seed, correct) end],
         lists:foreach(
             fun({Kind, Seed}) ->
                 Opts = Kind(Seed),
@@ -1298,6 +1311,77 @@ session_clear_all_is_found_test_() ->
 %% session of a killed worker is open (`session_final').
 session_no_end_is_found_test_() ->
     session_defect(session_no_end, fun sessions/2, session_final).
+
+%% Runs with owned keys, in which the faults are the cut of a worker node
+%% from the ClusterControllers and the kill of a leader during a cleanup.
+%% 100 seeds in 4 shards.
+owned_cuts_1_test_() -> owned_cuts_shard(1).
+owned_cuts_2_test_() -> owned_cuts_shard(2).
+owned_cuts_3_test_() -> owned_cuts_shard(3).
+owned_cuts_4_test_() -> owned_cuts_shard(4).
+
+owned_cuts_shard(Shard) ->
+    {timeout, ?TIMEOUT, fun() ->
+        ok = redwall_dst:reset_stats(),
+        sweep(shard_seeds(Shard, 25), fun(Seed) -> owned_cuts(Seed, correct) end),
+        Stats = session_stats({owned_cuts, Shard}),
+        ?assertCount(maps:get(session_owned_acked, Stats, 0) > 300, Stats),
+        %% The cleanup of a session had several transactions, two leaders
+        %% performed the cleanup of one session, and a client took a key
+        %% of an ended session before the cleanup cleared it.
+        ?assertCount(maps:get(session_owned_cleanup_rows, Stats, 0) > 20, Stats),
+        ?assertCount(maps:get(session_owned_cleanups_partial, Stats, 0) > 15, Stats),
+        ?assertCount(maps:get(session_owned_cleanups_two_leaders, Stats, 0) > 0, Stats),
+        ?assertCount(maps:get(session_owned_takes, Stats, 0) > 0, Stats),
+        ?assertCount(maps:get(session_owned_ended, Stats, 0) > 5, Stats)
+    end}.
+
+%% Runs with owned keys and with every fault. 50 seeds in 2 shards.
+owned_faults_1_test_() -> owned_faults_shard(1).
+owned_faults_2_test_() -> owned_faults_shard(2).
+
+owned_faults_shard(Shard) ->
+    {timeout, ?TIMEOUT, fun() ->
+        ok = redwall_dst:reset_stats(),
+        sweep(shard_seeds(Shard, 25), fun(Seed) -> owned(Seed, correct) end),
+        Stats = session_stats({owned_faults, Shard}),
+        ?assertCount(maps:get(kills_worker, Stats, 0) > 50, Stats),
+        ?assertCount(maps:get(session_owned_acked, Stats, 0) > 20, Stats),
+        ?assertCount(maps:get(session_owned_cleanups, Stats, 0) > 15, Stats)
+    end}.
+
+%% A planted defect: the end of a session writes no end record. No leader
+%% then clears the owned keys of the session (`owned_abandoned').
+owned_no_end_record_is_found_test_() ->
+    session_defect(owned_no_end_record, fun owned_cuts/2, owned_abandoned).
+
+%% A planted defect: a client sets an owned key without the read of the key
+%% of the session. The set can then commit after the cleanup of the
+%% session (`owned_abandoned').
+owned_no_check_is_found_test_() ->
+    session_defect(owned_no_check, fun owned_cuts/2, owned_abandoned).
+
+%% A planted defect: a client that takes a key of another session keeps
+%% the ownership row of that session (`owned_rows').
+owned_keep_row_is_found_test_() ->
+    session_defect(owned_keep_row, fun owned_cuts/2, owned_rows).
+
+%% A planted defect: each transaction of the cleanup clears the end
+%% record. A leader that stops before the last transaction leaves the
+%% other keys of the session (`owned_abandoned').
+owned_clear_record_is_found_test_() ->
+    session_defect(owned_clear_record, fun owned_cuts/2, owned_abandoned).
+
+%% A planted defect: a client keeps the ownership row of the earlier owner,
+%% and the cleanup does not compare the owner of a key. The cleanup then
+%% clears a key of an open session (`owned_kept').
+owned_clear_foreign_is_found_test_() ->
+    session_defect(owned_clear_foreign, fun owned_cuts/2, owned_kept).
+
+%% A planted defect: a leader performs no cleanup. At the end of a run, an
+%% end record remains (`owned_final').
+owned_no_cleanup_is_found_test_() ->
+    session_defect(owned_no_cleanup, fun owned_cuts/2, owned_final).
 
 %% Finds the first seed of 1 to 100 whose run with the planted defect
 %% `Mode' ends with a violation of `Property', and checks that the run of

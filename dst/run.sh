@@ -212,7 +212,8 @@ seconds=$(($(date +%s) - start))
         [calm, faults, controller_calm, controller_faults, controller_partitions,
          peace_calm, peace_faults, peace_controller_faults, peace_controller_partitions,
          pop_calm, pop_faults, pop_storage_kills,
-         sessions_calm, sessions_cuts, sessions_faults, sessions_partitions]),
+         sessions_calm, sessions_cuts, sessions_faults, sessions_partitions,
+         owned_cuts, owned_faults]),
     halt().' -- "$logs"
 
 if [ "$result" -eq 0 ]; then

@@ -1,16 +1,15 @@
 # Owned keys of a session
 
-Status: proposal. The design is of 2026-12-24. redwall does not have this
-feature. Two steps of the work are done: the futures of `redwall:get/2`, and
-the model of the owned keys. See [Changes](#changes).
+Status: partly implemented. redwall has the owned keys, the end record and the
+cleanup. `redwall_registry` does not use owned keys yet, and redwall does not
+have `redwall_session:close/2`. See [Changes](#changes).
 
 This document describes keys that belong to a session and that are outside
 the key range of the session. The ClusterController clears these keys after
 the end of the session. The document also describes a function that ends a
 session before `grace_ms`.
 
-[cluster.md](cluster.md#sessions) describes the sessions that redwall has
-today.
+[cluster.md](cluster.md#sessions) describes the sessions of redwall.
 
 ## Problem
 
@@ -163,13 +162,20 @@ The ClusterController runs the cleanup in this way:
 - The leader learns the end records from each transaction of `manage/3`, which
   reads them with a range read. A new leader therefore finds the end records of
   an earlier leader with its first transaction.
-- One process performs the cleanup, one transaction after another. The process
-  is not the process of the transactions for the sessions (`session_job`), so a
-  long cleanup does not delay the start or the end of another session.
-- The process takes the sessions with an end record in turn, so that a session
+- A temporary process performs each transaction of the cleanup, and one
+  transaction runs at a time. The process is not the process of the transactions
+  for the sessions (`session_job`), so a long cleanup does not delay the start or
+  the end of another session.
+- The leader takes the sessions with an end record in turn, so that a session
   whose cleanup fails does not stop the cleanup of another session.
 - If the process stops, or a transaction has no result, the leader starts the
-  cleanup again at the next poll. The end record is still in the database.
+  next transaction at the next poll or registration. The end record is still in
+  the database.
+- The leader stops a process that has run for 5 seconds, or whose Proxy is not
+  the Proxy of the epoch.
+- The read of the end records in `manage/3` is a snapshot read, so that a
+  transaction of the cleanup does not conflict with the start or the end of a
+  session.
 
 The transactions of the cleanup do not compare the term of the leader. Two
 leaders can clean one session at the same time. Both clear only keys of a
@@ -341,7 +347,7 @@ The order of the work:
 1. The futures of `get/2`. This step is done.
 2. The model of the owned keys, `formal/Owned.tla`. This step is done.
 3. `set_owned/4`, `get_owned/2`, `clear_owned/3`, `owned/2`, `is_open/2`, the
-   end record and the cleanup, with the simulation.
+   end record and the cleanup, with the simulation. This step is done.
 4. `redwall_registry` on owned keys, with a stop of the supervisor in its
    simulation.
 5. `close/2`, with its part of the model `formal/Session.tla`.
@@ -397,26 +403,27 @@ lease.
 
 ### Simulation
 
-The runs with sessions get writes of owned keys, transactions that take a key
-of an ended session, and calls of `close/2`. The size of a batch is 2, so that
-a cleanup has several transactions and a ClusterController can stop between
-two of them. An audit reads the sessions, the owned keys, the rows and the end
+The runs with owned keys are runs with sessions in which clients also set, take
+and clear owned keys. One transaction of the cleanup clears at most 1 or 2 keys,
+so that a cleanup has several transactions. The harness kills the node of a
+leader during a cleanup, and starts clients that take keys of a session during
+its cleanup. An audit reads the sessions, the owned keys, the rows and the end
 records at one read version.
 
 | Invariant | Statement |
 |---|---|
 | `owned_rows` | R-1 at the read version of each audit |
 | `owned_abandoned` | R-2 at the read version of each audit |
-| `owned_kept` | An audit has each acknowledged owned key whose session is open and that no other transaction changed |
+| `owned_kept` | An audit has each acknowledged owned key whose session is open and that no other client can have changed |
 | `owned_final`, at the end of a run | No end record remains, and each owned key has an open session |
 
-The planted defects are those of the model, except the defect of the lease,
-which `session_lease` must find. The statistics of the suite must show that a
-ClusterController stopped during a cleanup in at least one run.
+The 6 planted defects are those of the model. Each one is found.
+[verification.md](verification.md#runs-with-owned-keys) has the runs and the
+results. The entries `L4` to `L7` and `S7` to `S10` of
+[VERIFIED.md](../VERIFIED.md) state the bounds.
 
-Trace validation gets the new actions, or states that it does not cover them.
-
-VERIFIED.md gets entries only after these checks have passed.
+Trace validation does not cover the owned keys, the ownership rows, the end
+records or the cleanup.
 
 ## Limitations
 

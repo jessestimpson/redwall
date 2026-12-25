@@ -8,7 +8,7 @@ The directory has five models:
 | [Resolver.tla](Resolver.tla) | The Resolver and the versions that protect a Resolver without history (paper, section 2.4.2 and Algorithm 1) | [MCResolver.tla](MCResolver.tla) |
 | [Watch.tla](Watch.tla) | The watch: the request to the StorageServer, the answer, and the read of the client after the answer (FoundationDB 7.3, `watchValue` and `watchWaitForValueChange`). The paper does not describe watches | [MCWatch.tla](MCWatch.tla) |
 | [Session.tla](Session.tla) | The sessions of the workers: the lease of a worker, the transactions of the leaders that open and end sessions, and the writes of clients to the key range of a session. FoundationDB has no sessions of workers | [MCSession.tla](MCSession.tla) |
-| [Owned.tla](Owned.tla) | A proposal: the owned keys of a session, and the cleanup of these keys after the end of the session. FoundationDB has no sessions of workers | [MCOwned.tla](MCOwned.tla) |
+| [Owned.tla](Owned.tla) | The owned keys of a session, and the cleanup of these keys after the end of the session. FoundationDB has no sessions of workers | [MCOwned.tla](MCOwned.tla) |
 
 The models are separate:
 
@@ -163,7 +163,7 @@ keys inside a key range, or the subscribers of the events of a session.
 
 ## Contents of Owned.tla
 
-`Owned.tla` is a model of a proposal. redwall does not have owned keys.
+`Owned.tla` is a model of the owned keys of `redwall_session`.
 [docs/owned-keys.md](../docs/owned-keys.md) has the design and the terms.
 
 | Part | In the model |
@@ -298,29 +298,29 @@ The trace spec has the times of the simulation: a `Timeout` of 200, a
 `Grace` of 500 and a `Drift` of 0. A `Clock` step sets every clock of the
 model to the time of the virtual clock.
 
-`make trace` validates 280 runs with sessions. Results of 2026-12-21:
+`make trace` validates 280 runs with sessions. Results of 2026-12-25:
 
 | Runs | Seeds | Actions of the model | `Receive` | `JobCommit` | `TxnCommit` | Transactions that end a session |
 |---|---|---|---|---|---|---|
-| No faults | 30 | 30,911 | 3,667 | 60 | 273 | 0 |
-| Cuts of a worker node | 100 | 268,280 | 24,053 | 432 | 839 | 115 |
-| Every fault | 100 | 101,555 | 8,114 | 335 | 88 | 37 |
-| Partitions between ClusterController nodes | 50 | 48,550 | 3,768 | 164 | 38 | 19 |
+| No faults | 30 | 31,563 | 3,815 | 60 | 270 | 0 |
+| Cuts of a worker node | 100 | 260,456 | 24,833 | 404 | 918 | 91 |
+| Every fault | 100 | 97,181 | 7,341 | 321 | 82 | 47 |
+| Partitions between ClusterController nodes | 50 | 46,984 | 3,853 | 166 | 50 | 26 |
 
-A trace has 300 to 4,768 actions. TLC takes under 2 seconds for one
+A trace has 325 to 4,225 actions. TLC takes under 2 seconds for one
 run. The runs also have 5 planted defects, which TLC must reject. The
-seeds are the results of 2026-12-24:
+seeds are the results of 2026-12-25:
 
 | Planted defect | First seed that TLC rejects | Rejected action |
 |---|---|---|
 | `session_long_lease` | 1 | `Receive`: the end of the lease of the code is not the start time of the read plus `Timeout` |
-| `session_no_check` | 5 | `TxnBegin`: the session of the write is not open |
-| `session_no_clear` | 5 | `JobCommit`: the database of the code has a key of a session that the transaction of the model cleared |
-| `session_clear_all` | 5 | `JobCommit`: the database of the code does not have the keys of the other sessions |
-| `session_no_fence` | 10 | `JobCommit` of a leader, after the database has a higher term |
+| `session_no_check` | 4 | `TxnBegin`: the session of the write is not open |
+| `session_no_clear` | 3 | `JobCommit`: the database of the code has a key of a session that the transaction of the model cleared |
+| `session_clear_all` | 2 | `JobCommit`: the database of the code does not have the keys of the other sessions |
+| `session_no_fence` | 1 | `JobCommit` of a leader, after the database has a higher term |
 
-At seed 1, no invariant of the simulation is violated with
-`session_long_lease`.
+No invariant of the simulation is violated in the rejected run of
+`session_long_lease` and of `session_no_check`.
 
 Limitations:
 
@@ -334,7 +334,10 @@ Limitations:
   state had since the start of the read.
 - A commit is placed at the step in which the harness sees that the
   record is committed.
-- No trace has the action `ZombieCommit` or `Restart`.
+- One trace has the action `ZombieCommit`, in a transaction that ends and
+  opens no session. No trace has the action `Restart`.
+- The trace does not have the owned keys, the ownership rows, the end
+  records or the cleanup.
 - A message that is lost stays in flight in the model.
 - The trace does not follow a run after a reset of the database. No run
   has a reset.
@@ -650,8 +653,8 @@ again.
   acknowledged record, which Recovery states as `StorageSafe` and
   `StorageComplete`. Owned assumes that no session has the identifier of an
   ended session. `Session.tla` gives each session a new identifier.
-- Owned is a model of a proposal. No code of redwall has its rules, and no
-  trace validation covers it.
+- No trace validation covers Owned. The simulation checks the statements of
+  Owned on the code (`S7` to `S10` of [VERIFIED.md](../VERIFIED.md)).
 - The liveness properties of Owned are checked with 1 client, 2 sessions and
   3 owned keys only.
 - Watch has one key, one watch, one StorageServer, 2 values, at most 6
