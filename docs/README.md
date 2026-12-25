@@ -43,6 +43,7 @@ documents state where redwall departs from the two sources.
 | [src/redwall_storage_ets.erl](../src/redwall_storage_ets.erl) | The storage engine `ets`: the data in ETS tables in memory |
 | [src/redwall.erl](../src/redwall.erl) | The client, with the function names of erlfdb |
 | [src/redwall_tx.erl](../src/redwall_tx.erl) | The transaction of a client: the operations on the ETS table of a transaction |
+| [src/redwall_future.erl](../src/redwall_future.erl) | The operations of a transaction that wait for an answer, and their futures |
 | [src/redwall_watch.erl](../src/redwall_watch.erl) | The process of one watch of a client, and the future of a watch |
 | [src/redwall_status.erl](../src/redwall_status.erl) | The health of a cluster and its fault tolerance in Erlang nodes |
 | [src/redwall_key.erl](../src/redwall_key.erl) | The kinds of key, and the key range of a prefix |

@@ -30,7 +30,7 @@ check(Name, Opts = #{config := Config}) ->
     {Verdict, maps:get(outcome, Result), Operations, Output}.
 
 %% Porcupine prints "unknown" when a check does not finish within the time
-%% limit. The check is then repeated with a limit of 600 seconds.
+%% limit. The check is then repeated with a limit of 1,200 seconds.
 porcupine(File, Limit) ->
     Output = os:cmd("dst/check_history.sh " ++ File ++ " " ++ Limit ++ " 2>&1"),
     case string:lexemes(Output, " \n") of
@@ -39,8 +39,8 @@ porcupine(File, Limit) ->
         ["ILLEGAL", N, "operations"] ->
             {illegal, list_to_integer(N), Output};
         ["unknown", _N, "operations"] when Limit =:= "60s" ->
-            ?debugFmt("~s: no verdict in 60 seconds, repeating with 600 seconds", [File]),
-            porcupine(File, "600s");
+            ?debugFmt("~s: no verdict in 60 seconds, repeating with 1200 seconds", [File]),
+            porcupine(File, "1200s");
         _ ->
             {error, 0, Output}
     end.

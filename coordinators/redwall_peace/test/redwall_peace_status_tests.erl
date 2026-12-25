@@ -56,7 +56,7 @@ one_node() ->
         Options = #{coordinators => C, storages => [Storage]},
         Db = redwall:open(#{proxy => fun() -> hd(maps:get(proxies, redwall_worker:db_info(?WORKER))) end, storage => Storage}),
         ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, a, 1) end),
-        ?assertEqual(1, redwall:transactional(Db, fun(Tx) -> redwall:get(Tx, a) end)),
+        ?assertEqual(1, redwall:transactional(Db, fun(Tx) -> redwall:wait(redwall:get(Tx, a)) end)),
         %% The cluster is healthy. One worker has the 3 LogServers of the
         %% epoch. Every process is on one node, so no node can stop.
         Healthy = redwall_status:status(Options),

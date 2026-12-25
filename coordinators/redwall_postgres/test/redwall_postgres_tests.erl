@@ -307,7 +307,7 @@ three_nodes(Pg) ->
         Expected = [N || {_, _} <- Peers, N <- lists:seq(1, 20)],
         Values = peer:call(Rest1, redwall, transactional, [
             peer:call(Rest1, redwall, open, []),
-            fun(Tx) -> [redwall:get(Tx, {Node, N}) || {Node, _} <- Peers, N <- lists:seq(1, 20)] end
+            fun(Tx) -> [redwall:wait(redwall:get(Tx, {Node, N})) || {Node, _} <- Peers, N <- lists:seq(1, 20)] end
         ]),
         ?assertEqual(Expected, Values),
         #{epoch := New, generation := 0} = status(Rest1),
@@ -331,7 +331,7 @@ status(Peer) ->
     peer:call(Peer, redwall_status, status, [#{cluster => main}], 20000).
 
 get(Peer, Key) ->
-    peer:call(Peer, redwall, transactional, [peer:call(Peer, redwall, open, []), fun(Tx) -> redwall:get(Tx, Key) end]).
+    peer:call(Peer, redwall, transactional, [peer:call(Peer, redwall, open, []), fun(Tx) -> redwall:wait(redwall:get(Tx, Key)) end]).
 
 cluster_config(Pg, Name, MinWorkers) ->
     Candidate = #{min_workers => MinWorkers, poll_ms => 50, retry_ms => 20, proxy => #{lock_timeout_ms => 200, versions_per_second => 0}},

@@ -252,6 +252,7 @@
 
 -export([start/1, start_link/1, stop/1, recovered/1, recovered/2]).
 -export([commit/2, commit/3, commit_with_index/3, read_version/1, read_version/2]).
+-export([commit_request/2, read_version_request/1]).
 -export([info/1, reset_stats/1]).
 -export([expire/2]).
 -export([init/1, handle_continue/2, handle_call/3, handle_cast/2, handle_info/2]).
@@ -531,6 +532,16 @@ commit_with_index(Proxy, Transaction, Timeout) ->
         exit:_ ->
             {error, commit_unknown_result}
     end.
+
+%% @doc Sends the request of `commit_with_index/3', and does not wait.
+-spec commit_request(gen_server:server_ref(), transaction() | term()) -> gen_server:request_id().
+commit_request(Proxy, Transaction) ->
+    gen_server:send_request(Proxy, {commit, Transaction}).
+
+%% @doc Sends the request of `read_version/2', and does not wait.
+-spec read_version_request(gen_server:server_ref()) -> gen_server:request_id().
+read_version_request(Proxy) ->
+    gen_server:send_request(Proxy, read_version).
 
 %% @doc Tells the process that the records of idempotency ids with the
 %% keys `Keys' are not needed. The process clears the keys with its next
