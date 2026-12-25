@@ -35,10 +35,9 @@ transaction system of FoundationDB, and follows this paper:
 
 The directory [layers/](layers) has applications on redwall:
 [redwall_registry](layers/redwall_registry) is a process registry for a
-cluster of Erlang nodes.
-
-[etx](https://github.com/jessestimpson/etx) is an application on redwall
-with the interface of `ets`.
+cluster of Erlang nodes, [etx](layers/etx) has the interface of `ets` for a
+table that a cluster shares, and [redwall_tuple](layers/redwall_tuple) is the
+tuple layer of FoundationDB for binary keys.
 
 ## Verified properties
 
@@ -225,7 +224,8 @@ the complete interface.
   clears of key ranges, with optimistic concurrency control and an MVCC
   window of 5 seconds.
 - **Ordered keys.** A key is an Erlang term, and the keys are in the
-  order of Erlang terms. The tuple layer of erlfdb is included.
+  order of Erlang terms. The tuple layer of erlfdb is the application
+  [redwall_tuple](layers/redwall_tuple).
 - **Reads without a message.** With the storage engine `ets`, a client
   on the node of a StorageServer reads the ETS tables of the
   StorageServer in its own process.
@@ -239,14 +239,11 @@ the complete interface.
   when the value of a key changes, as a watch of FoundationDB does.
 - **Select.** `redwall:select/4` evaluates an ETS match spec on a key
   range in the StorageServer. FoundationDB has no such read.
-- **Mapped range read.** `redwall:get_mapped_range/4` reads the rows of
-  an index and the record of each row in one request, as
-  `getMappedRange` of FoundationDB does.
 - **Idempotency ids.** A transaction whose commit has no answer is not
   applied a second time.
 - **Sessions.** A worker holds a session with the ClusterController.
-  Each session has one key range, and the ClusterController clears the
-  key range when the session ends (`redwall_session`). A node that stops
+  A session can own keys of the application, and the ClusterController
+  clears the owned keys after the end of the session (`redwall_session`). A node that stops
   can end its session at once with `redwall_session:close/2`. An application can
   also give a session [owned keys](docs/cluster.md#owned-keys) outside the
   range. FoundationDB has no such feature.
@@ -305,7 +302,7 @@ The design is in [docs](docs/README.md):
 | [docs/log-server.md](docs/log-server.md) | The LogServer and the pop |
 | [docs/recovery.md](docs/recovery.md) | The recovery, the versions, and the reset after the loss of LogServers |
 | [docs/transactions.md](docs/transactions.md) | The Proxy, the batches, the read versions and the Resolver |
-| [docs/storage-server.md](docs/storage-server.md) | The StorageServer, the storage engine, select, the mapped range read and the watches |
+| [docs/storage-server.md](docs/storage-server.md) | The StorageServer, the storage engine, select and the watches |
 | [docs/client.md](docs/client.md) | The client, the kinds of key, the watches and the idempotency ids |
 | [docs/cluster.md](docs/cluster.md) | The ClusterController, the start of a node, the coordinators and the status |
 | [docs/verification.md](docs/verification.md) | The simulation, its invariants and its results |
@@ -318,17 +315,17 @@ Each module also has its design in its module documentation.
 
 | Level | What it checks | Command | Time |
 |---|---|---|---|
-| Unit tests | Each module, and clusters on one node, on two Erlang nodes and on four Erlang nodes. 172 tests | `make test` | 40 seconds |
+| Unit tests | Each module, and clusters on one node, on two Erlang nodes and on four Erlang nodes. 161 tests | `make test` | 40 seconds |
 | Mutations | The 6 unit tests with random inputs that VERIFIED.md names can fail. Each of 8 changes of the source makes one of these tests fail | `make mutations` | about 80 seconds |
 | Unit tests of `redwall_peace`, `redwall_ra` and `redwall_postgres` | The coordinated state in a peace cluster, on one node and on two Erlang nodes, with 11 tests. The coordinated state in a ra cluster, on one node and on three Erlang nodes, with 8 tests. The coordinated state in PostgreSQL, on one node and on three Erlang nodes, with 12 tests | `make coordinators` | 40 seconds |
 | Unit tests of `redwall_erlfdb` | The coordinated state in FoundationDB, on one node and on three Erlang nodes. 9 tests | `make coordinators-erlfdb` | 30 seconds |
-| Simulation | The whole system under the scheduler and the simulated network of [eta](https://github.com/jessestimpson/eta), with kills, partitions, and lost and delayed messages. 120 tests with about 3,610 seeds and 49 planted defects | `make dst` | about 15 minutes |
-| Strict serializability | The client histories of 400 simulation runs, with [Porcupine](https://github.com/anishathalye/porcupine), a checker that shares no code with redwall. 18 tests with 9 planted defects | `make porcupine` | 7 minutes |
-| Trace validation | 220 simulation runs are behaviours of the TLA+ model of the logging protocol, the recovery, the read versions and the StorageServer, and 380 simulation runs with sessions are behaviours of the TLA+ model of the sessions, checked with TLC. 31 tests with 15 planted defects | `make trace` | about 6 minutes |
-| Model checking | Five TLA+ models with TLC: the logging protocol, the recovery, the read versions and the StorageServer; the Resolver; the watch; the sessions; and the owned keys of a session. 28 planted bugs | `make tlc` | about 20 minutes |
+| Simulation | The whole system under the scheduler and the simulated network of [eta](https://github.com/jessestimpson/eta), with kills, partitions, disconnects and delayed messages. 116 tests with about 3,860 seeds and 46 planted defects | `make dst` | about 15 minutes |
+| Strict serializability | The client histories of 400 simulation runs, with [Porcupine](https://github.com/anishathalye/porcupine), a checker that shares no code with redwall. 18 tests with 9 planted defects | `make porcupine` | about 90 seconds |
+| Trace validation | 220 simulation runs are behaviours of the TLA+ model of the logging protocol, the recovery, the read versions and the StorageServer, and 380 simulation runs with sessions are behaviours of the TLA+ model of the sessions, checked with TLC. 28 tests with 12 planted defects | `make trace` | about 6 minutes |
+| Model checking | Five TLA+ models with TLC: the logging protocol, the recovery, the read versions and the StorageServer; the Resolver; the watch; the sessions; and the owned keys of a session. 26 planted bugs | `make tlc` | about 20 minutes |
 | Model checking | The recovery with 3 epochs | `make tlc-long` | about 4 hours |
 
-The simulation checks 24 invariants after every step, for example: no
+The simulation checks 23 invariants after every step, for example: no
 acknowledged transaction is lost by a recovery, no two acknowledged
 transactions conflict, and a read returns the last acknowledged write at
 or below its read version. See
@@ -398,6 +395,7 @@ The most important limitations are:
 | `make coordinators-erlfdb` | Run the unit tests of `redwall_erlfdb`. This command downloads erlfdb, and needs the client and the server of FoundationDB. Three tests need `epmd` |
 | `make layers` | Run the unit tests of the applications in `layers/`. This command downloads peace |
 | `make registry-dst` | Run the simulation of `layers/redwall_registry` |
+| `make etx-dst` | Run the simulation of `layers/etx` |
 | `make quick` | Run about 1 seed in 10 of the simulation, without the tests with a planted defect. This command takes about 2 minutes |
 | `make dst` | Run the simulation suite, each test in an Erlang node of its own |
 | `make dst-serial` | Run the simulation suite in one node |

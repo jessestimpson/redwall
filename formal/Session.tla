@@ -11,8 +11,7 @@
 (*   - the coordinated state, as the term of the current leader.           *)
 (*   - one leader for each term. A leader of an earlier term keeps         *)
 (*     running.                                                            *)
-(*   - the database, as the stored term, the set of the open sessions and  *)
-(*     the set of the sessions with a key in their key range.              *)
+(*   - the database, as the stored term and the set of the open sessions.  *)
 (*   - the transaction of a leader for the sessions, in three steps: the   *)
 (*     start, the commit and the result. The process of the transaction    *)
 (*     can stop before or after the commit. A transaction whose process    *)
@@ -27,25 +26,19 @@
 (*   - the end of a session by its worker (`close/2'). The worker ends     *)
 (*     its lease, and its registrations then ask the leader to end the     *)
 (*     session. The leader answers after a transaction.                    *)
-(*   - transactions of clients that write a key of a session. A            *)
-(*     transaction reads the key of the session, and commits in a later    *)
-(*     step.                                                               *)
 (*                                                                         *)
 (* The model does not contain:                                             *)
 (*   - epochs, LogServers, the Resolver and the StorageServer. A           *)
-(*     transaction of a leader is one atomic step at its commit, and a     *)
-(*     transaction of a client fails if a commit between its read and its  *)
-(*     commit cleared the key of its session. Resolver.tla states this     *)
-(*     rule as NoConflict.                                                 *)
+(*     transaction of a leader is one atomic step at its commit.           *)
+(*   - the keys of a session. Owned.tla has the owned keys.                *)
 (*   - the election of a leader. `Elect' raises the term.                  *)
-(*   - a reset of the database, the keys inside a key range, and the       *)
-(*     subscribers of the events of a session.                             *)
+(*   - a reset of the database, and the subscribers of the events of a     *)
+(*     session.                                                            *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS
     Workers,        \* the nodes of the workers
-    Clients,        \* the transactions of clients that can run at one time
     None,           \* no session, no worker, no transaction
     MaxTerm,        \* bound: the number of leaders
     MaxNumber,      \* bound: the number of sessions that one leader opens
@@ -66,10 +59,6 @@ CONSTANTS
     LeaseFromRead,  \* TRUE: a lease starts at the start of the read of the
                     \*   coordinated state. FALSE is a defect: a lease starts
                     \*   when the worker receives the answer.
-    Check,          \* TRUE: a transaction of a client reads the key of the
-                    \*   session. FALSE is a defect.
-    Clear,          \* TRUE: the end of a session clears its key range.
-                    \*   FALSE is a defect.
     CloseLease,     \* TRUE: a worker ends its lease before it asks for the
                     \*   end of its session. FALSE is a defect.
     CloseIgnore,    \* TRUE: a worker that ends its session ignores the
@@ -84,7 +73,6 @@ VARIABLES
     cstate,   \* the term of the leader in the coordinated state, or 0
     dbTerm,   \* the term in the database
     dbOpen,   \* the sessions whose key is in the database
-    dbKeys,   \* the sessions with a key in their key range
     ldef,     \* whether a leader has read the sessions
     lsess,    \* the sessions of a leader: for each one the time of the last
               \*   registration, whether a transaction ends the session, and
@@ -107,14 +95,12 @@ VARIABLES
               \*   "closed"
     regs,     \* the registrations that leaders have not received
     answers,  \* the answers that workers have not received
-    closeds,  \* the workers that have not received the answer that their
+    closeds   \* the workers that have not received the answer that their
               \*   session has ended
-    txn       \* the transaction of each client: the session, and whether a
-              \*   commit has cleared the key of the session since the read
 
-vars == <<wclock, lclock, cstate, dbTerm, dbOpen, dbKeys, ldef, lsess, lnum,
+vars == <<wclock, lclock, cstate, dbTerm, dbOpen, ldef, lsess, lnum,
           lreg, ljob, zombies, lreread, winc, wctl, wread, wls, wsid, wend, wclose, regs,
-          answers, closeds, txn>>
+          answers, closeds>>
 
 Terms == 1..MaxTerm
 
@@ -144,7 +130,6 @@ TypeOK ==
     /\ cstate \in 0..MaxTerm
     /\ dbTerm \in 0..MaxTerm
     /\ dbOpen \subseteq Ids
-    /\ dbKeys \subseteq Ids
     /\ ldef \in [Terms -> BOOLEAN]
     /\ \A t \in Terms :
         /\ DOMAIN lsess[t] \subseteq Ids
@@ -171,7 +156,6 @@ TypeOK ==
     /\ wclose \in [Workers -> {"no", "closing", "closed"}]
     /\ closeds \subseteq Pids
     /\ answers \subseteq [pid : Pids, term : Terms, id : Ids, ls : 0..MaxClock]
-    /\ txn \in [Clients -> [s : Ids \cup {None}, stale : BOOLEAN]]
 
 Init ==
     /\ wclock = [w \in Workers |-> 0]
@@ -179,7 +163,6 @@ Init ==
     /\ cstate = 0
     /\ dbTerm = 0
     /\ dbOpen = {}
-    /\ dbKeys = {}
     /\ ldef = [t \in Terms |-> FALSE]
     /\ lsess = [t \in Terms |-> Empty]
     /\ lnum = [t \in Terms |-> 0]
@@ -197,9 +180,8 @@ Init ==
     /\ wend = [w \in Workers |-> 0]
     /\ answers = {}
     /\ closeds = {}
-    /\ txn = [c \in Clients |-> [s |-> None, stale |-> FALSE]]
 
-dbVars == <<dbTerm, dbOpen, dbKeys>>
+dbVars == <<dbTerm, dbOpen>>
 leaderVars == <<ldef, lsess, lnum, lreg, ljob, zombies, lreread>>
 workerVars == <<winc, wctl, wread, wls, wsid, wend, wclose>>
 clockVars == <<wclock, lclock>>
@@ -218,13 +200,13 @@ Tick(W, L) ==
     /\ lclock' = [t \in Terms |-> IF t \in L THEN lclock[t] + 1 ELSE lclock[t]]
     /\ LET all == {wclock'[w] : w \in Workers} \cup {lclock'[t] : t \in Terms}
        IN \A a, b \in all : a <= b + Drift
-    /\ UNCHANGED <<cstate, dbVars, leaderVars, workerVars, regs, answers, txn, closeds>>
+    /\ UNCHANGED <<cstate, dbVars, leaderVars, workerVars, regs, answers, closeds>>
 
 \* A new leader is elected. The leaders of the earlier terms keep running.
 Elect ==
     /\ cstate < MaxTerm
     /\ cstate' = cstate + 1
-    /\ UNCHANGED <<clockVars, dbVars, leaderVars, workerVars, regs, answers, txn, closeds>>
+    /\ UNCHANGED <<clockVars, dbVars, leaderVars, workerVars, regs, answers, closeds>>
 
 (***************************************************************************)
 (* The worker.                                                             *)
@@ -234,7 +216,7 @@ Elect ==
 ReadBegin(w) ==
     /\ wread[w] = None
     /\ wread' = [wread EXCEPT ![w] = [start |-> wclock[w], low |-> cstate]]
-    /\ UNCHANGED <<clockVars, cstate, dbVars, leaderVars, winc, wctl, wls, wsid, wend, regs, answers, txn, wclose, closeds>>
+    /\ UNCHANGED <<clockVars, cstate, dbVars, leaderVars, winc, wctl, wls, wsid, wend, regs, answers, wclose, closeds>>
 
 \* The read ends with the term `t', which the coordinated state had during
 \* the read. With a leader, the worker keeps the term and the start time
@@ -247,13 +229,13 @@ ReadEnd(w, t) ==
        THEN UNCHANGED <<wctl, wls>>
        ELSE /\ wctl' = [wctl EXCEPT ![w] = t]
             /\ wls' = [wls EXCEPT ![w] = wread[w].start]
-    /\ UNCHANGED <<clockVars, cstate, dbVars, leaderVars, winc, wsid, wend, regs, answers, txn, wclose, closeds>>
+    /\ UNCHANGED <<clockVars, cstate, dbVars, leaderVars, winc, wsid, wend, regs, answers, wclose, closeds>>
 
 \* The read ends without a result.
 ReadFail(w) ==
     /\ wread[w] # None
     /\ wread' = [wread EXCEPT ![w] = None]
-    /\ UNCHANGED <<clockVars, cstate, dbVars, leaderVars, winc, wctl, wls, wsid, wend, regs, answers, txn, wclose, closeds>>
+    /\ UNCHANGED <<clockVars, cstate, dbVars, leaderVars, winc, wctl, wls, wsid, wend, regs, answers, wclose, closeds>>
 
 \* The worker sends a registration to the leader of its last read, with
 \* its session and the start time of that read. The registration of a
@@ -267,7 +249,7 @@ Register(w) ==
     /\ regs' = regs \cup {[term |-> wctl[w], pid |-> Pid(w), id |-> wsid[w],
                             ls |-> IF wclose[w] = "closing" THEN 0 ELSE wls[w],
                             close |-> wclose[w] = "closing"]}
-    /\ UNCHANGED <<clockVars, cstate, dbVars, leaderVars, workerVars, answers, txn, closeds>>
+    /\ UNCHANGED <<clockVars, cstate, dbVars, leaderVars, workerVars, answers, closeds>>
 
 \* The worker receives an answer of the leader of its last read. With
 \* `keep', a second message with the same content stays in flight. The lease
@@ -284,7 +266,7 @@ Receive(w, m, keep) ==
           ELSE /\ wsid' = [wsid EXCEPT ![w] = m.id]
                /\ wend' = [wend EXCEPT ![w] = end]
     /\ answers' = IF keep THEN answers ELSE answers \ {m}
-    /\ UNCHANGED <<clockVars, cstate, dbVars, leaderVars, winc, wctl, wread, wls, regs, txn, wclose, closeds>>
+    /\ UNCHANGED <<clockVars, cstate, dbVars, leaderVars, winc, wctl, wread, wls, regs, wclose, closeds>>
 
 \* The application ends the session of the worker (`close/2'). The lease
 \* ends at once. The worker can have no session, and an earlier
@@ -294,7 +276,7 @@ Close(w) ==
     /\ Cardinality({v \in Workers : wclose[v] # "no"}) < MaxCloses
     /\ wclose' = [wclose EXCEPT ![w] = "closing"]
     /\ wend' = [wend EXCEPT ![w] = IF CloseLease /\ wclock[w] < @ THEN wclock[w] ELSE @]
-    /\ UNCHANGED <<clockVars, cstate, dbVars, leaderVars, winc, wctl, wread, wls, wsid, regs, answers, txn, closeds>>
+    /\ UNCHANGED <<clockVars, cstate, dbVars, leaderVars, winc, wctl, wread, wls, wsid, regs, answers, closeds>>
 
 \* The worker receives the answer that its session has ended. `close/2'
 \* returns.
@@ -303,7 +285,7 @@ ReceiveClosed(w) ==
     /\ Pid(w) \in closeds
     /\ wclose' = [wclose EXCEPT ![w] = "closed"]
     /\ closeds' = closeds \ {Pid(w)}
-    /\ UNCHANGED <<clockVars, cstate, dbVars, leaderVars, winc, wctl, wread, wls, wsid, wend, regs, answers, txn>>
+    /\ UNCHANGED <<clockVars, cstate, dbVars, leaderVars, winc, wctl, wread, wls, wsid, wend, regs, answers>>
 
 \* The worker stops, and a new worker starts on the node without a session.
 \* The answers to the stopped worker are removed.
@@ -318,7 +300,7 @@ Restart(w) ==
     /\ answers' = {m \in answers : m.pid # Pid(w)}
     /\ wclose' = [wclose EXCEPT ![w] = "no"]
     /\ closeds' = closeds \ {Pid(w)}
-    /\ UNCHANGED <<clockVars, cstate, dbVars, leaderVars, regs, txn>>
+    /\ UNCHANGED <<clockVars, cstate, dbVars, leaderVars, regs>>
 
 (***************************************************************************)
 (* The leader.                                                             *)
@@ -354,13 +336,13 @@ Deliver(t, m, keep) ==
            [p \in DOMAIN @ \cup {m.pid} |->
                IF p = m.pid THEN [id |-> m.id, ls |-> m.ls, close |-> m.close] ELSE @[p]]]
     /\ regs' = IF keep THEN regs ELSE regs \ {m}
-    /\ UNCHANGED <<clockVars, cstate, dbVars, ldef, lsess, lnum, ljob, zombies, lreread, workerVars, answers, txn, closeds>>
+    /\ UNCHANGED <<clockVars, cstate, dbVars, ldef, lsess, lnum, ljob, zombies, lreread, workerVars, answers, closeds>>
 
 \* The leader removes the registration of a worker that has stopped, or
 \* whose connection has ended.
 Forget(t, p) ==
     /\ lreg' = [lreg EXCEPT ![t] = [q \in DOMAIN @ \ {p} |-> @[q]]]
-    /\ UNCHANGED <<clockVars, cstate, dbVars, ldef, lsess, lnum, ljob, zombies, lreread, workerVars, regs, answers, txn, closeds>>
+    /\ UNCHANGED <<clockVars, cstate, dbVars, ldef, lsess, lnum, ljob, zombies, lreread, workerVars, regs, answers, closeds>>
 
 \* The leader answers a registration with an open session, and records
 \* the time.
@@ -371,7 +353,7 @@ Answer(t, p) ==
        IN /\ lsess' = [lsess EXCEPT ![t][s] = [@ EXCEPT !.heard = lclock[t], !.pid = p]]
           /\ answers' = answers \cup {[pid |-> p, term |-> t, id |-> s, ls |-> lreg[t][p].ls]}
     /\ lreg' = [lreg EXCEPT ![t] = [q \in DOMAIN @ \ {p} |-> @[q]]]
-    /\ UNCHANGED <<clockVars, cstate, dbVars, ldef, lnum, ljob, zombies, lreread, workerVars, regs, txn, closeds>>
+    /\ UNCHANGED <<clockVars, cstate, dbVars, ldef, lnum, ljob, zombies, lreread, workerVars, regs, closeds>>
 
 \* The leader starts a transaction, after it has answered the registrations
 \* with an open session. The transaction ends the sessions without a
@@ -405,7 +387,7 @@ JobStartWith(t, creates) ==
           /\ lnum' = [lnum EXCEPT ![t] = @ + n]
     /\ lreread' = [lreread EXCEPT ![t] = FALSE]
     /\ closeds' = IF CloseCommit THEN closeds ELSE closeds \cup Closing(t)
-    /\ UNCHANGED <<clockVars, cstate, dbVars, ldef, lreg, zombies, workerVars, regs, answers, txn>>
+    /\ UNCHANGED <<clockVars, cstate, dbVars, ldef, lreg, zombies, workerVars, regs, answers>>
 
 JobStart(t) ==
     LET waiting == IF ldef[t] THEN DOMAIN lreg[t] \ Closing(t) ELSE {}
@@ -414,17 +396,13 @@ JobStart(t) ==
            JobStartWith(t, {<<<<t, f[p]>>, p>> : p \in waiting})
 
 \* The effect of a transaction of the leader `t' on the database. The
-\* transaction writes its term, clears the key and the key range of each
-\* session that it ends, and sets the key of each session that it opens.
-\* The commit of a client that has read the key of an ended session fails.
+\* transaction writes its term, clears the key of each session that it ends,
+\* and sets the key of each session that it opens.
 OpenAfter(ends, creates) == (dbOpen \ ends) \cup {c[1] : c \in creates}
 
 Apply(t, ends, creates) ==
     /\ dbTerm' = t
     /\ dbOpen' = OpenAfter(ends, creates)
-    /\ dbKeys' = IF Clear THEN dbKeys \ ends ELSE dbKeys
-    /\ txn' = [c \in Clients |->
-           IF txn[c].s \in ends THEN [txn[c] EXCEPT !.stale = TRUE] ELSE txn[c]]
 
 \* The transaction commits. With a higher term in the database, the
 \* transaction changes nothing. The result has the open sessions.
@@ -433,7 +411,7 @@ JobCommit(t) ==
     /\ ljob[t].state = "run"
     /\ IF Fence /\ dbTerm > t
        THEN /\ ljob' = [ljob EXCEPT ![t].state = "superseded"]
-            /\ UNCHANGED <<dbVars, txn>>
+            /\ UNCHANGED dbVars
        ELSE /\ Apply(t, ljob[t].ends, ljob[t].creates)
             /\ ljob' = [ljob EXCEPT ![t].state = "ok",
                                     ![t].open = OpenAfter(ljob[t].ends, ljob[t].creates)]
@@ -469,7 +447,7 @@ JobReturn(t) ==
                           THEN [lsess[t][s] EXCEPT !.ending = FALSE]
                           ELSE [heard |-> lclock[t], ending |-> FALSE, pid |-> worker(s)]]]
     /\ ljob' = [ljob EXCEPT ![t] = None]
-    /\ UNCHANGED <<clockVars, cstate, dbVars, lnum, zombies, lreread, workerVars, regs, answers, txn>>
+    /\ UNCHANGED <<clockVars, cstate, dbVars, lnum, zombies, lreread, workerVars, regs, answers>>
 
 \* The process of the transaction stops, before or after the commit. The
 \* leader has no result, and reads the sessions with its next transaction.
@@ -482,42 +460,16 @@ JobLose(t) ==
     /\ zombies' = IF ljob[t].state = "run"
                   THEN zombies \cup {[term |-> t, ends |-> ljob[t].ends, creates |-> ljob[t].creates]}
                   ELSE zombies
-    /\ UNCHANGED <<clockVars, cstate, dbVars, ldef, lsess, lnum, lreg, workerVars, regs, answers, txn, closeds>>
+    /\ UNCHANGED <<clockVars, cstate, dbVars, ldef, lsess, lnum, lreg, workerVars, regs, answers, closeds>>
 
 \* A transaction whose process has stopped commits.
 ZombieCommit(z) ==
     /\ z \in zombies
     /\ zombies' = zombies \ {z}
     /\ IF Fence /\ dbTerm > z.term
-       THEN UNCHANGED <<dbVars, txn>>
+       THEN UNCHANGED dbVars
        ELSE Apply(z.term, z.ends, z.creates)
     /\ UNCHANGED <<clockVars, cstate, ldef, lsess, lnum, lreg, ljob, lreread, workerVars, regs, answers, closeds>>
-
-(***************************************************************************)
-(* The client.                                                             *)
-(***************************************************************************)
-
-\* A client starts a transaction for a session that is open or that a
-\* worker has (`redwall_session:check/2'). The transaction reads the key
-\* of the session, and continues if the session is open.
-TxnBegin(c, s) ==
-    /\ txn[c].s = None
-    /\ s \in dbOpen \cup {wsid[w] : w \in Workers}
-    /\ s # None
-    /\ Check => s \in dbOpen
-    /\ txn' = [txn EXCEPT ![c] = [s |-> s, stale |-> FALSE]]
-    /\ UNCHANGED <<clockVars, cstate, dbVars, leaderVars, workerVars, regs, answers, closeds>>
-
-\* The transaction commits a key in the key range of the session. The
-\* commit fails if a commit has cleared the key of the session since the
-\* read.
-TxnCommit(c) ==
-    /\ txn[c].s # None
-    /\ IF Check /\ txn[c].stale
-       THEN UNCHANGED dbKeys
-       ELSE dbKeys' = dbKeys \cup {txn[c].s}
-    /\ txn' = [txn EXCEPT ![c] = [s |-> None, stale |-> FALSE]]
-    /\ UNCHANGED <<clockVars, cstate, dbTerm, dbOpen, leaderVars, workerVars, regs, answers, closeds>>
 
 Next ==
     \/ \E W \in SUBSET Workers, L \in SUBSET Terms : Tick(W, L)
@@ -530,8 +482,6 @@ Next ==
     \/ \E t \in Terms, p \in Pids : Answer(t, p) \/ Forget(t, p)
     \/ \E t \in Terms : JobStart(t) \/ JobCommit(t) \/ JobReturn(t) \/ JobLose(t)
     \/ \E z \in zombies : ZombieCommit(z)
-    \/ \E c \in Clients, s \in Ids : TxnBegin(c, s)
-    \/ \E c \in Clients : TxnCommit(c)
 
 Spec == Init /\ [][Next]_vars
 
@@ -541,9 +491,6 @@ Spec == Init /\ [][Next]_vars
 
 \* While the lease of a worker lasts, the session of the worker is open.
 LeaseSafe == \A w \in Workers : Held(w) => wsid[w] \in dbOpen
-
-\* The database has a key in the key range of an open session only.
-KeysOfOpen == dbKeys \subseteq dbOpen
 
 \* No two workers have a lease that lasts for one session.
 OneHolder ==

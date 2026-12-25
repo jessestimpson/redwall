@@ -91,7 +91,7 @@
 -type row() :: {Key :: term(), Written :: non_neg_integer(), Value :: term()}.
 
 -callback durability() -> memory | disk.
--callback features() -> [select | mapped_range | scan].
+-callback features() -> [select | scan].
 -callback new(Options :: map()) -> store().
 %% The part of the store that a process other than the StorageServer
 %% uses: the argument of `read/3', `page/4' and `versions/1' in such a

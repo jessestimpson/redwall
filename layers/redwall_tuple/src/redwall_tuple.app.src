@@ -1,0 +1,13 @@
+{application, redwall_tuple, [
+    {description, "The tuple layer of FoundationDB, for binary keys of redwall"},
+    {vsn, "0.1.0"},
+    {registered, []},
+    {applications, [
+        kernel,
+        stdlib
+    ]},
+    {env, []},
+    {modules, []},
+    {licenses, ["Apache-2.0"]},
+    {links, []}
+]}.

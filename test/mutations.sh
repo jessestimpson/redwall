@@ -109,11 +109,6 @@ mutate "$client" range_options_random src/redwall_tx.erl \
     'Count = 1 - Offset,' \
     'Count = max(1, -Offset),'
 
-# C3. A key without a value at the read version counts for the limit.
-mutate "$client" mapped_range_random src/redwall_storage_ets.erl \
-    'mapped_rows(Next, End, Read, Compiled, Left, Found);' \
-    'mapped_rows(Next, End, Read, Compiled, one_less(Left), Found);'
-
 # X4. A range read returns a stored key that the transaction has cleared.
 mutate "$client" range_options_random src/redwall_tx.erl \
     'gb_sets:is_element(Key, Written) orelse is_in_ranges(Key, Cleared).' \

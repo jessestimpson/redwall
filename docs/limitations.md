@@ -9,7 +9,8 @@
   selector in a database with the kind `binary` does not find a key at
   or above `<<255>>`. The client has no atomic operations, no
   versionstamped keys and values, no transaction options, no
-  tenants and no `get_last_error/0`. It has the tuple layer, but no subspaces
+  tenants and no `get_last_error/0`. The application
+  [redwall_tuple](../layers/redwall_tuple) has the tuple layer. redwall has no subspaces
   and no directory layer.
 - Each watch has a process in the client and a request at one
   StorageServer. Two watches of one database on one key do not share a
@@ -85,9 +86,9 @@
 - In the simulation, a new StorageServer starts without data after a
   kill. The simulation kills at most 1
   LogServer of each epoch, so a LogServer with each body runs.
-- A request for a read version waits until the timeout of the client
-  when a message to a LogServer or its answer is lost. The Proxy does not
-  send the message again.
+- A request for a read version waits until the timeout of the client when
+  too few LogServers answer and the connections to the LogServers stay. The
+  Proxy has no time limit for this request.
 - The Resolver removes old entries only during a commit, and at most 100
   for each batch and 4 for each write. After many writes and a time
   without a commit, the memory of the old entries is free only after many
@@ -232,13 +233,6 @@
     on the clock of the ClusterController must be longer than
     `timeout_ms` on the clock of the worker. A node that is suspended
     does not report the end of its lease in time.
-  - The keys of a session are tuples of the form
-    `{'$redwall', session_key, _}`, in one key range for each session.
-    A database with the kind `list` or `binary` has no key selector for
-    them, and the tuple layer does not pack them.
-  - A transaction that writes a key of a session without
-    `redwall_session:check/2` or `redwall_session:set/4` can write the
-    key after the end of the session. The key then stays in the database.
   - An application that changes an owned key without
     `redwall_session:set_owned/4` or `redwall_session:clear_owned/3` can
     leave a key that no transaction of redwall clears.
@@ -266,12 +260,15 @@
     client process.
   - `redwall_status:status/1` does not report the sessions.
   - The model `formal/Session.tla` has small bounds. Trace validation
-    checks the simulation runs with sessions against the model, without
-    the read of a client. In these runs, one virtual clock serves every
+    checks the simulation runs with sessions against the model. In these runs, one virtual clock serves every
     node, no process subscribes to the events of a session, and no run
-    resets the database. See [VERIFIED.md](../VERIFIED.md), `L1` to
-    `L8`, `S1` to `S5`, `S7` to `S11` and `V4`. Trace validation does
+    resets the database. See [VERIFIED.md](../VERIFIED.md), `L1`,
+    `L3` to `L8`, `S1`, `S3` to `S5`, `S7` to `S11` and `V4`. Trace validation does
     not cover the owned keys.
-- redwall does not send a message again. In the simulation, a lost
-  message to a LogServer stops the commits of the epoch until the next
-  recovery.
+- redwall does not send a message again. When the connection between a Proxy
+  and a LogServer ends during a commit, the process of the epoch stops, and
+  the ClusterController recruits a new epoch.
+- redwall assumes that a message is lost only together with its connection,
+  as Erlang distribution does. The simulation loses messages in the same way:
+  with a kill, a cut or a disconnect of two nodes. No check covers a message
+  that is lost while the connection stays.

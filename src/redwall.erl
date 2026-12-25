@@ -67,8 +67,7 @@
 %%
 %% These functions can return a future: `get/2', `get_key/2',
 %% `get_read_version/1', `commit/1' and `on_error/2'. `get_range/4',
-%% `select/5', `get_mapped_range/5' and `get_range_startswith/3' wait for
-%% their result, as in erlfdb, and can return a future with the option
+%% `select/5' and `get_range_startswith/3' wait for their result, as in erlfdb, and can return a future with the option
 %% `{wait, false}'. `watch/2,3' always returns a future. See "Watches".
 %%
 %% <ul>
@@ -252,7 +251,8 @@
 %%
 %% A function raises `error({redwall_error, Code})' with the error code of
 %% FoundationDB. The tag is a difference from erlfdb, which raises
-%% `error({erlfdb_error, Code})'. The tuple layer raises
+%% `error({erlfdb_error, Code})'. The tuple layer, in
+%% the application `redwall_tuple', raises
 %% `error({redwall_tuple_error, Reason})', and the tuple layer of erlfdb
 %% raises `error({erlfdb_tuple_error, Reason})'. An application that comes
 %% from erlfdb must change the two tags in its `catch' clauses. A clause
@@ -275,8 +275,6 @@
 %% <li>1025, `transaction_cancelled'.</li>
 %% <li>1032, `too_many_watches', and 1101, `operation_cancelled', for a
 %%   cancelled future.</li>
-%% <li>2030, 2032, 2039, 2041, 2042, 2043 and 2108: the errors of
-%%   `get_mapped_range/5'.</li>
 %% <li>1037, `process_behind': the Proxy does not answer, no
 %%   StorageServer is alive, or the Proxy rejected the commit because a
 %%   StorageServer is behind and too many transactions wait. The
@@ -377,8 +375,6 @@
 %%   `{timeout, Ms}' does not limit the time.</li>
 %% <li>`wait_for_any/1,2' with futures of watches and of other operations
 %%   examines the futures of the watches every 10 ms.</li>
-%% <li>`get_mapped_range/5' has a part of the options of erlfdb. See the
-%%   documentation of the function.</li>
 %% <li>`get_range/4' has the options `limit', `reverse' and `snapshot'
 %%   of erlfdb. A database with the kind `any' has no key selectors. See
 %%   the documentation of `get_range/4' and of `get_key/2'.</li>
@@ -413,7 +409,6 @@
 -export([open/0, open/1, profile/1, create_transaction/1, transactional/2, snapshot/1]).
 -export([get/2, get_range/3, get_range/4, get_key/2, select/4, select/5]).
 -export([set/3, clear/2, clear_range/3]).
--export([get_mapped_range/4, get_mapped_range/5]).
 -export([get_range_startswith/2, get_range_startswith/3, clear_range_startswith/2]).
 -export([commit/1, reset/1, cancel/1, cancel/2, on_error/2, wait/1, wait/2, set_option/2]).
 -export([watch/2, watch/3, get_and_watch/2, set_and_watch/3, clear_and_watch/2, has_watches/1]).
@@ -423,7 +418,7 @@
 -export([add_read_conflict_key/2, add_read_conflict_range/3, is_read_only/1]).
 
 -export_type([database/0, transaction/0, snapshot/0, key/0, value/0, profile/0]).
--export_type([mapper/0, mapped_kv/0, future/0]).
+-export_type([future/0]).
 
 %% The future of an operation or of a watch. See "Futures" and "Watches" in
 %% the module documentation.
@@ -432,14 +427,6 @@
 -type key() :: term().
 -type value() :: term().
 -type version() :: redwall_cstate:version().
-
-%% A mapper of `get_mapped_range/5'. A tuple and a binary are the mapper
-%% of FoundationDB. `{term, Term}' is reserved.
--type mapper() :: tuple() | binary() | {term, term()}.
-
-%% A row of `get_mapped_range/5', as in erlfdb: the row of the range, the
-%% key range of the second read, and the rows of the second read.
--type mapped_kv() :: {{key(), value()}, {key(), key()}, [{key(), value()}]}.
 
 %% A process, or a function that returns the process that runs now.
 -type server() :: gen_server:server_ref() | fun(() -> gen_server:server_ref() | undefined).
@@ -1079,91 +1066,6 @@ select(TxOrSnapshot, Begin, End, MatchSpec) ->
 ) -> [term()] | future().
 select(TxOrSnapshot, Begin, End, MatchSpec, Options) when is_list(Options) ->
     redwall_tx:select(TxOrSnapshot, Begin, End, MatchSpec, Options).
-
-%% @equiv get_mapped_range(Tx, Begin, End, Mapper, [])
--spec get_mapped_range(transaction(), key(), key(), mapper()) -> [mapped_kv()] | future().
-get_mapped_range(Tx, Begin, End, Mapper) ->
-    get_mapped_range(Tx, Begin, End, Mapper, []).
-
-%% @doc Reads the keys `K' with `Begin =< K' and `K < End', and performs
-%% a second read for each of them in the StorageServer. The function is
-%% `erlfdb:get_mapped_range/5', which is `getMappedRange' of FoundationDB
-%% 7.3. An application uses it to read the rows of an index and the record
-%% of each row in one request.
-%%
-%% ```
-%% %% The key of an index row is {<<"index">>, City, Id} and the key of a
-%% %% record is {<<"user">>, Id}, both packed with redwall_tuple.
-%% Mapper = {<<"user">>, <<"{K[2]}">>, <<"{...}">>},
-%% {Begin, End} = redwall_tuple:range({<<"index">>, <<"Oslo">>}),
-%% [{{IndexKey, _}, _Range, [{UserKey, User}]} | _] =
-%%     redwall:get_mapped_range(Tx, Begin, End, Mapper, [{limit, 100}])
-%% '''
-%%
-%% `Mapper' describes the key of the second read. See
-%% {@link redwall_mapper} for the mapper of FoundationDB.
-%%
-%% <ul>
-%% <li>A tuple is the mapper of FoundationDB as erlfdb takes it. The
-%%   function packs it with `redwall_tuple:pack/1'.</li>
-%% <li>A binary is the mapper of FoundationDB in its packed form.</li>
-%% <li>`{term, Term}' is reserved for a mapper that is an Erlang term.
-%%   redwall defines no such mapper yet, and the function raises
-%%   `{unsupported, term_mapper}'. FoundationDB has no such mapper. No
-%%   tuple of the tuple layer starts with the atom `term'.</li>
-%% </ul>
-%%
-%% The result has one element for each key of the range, in the order of
-%% the keys: `{{Key, Value}, {SecondBegin, SecondEnd}, Rows}'.
-%% `{SecondBegin, SecondEnd}' is the key range of the second read, and
-%% `Rows' has the `{Key, Value}' that the second read found.
-%%
-%% <ul>
-%% <li>`Options' is a list. `{limit, N}' returns the first `N' keys of the
-%%   range, and 0 is no limit. To continue, a caller starts the next call
-%%   after the key of the last element. `{snapshot, true}' raises 2108,
-%%   and `{reverse, true}' raises `{unsupported, reverse}'. With `{wait,
-%%   false}', the result can be a future with the list. The function
-%%   ignores the other options of erlfdb.</li>
-%% <li>The transaction gets a read conflict range for the range, and one
-%%   for each second read. With a limit that the result reaches, the
-%%   conflict range of the range ends after the last key, if that key is a
-%%   binary.</li>
-%% <li>The function does not return the writes of the transaction. If the
-%%   transaction has written or cleared a key of the range or of a second
-%%   read, the function raises 2039,
-%%   `get_mapped_range_reads_your_writes', as FoundationDB does.</li>
-%% <li>A snapshot raises 2108, `unsupported_operation', as FoundationDB
-%%   does for a transaction with read-your-writes.</li>
-%% <li>The errors of the mapper are 2030, 2032, 2041, 2042 and 2043. See
-%%   {@link redwall_mapper}. `on_error/2' raises them again.</li>
-%% <li>A StorageServer whose handle does not have the feature
-%%   `mapped_range' raises `{unsupported, mapped_range}'.</li>
-%% </ul>
-%%
-%% Differences from FoundationDB and erlfdb:
-%%
-%% <ul>
-%% <li>A mapper without `{...}' gives a second read of one key. The result
-%%   of redwall has the key range `{MappedKey, <<MappedKey/binary, 0>>}'
-%%   and the list with the row of the key, or an empty list. The bindings
-%%   of FoundationDB for C and for Erlang decode only a result of a mapper
-%%   with `{...}', and the StorageServer of FoundationDB returns the key
-%%   and the value of the first and of the last row only.</li>
-%% <li>`Begin' and `End' are keys. erlfdb also takes key selectors.</li>
-%% <li>The first argument is a transaction. erlfdb also takes a
-%%   database.</li>
-%% <li>With `{wait, false}', erlfdb returns a future for
-%%   `erlfdb:fold_range_wait/4', and redwall returns a future for
-%%   `wait/1'.</li>
-%% </ul>
--spec get_mapped_range(transaction(), key(), key(), mapper(), [
-    {limit, non_neg_integer()} | {atom(), term()}
-]) -> [mapped_kv()] | future().
-get_mapped_range(?IS_SS, _Begin, _End, _Mapper, _Options) ->
-    error({redwall_error, ?UNSUPPORTED_OPERATION});
-get_mapped_range(?IS_TX = Tx, Begin, End, Mapper, Options) when is_list(Options) ->
-    redwall_tx:get_mapped_range(Tx, Begin, End, Mapper, Options).
 
 -spec set(transaction(), key(), value()) -> ok.
 set(?IS_TX = Tx, Key, Value) ->

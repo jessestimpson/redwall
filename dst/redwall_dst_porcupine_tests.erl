@@ -73,11 +73,11 @@ opts(Seed, Config) -> redwall_dst_tests:opts(Seed, Config).
 
 controller(Opts) -> Opts#{settle_steps => 20000}.
 
-%% Runs without kills, partitions and lost messages.
+%% Runs without kills, partitions and disconnects.
 calm_test_() ->
     {timeout, ?TIMEOUT, fun() -> exercised(sweep("calm", lists:seq(1, 40), fun redwall_dst_tests:calm/1)) end}.
 
-%% Kills, partitions, and lost and delayed messages.
+%% Kills, partitions, disconnects and delayed messages.
 faults_test_() ->
     {timeout, ?TIMEOUT, fun() -> exercised(sweep("faults", lists:seq(1, 100), fun(Seed) -> opts(Seed, #{}) end)) end}.
 

@@ -407,6 +407,9 @@ step(Prev, Next, S0) ->
 %% order: the lock of an epoch, then its write.
 step_cstate(Same, Same, _Next, S) ->
     S;
+%% No action of the model lowers the recovery count.
+step_cstate(#{count := C0}, #{count := C1}, _Next, S) when C1 < C0 ->
+    add(#{act => "Invalid", what => "lower recovery count"}, S);
 step_cstate(#{count := C0, current := U0, ends := Ends0}, CS = #{count := C1, current := U1, ends := Ends1}, _Next, S0) ->
     %% The epochs that wrote the coordinated state in this change.
     Ended = lists:sort(maps:keys(Ends1) -- maps:keys(Ends0)),

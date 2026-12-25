@@ -14,7 +14,7 @@
 -export([coordinators/1, coordinator_ids/0, coordinator_id/1, coordinator_node/1, coordinator/3, form_cluster/2]).
 -export([term_key/0, change_coordinators/4, replace_coordinator/3]).
 -export([b_transaction/5, b_final/3]).
--export([session_write/3, session_late_write/3, session_audit/2, session_auditor/2, session_close/2]).
+-export([session_audit/2, session_auditor/2, session_close/2]).
 -export([owned_write/3, owned_take/4, owned_late_write/3]).
 
 %% Starts the process of a new epoch and waits for the end of its
@@ -31,7 +31,7 @@ recover(Tab, N, CState, Mode) ->
     _ = ets:member(Tab, cluster_ready) orelse await_cluster(Tab, CState, 200),
     %% Each LogServer runs on a simulated node of its own. The process of
     %% the epoch starts the LogServer on that node through `erpc'. The call
-    %% has a limit of time, because the network can lose the request.
+    %% has a limit of time, because a disconnect can lose the request.
     Recruit = fun(Log = #{id := Id}) ->
         Log1 =
             case Mode of
@@ -144,10 +144,6 @@ with_candidate(Options, true, Tab, Node, Mode) ->
 %% <li>`session_no_fence': the transaction of a ClusterController does
 %%   not compare the term of the database with its term, and a leader
 %%   does not step down.</li>
-%% <li>`session_no_clear': the end of a session does not clear the key
-%%   range of the session.</li>
-%% <li>`session_clear_all': the end of a session clears the key range of
-%%   every session.</li>
 %% <li>`session_no_end': the `grace_ms' of the ClusterController is
 %%   1,000,000,000, so a leader ends no session.</li>
 %% <li>`session_close_held': a worker that ends its session keeps its
@@ -194,13 +190,7 @@ with_sessions(Options, Tab) ->
                         _ -> ?SESSION_GRACE_MS
                     end,
                 fence => Mode =/= session_no_fence,
-                close_commit => Mode =/= session_close_early,
-                clear =>
-                    case Mode of
-                        session_no_clear -> false;
-                        session_clear_all -> all;
-                        _ -> true
-                    end
+                close_commit => Mode =/= session_close_early
             },
             maps:map(
                 fun
@@ -210,62 +200,6 @@ with_sessions(Options, Tab) ->
                 Options#{session => Session, poll_ms => ?SESSION_POLL_MS}
             )
     end.
-
-%% A client of a run with sessions, on a worker node. The client writes
-%% one key of a session in one transaction: the key with the suffix `[C]'
-%% and the value `{session, C}'. In 3 of 4 cases the session is the
-%% session of the worker of the node. In the other cases it is a
-%% session whose end a ClusterController has reported. Before the first
-%% such report it is a session that a client of the run has seen. The client records the row `{session_write, C}' with the
-%% session and the outcome: `acked', `ended' for the error
-%% `session_ended', or `{error, Code}'.
-%%
-%% With the planted defect `session_no_check', the transaction does not
-%% call `redwall_session:check/2'.
-session_write(Tab, C, R) ->
-    ?ETA_LABEL({session_client, C}),
-    [{sessions, Mode}] = ets:lookup(Tab, sessions),
-    %% 1 client in 2 also writes when the lease of the worker has ended.
-    Held =
-        case redwall_worker:session(worker_name()) of
-            {held, HeldId} -> [HeldId];
-            {lost, LostId} when R rem 2 =:= 1 -> [LostId];
-            _ -> []
-        end,
-    true = ets:insert(Tab, [{{session_seen, Id}, true} || Id <- Held]),
-    %% The sessions whose end a ClusterController has reported, or
-    %% without such a session, the sessions that a client has seen.
-    Seen =
-        case [Id || [Id] <- ets:match(Tab, {{session_ended, '$1'}, '_'})] of
-            [] -> [Id || [Id] <- ets:match(Tab, {{session_seen, '$1'}, '_'})];
-            Ended -> Ended
-        end,
-    case {R rem 4, Held, Seen} of
-        {0, _, [_ | _]} -> session_write(Tab, C, Mode, lists:nth(R div 4 rem length(Seen) + 1, Seen));
-        {_, [Id], _} -> session_write(Tab, C, Mode, Id);
-        _ -> true
-    end.
-
-session_write(Tab, C, Mode, Id) ->
-    Tx = {redwall_transaction, Table} = redwall:create_transaction(session_db(Tab)),
-    Outcome =
-        try
-            ok =
-                case Mode of
-                    session_no_check -> ok;
-                    _ -> redwall_session:check(Tx, Id)
-                end,
-            ok = redwall:set(Tx, redwall_session:key(Id, [C]), {session, C}),
-            ok = redwall:wait(redwall:commit(Tx)),
-            acked
-        catch
-            error:{session_ended, Id} -> ended;
-            error:{redwall_error, Code} -> {error, Code}
-        after
-            ets:delete(Table)
-        end,
-    Stamp = ets:update_counter(Tab, stamp, 1, {stamp, 0}),
-    ets:insert(Tab, {{session_write, C}, #{id => Id, outcome => Outcome, stamp => Stamp}}).
 
 %% A client of a run with sessions, on a worker node. The client ends the
 %% session of the worker of the node (`redwall_session:close/2'), and
@@ -315,33 +249,6 @@ session_check_closed(Tab, C, Id, Tries) ->
         unknown ->
             timer:sleep(20),
             session_check_closed(Tab, C, Id, Tries - 1)
-    end.
-
-%% A late write of a run with sessions, on the node `clients'. The client
-%% waits until a ClusterController has reported the end of a session, for
-%% at most 5 s of the virtual clock. It then writes a key of ended
-%% session number `I', counted in a circle, and runs the transaction
-%% again after an error of the database, at most 100 times.
-session_late_write(Tab, C, I) ->
-    ?ETA_LABEL({session_client, C}),
-    [{sessions, Mode}] = ets:lookup(Tab, sessions),
-    case session_await_end(Tab, 50) of
-        [] ->
-            true;
-        Ended ->
-            session_late_write(Tab, C, Mode, lists:nth(I rem length(Ended) + 1, Ended), 100)
-    end.
-
-session_late_write(_Tab, _C, _Mode, _Id, 0) ->
-    true;
-session_late_write(Tab, C, Mode, Id, Tries) ->
-    true = session_write(Tab, C, Mode, Id),
-    case ets:lookup(Tab, {session_write, C}) of
-        [{_, #{outcome := {error, _Code}}}] ->
-            ok = timer:sleep(100),
-            session_late_write(Tab, C, Mode, Id, Tries - 1);
-        _ ->
-            true
     end.
 
 %% A client of a run with owned keys, on a worker node. The client sets or
@@ -483,8 +390,8 @@ owned_set(Tx, Mode, Id, Key, Value, Owner) ->
     ok.
 
 %% A late write of a run with owned keys, on the node `clients'. The client
-%% waits for the end of a session as `session_late_write/3' does, and then
-%% sets owned keys for that session. It runs the transaction again after
+%% waits until a ClusterController has reported the end of a session, for at
+%% most 5 s of the virtual clock. It then sets owned keys for that session. It runs the transaction again after
 %% an error of the database, at most 100 times. The transaction waits for
 %% 1 s after the end of the session, so that the cleanup of the session
 %% can be complete.
@@ -549,46 +456,31 @@ session_auditor_loop(Tab, C) ->
     ok = timer:sleep(300),
     session_auditor_loop(Tab, C).
 
-%% Reads the open sessions and the keys of every session at one read
-%% version, and compares them with the rows of the run that the table had
+%% Reads the open sessions at one read version, and compares them with the rows of the run that the table had
 %% before the audit started. An audit whose read fails records nothing.
 %% The audit records the first violation of a property in the row
 %% `{session_violation, Property}':
 %%
 %% <ul>
-%% <li>`session_keys': the database has a key in the key range of a
-%%   session that is not open.</li>
 %% <li>`session_ended_open': a session is open after a ClusterController
 %%   has reported the end of the session.</li>
-%% <li>`session_range': the database does not have the key of an
-%%   acknowledged write, and the session of the key is open.</li>
 %% </ul>
 %%
 %% In a run with owned keys, the audit also reads the owned keys, the
 %% ownership rows and the end records (`owned_audit/6').
 audit(Tab, C, Final) ->
     Ended = [Id || [Id] <- ets:match(Tab, {{session_ended, '$1'}, '_'})],
-    Acked = [{Id, Client} || [Client, #{id := Id, outcome := acked}] <- ets:match(Tab, {{session_write, '$1'}, '$2'})],
     OwnedAcked = owned_acked(Tab),
     Tx = {redwall_transaction, Table} = redwall:create_transaction(session_db(Tab)),
     try
         Open = redwall_session:sessions(Tx),
-        {Begin, End} = redwall_session:range(),
-        Rows = redwall:wait(redwall:get_range(Tx, Begin, End)),
-        {Open, Rows, owned_read(Tab, Tx), redwall:wait(redwall:get_read_version(Tx))}
+        {Open, owned_read(Tab, Tx), redwall:wait(redwall:get_read_version(Tx))}
     of
-        {Open, Rows, Owned, Version} ->
+        {Open, Owned, Version} ->
             Ids = [Id || {Id, _Node} <- Open],
-            Keys = [{Id, Suffix} || {{'$redwall', session_key, [Id | Suffix]}, _Value} <- Rows],
             Detail = #{audit => C, read_version => Version, open => Ids},
-            _ = [session_violation(Tab, session_keys, Detail#{key => Key}) || Key = {Id, _} <- Keys, not lists:member(Id, Ids)],
             _ = [session_violation(Tab, session_ended_open, Detail#{id => Id}) || Id <- Ended, lists:member(Id, Ids)],
-            _ = [
-                session_violation(Tab, session_range, Detail#{id => Id, client => Client})
-             || {Id, Client} <- Acked, lists:member(Id, Ids), not lists:member({Id, [Client]}, Keys)
-            ],
             _ = ets:update_counter(Tab, session_audits, 1, {session_audits, 0}),
-            _ = ets:update_counter(Tab, session_audit_keys, length(Keys), {session_audit_keys, 0}),
             true = owned_audit(Tab, Owned, OwnedAcked, Ids, Detail),
             _ = Final andalso ets:insert(Tab, {session_latest, Owned#{open => Open, read_version => Version}}),
             true
@@ -1324,7 +1216,7 @@ watch_reread(Db, Key, Tries) ->
 %%   commit succeeds. Before each new attempt it waits for 50 ms. After
 %%   every third failed attempt in a row with another error than a
 %%   conflict, the client asks the ClusterControllers for a recovery,
-%%   because an epoch with a lost message to a LogServer commits no
+%%   because an epoch with a lost record to a LogServer commits no
 %%   transaction.</li>
 %% <li>After the commit, the client records the row `{watch, C}' with
 %%   `late => true'. When the future is ready, it records the rows
@@ -1430,7 +1322,7 @@ late_again(Tab, C, Db, Failed0, Code, Fun) ->
 %% The 2 keys of the watches. They are not keys of the transactions of
 %% the workload, and no read range and no cleared range of the workload
 %% contains them.
-watch_key(I) -> redwall_tuple:pack({<<"w">>, I}).
+watch_key(I) -> <<"w", I>>.
 
 %% Reads the keys and the ranges through the client library, which reads
 %% the ETS table of the StorageServer in this process. The result has
@@ -1444,10 +1336,6 @@ watch_key(I) -> redwall_tuple:pack({<<"w">>, I}).
 %% the form of the client, because a StorageServer returns the key of the
 %% last write that it applied. The function counts these rows in the
 %% counter `other_form_rows' of the table of the run.
-%%
-%% In a run with mixed keys, the function reads every range with
-%% `get_range/3', and reads no range with `get_mapped_range/4', because a
-%% mapper needs packed keys.
 read_keys(Tab, Db, Tx, Keys, Ranges, Space = {Kind, _Keys, _Bound}) ->
     %% `Generation' is the number of StorageServers that the harness
     %% started after a kill. `Down' is the number of StorageServers that
@@ -1455,35 +1343,14 @@ read_keys(Tab, Db, Tx, Keys, Ranges, Space = {Kind, _Keys, _Bound}) ->
     Generation = lists:sum([G || [G] <- ets:match(Tab, {{storage, '_'}, '_', '$1', '_'})]),
     Down = {length([x || Storage <- storages(Tab), not is_process_alive(Storage)]), length(storages(Tab))},
     try
-        %% 1 range in 4 is read with `get_mapped_range/4' only, with a
-        %% mapper that maps each key to itself. The transaction then has
-        %% the read conflict ranges of the mapped range read and no other
-        %% for the range, and the invariant `no_conflict' checks them.
-        Planned = [
-            {Range, Kind =:= packed andalso ets:update_counter(Tab, range_number, 1, {range_number, 0}) rem 4 =:= 0}
-         || Range <- Ranges
-        ],
         %% 1 client in 2 waits for each read before it starts the next one.
         %% Another client starts its reads, and then waits for them in the
         %% reverse order.
         Overlap = ets:update_counter(Tab, read_number, 1, {read_number, 0}) rem 2 =:= 0,
-        {Single, RangeRows} = start_reads(Tab, Tx, Keys, [Range || {Range, false} <- Planned], Overlap),
+        {Single, RangeRows} = start_reads(Tab, Tx, Keys, Ranges, Overlap),
         InRanges = lists:append([
             begin
-                Found =
-                    case OnlyMapped of
-                        true ->
-                            _ = ets:update_counter(Tab, own_mapped_reads, 1, {own_mapped_reads, 0}),
-                            Mapped = redwall:get_mapped_range(Tx, Begin, End, {<<"k">>, <<"{K[1]}">>}),
-                            Rows = [Row || {Row, _Second, [Same]} <- Mapped, Same =:= Row],
-                            _ = length(Rows) =:= length(Mapped) orelse ets:insert(Tab, {{mapped_differs, {own, Begin, End}}, #{range => Range, mapped => Mapped}}),
-                            Rows;
-                        false ->
-                            {Range, Rows} = lists:keyfind(Range, 1, RangeRows),
-                            ok = select(Tab, Tx, Range, Rows),
-                            Rows
-                    end,
-                ok = mapped_range(Tab, Db, redwall:wait(redwall:get_read_version(Tx)), Range, Found, Kind),
+                ok = select(Tab, Tx, Range, Found),
                 ok = range_options(Tab, Db, redwall:wait(redwall:get_read_version(Tx)), Range, Found, Kind),
                 %% The read returns no key outside the range, and the keys
                 %% are in their order.
@@ -1495,7 +1362,7 @@ read_keys(Tab, Db, Tx, Keys, Ranges, Space = {Kind, _Keys, _Bound}) ->
                 _ = Other > 0 andalso ets:update_counter(Tab, other_form_rows, Other, {other_form_rows, 0}),
                 [{canon(Key), found(proplists:get_value(canon(Key), Canonical, not_found))} || Key <- InRange]
             end
-         || {Range = {Begin, End}, OnlyMapped} <- Planned
+         || {Range, Found} <- RangeRows
         ]),
         {ok, Single ++ InRanges, Generation, Down}
     catch
@@ -1543,53 +1410,6 @@ select(Tab, Tx, {Begin, End}, Found) ->
         Specs
     ).
 
-%% Reads the range with `redwall:get_mapped_range/4' and two mappers, at
-%% the read version of the transaction:
-%%
-%% <ul>
-%% <li>The mapper `{<<"k">>, <<"{K[1]}">>}' maps each key to itself, so the
-%%   second read of a row must return the row.</li>
-%% <li>The mapper `{<<"k">>, <<"{...}">>}' maps each key to every key of
-%%   the workload, so the second read of a row must return the result of
-%%   `get_range/3' on every key.</li>
-%% </ul>
-%%
-%% `Found' is the result of `get_range/3' on the range. The reads use a
-%% second transaction with the same read version, so that the transaction
-%% of the client gets no read conflict range from them. The function
-%% records a difference in the table of the run, for the invariant
-%% `mapped_range_agrees'.
-%%
-%% In a run with mixed keys, the function reads nothing, because a mapper
-%% needs packed keys.
-mapped_range(_Tab, _Db, _ReadVersion, _Range, _Found, mixed) ->
-    ok;
-mapped_range(Tab, Db, ReadVersion, {Begin, End}, Found, packed) ->
-    Tx = {redwall_transaction, Table} = redwall:create_transaction(Db),
-    try
-        ok = redwall:set_read_version(Tx, ReadVersion),
-        Every = {From, To} = redwall_mapper:range(range, redwall_tuple:pack({<<"k">>})),
-        All = redwall:get_range(redwall:snapshot(Tx), From, To),
-        Cases = [
-            {{<<"k">>, <<"{K[1]}">>}, [{Row, redwall_mapper:range(point, Key), [Row]} || Row = {Key, _Value} <- Found]},
-            {{<<"k">>, <<"{...}">>}, [{Row, Every, All} || Row <- Found]}
-        ],
-        lists:foreach(
-            fun({Mapper, Expected}) ->
-                N = ets:update_counter(Tab, mapped_reads, 1, {mapped_reads, 0}),
-                Limit = N rem 3 + 1,
-                First = lists:sublist(Expected, Limit),
-                case {redwall:get_mapped_range(Tx, Begin, End, Mapper), redwall:get_mapped_range(Tx, Begin, End, Mapper, [{limit, Limit}])} of
-                    {Expected, First} -> ok;
-                    Other -> true = ets:insert(Tab, {{mapped_differs, N}, #{range => {Begin, End}, mapper => Mapper, expected => Expected, limit => Limit, mapped => Other}})
-                end
-            end,
-            Cases
-        )
-    after
-        ets:delete(Table)
-    end.
-
 %% Reads the range with the options `reverse' and `limit' of
 %% `redwall:get_range/4', and resolves two key selectors with
 %% `redwall:get_key/2', at the read version of the transaction. `Found'
@@ -1621,7 +1441,7 @@ range_options(Tab, {redwall_database, Servers}, ReadVersion, {Begin, End}, Found
     after
         ets:delete(Table)
     end;
-range_options(Tab, {redwall_database, Servers}, ReadVersion, {Begin, End}, Found, packed) ->
+range_options(Tab, {redwall_database, Servers}, ReadVersion, {Begin, End}, Found, binary) ->
     Tx = {redwall_transaction, Table} = redwall:create_transaction({redwall_database, Servers#{keys => binary}}),
     try
         ok = redwall:set_read_version(Tx, ReadVersion),
@@ -1712,7 +1532,7 @@ coordinator(Id, Dir, Mode) ->
     end.
 
 %% Forms the peace cluster. The servers start in other processes at the
-%% same time, and a message can be lost, so the function tries again
+%% same time, and a disconnect can lose a message, so the function tries again
 %% until every server has the configuration. It then records the row
 %% `cluster_formed' in the table of the run. The harness kills no server
 %% of the cluster before that, because `peace:form_cluster/3' needs an
@@ -1975,8 +1795,6 @@ after_error(Tab, Tx = {redwall_transaction, Table}, Code) ->
 %%   at the read version with the sets and the clears of the transaction.
 %%   The stored rows are read through a second transaction with the same
 %%   read version.</li>
-%% <li>`get_mapped_range/4' on every key raises 2039, because the
-%%   transaction has written a key of the range.</li>
 %% </ul>
 %%
 %% The reads are reads of a snapshot, so the transaction gets no read
@@ -1985,15 +1803,9 @@ after_error(Tab, Tx = {redwall_transaction, Table}, Code) ->
 %% when a read fails with an error code.
 %%
 %% The function compares the canonical forms of the results. In a run
-%% with mixed keys:
-%%
-%% <ul>
-%% <li>The function does not call `get_mapped_range/4', because a mapper
-%%   needs packed keys.</li>
-%% <li>`get/2' also returns the value of the transaction for the other
-%%   form of a key that the transaction set, and `not_found' for the
-%%   other form of a key that it cleared (`other_form/1').</li>
-%% </ul>
+%% with mixed keys, `get/2' also returns the value of the transaction for
+%% the other form of a key that the transaction set, and `not_found' for
+%% the other form of a key that it cleared (`other_form/1').
 own_writes(Tab, C, Tx, ReadVersion, Writes, Clears, {Kind, Keys, Bound}) ->
     [{db, Servers}] = ets:lookup(element(2, Tx), db),
     Plain = {redwall_transaction, Table} = redwall:create_transaction({redwall_database, Servers}),
@@ -2004,17 +1816,6 @@ own_writes(Tab, C, Tx, ReadVersion, Writes, Clears, {Kind, Keys, Bound}) ->
         Stored = redwall:get_range(redwall:snapshot(Plain), Begin, End),
         Expected = lists:ukeymerge(1, [{Key, {client, C}} || Key <- lists:sort(Writes)], [Row || Row = {Key, _} <- Stored, not lists:member(canon(Key), canon(Clears))]),
         All = [{{'$1', '$2'}, [], [{{'$1', '$2'}}]}],
-        Mapped =
-            case Kind of
-                packed ->
-                    try redwall:get_mapped_range(Tx, Begin, End, {<<"k">>, <<"{K[1]}">>}) of
-                        Rows -> {ok, Rows}
-                    catch
-                        error:{redwall_error, 2039} -> reads_your_writes
-                    end;
-                mixed ->
-                    not_read
-            end,
         Got0 = #{
             sets => [redwall:wait(redwall:get(Snapshot, Key)) || Key <- Writes],
             clears => [redwall:wait(redwall:get(Snapshot, Key)) || Key <- Clears],
@@ -2031,8 +1832,8 @@ own_writes(Tab, C, Tx, ReadVersion, Writes, Clears, {Kind, Keys, Bound}) ->
         },
         {Got, Want} =
             case Kind of
-                packed ->
-                    {Got0#{mapped => Mapped}, Want0#{mapped => reads_your_writes}};
+                binary ->
+                    {Got0, Want0};
                 mixed ->
                     {
                         Got0#{
@@ -2063,21 +1864,20 @@ latest_proxy(Tab, Default) ->
     end.
 
 %% The keys of the workload in a run without the config `keys => mixed'.
-%% A small number of keys gives many conflicts. The keys are packed
-%% tuples, so that the mapper of `redwall:get_mapped_range/4' can read
-%% them.
+%% A small number of keys gives many conflicts. The keys are
+%% binaries.
 keys() -> [key(I) || I <- [1, 2, 3, 4]].
 
-key(I) -> redwall_tuple:pack({<<"k">>, I}).
+key(I) -> <<"k", I>>.
 
-%% The keys of one client: `{Kind, Keys, Bound}'. `Kind' is `packed', or
+%% The keys of one client: `{Kind, Keys, Bound}'. `Kind' is `binary', or
 %% `mixed' in a run with the config `keys => mixed', which has the row
 %% `{keys, mixed}' in the table of the run. `Keys' are the 4 keys in the
 %% order of Erlang terms, and `Bound' is a key above the 4 keys, for the
 %% end of a range. `R' is the random number of the client.
 key_space(Tab, R) ->
     case ets:lookup(Tab, keys) of
-        [] -> {packed, keys(), key(5)};
+        [] -> {binary, keys(), key(5)};
         [{keys, mixed}] -> {mixed, keys(mixed, R div 256 rem 4), <<"k5">>}
     end.
 
@@ -2120,7 +1920,7 @@ other_form(Key) -> Key.
 %% is replaced by that integer, also inside a tuple, a list and a map.
 %% Two keys of the workload that are equal have one canonical form. The
 %% harness and the client compare the canonical forms of keys, and use
-%% them as the keys of maps and of rows. The canonical form of a packed
+%% them as the keys of maps and of rows. The canonical form of a binary
 %% key is the key itself.
 canon(Float) when is_float(Float), trunc(Float) == Float -> trunc(Float);
 canon(Tuple) when is_tuple(Tuple) -> list_to_tuple(canon(tuple_to_list(Tuple)));
@@ -2133,7 +1933,7 @@ canon(Term) -> Term.
 %% that the client read with `get/2', or the keys that its acknowledged
 %% transaction set. The counters are `integer_key_reads',
 %% `float_key_reads', `integer_key_writes' and `float_key_writes'.
-count_forms(_Tab, _Kind, _Used, {packed, _Keys, _Bound}) ->
+count_forms(_Tab, _Kind, _Used, {binary, _Keys, _Bound}) ->
     ok;
 count_forms(Tab, Kind, Used, {mixed, _Keys, _Bound}) ->
     lists:foreach(

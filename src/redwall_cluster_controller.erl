@@ -276,7 +276,7 @@
     notify => fun((event()) -> term()),
     %% The leader manages the sessions of the workers. The map has
     %% `grace_ms' and `cleanup_batch' (`redwall_session:options/1'). See
-    %% "Sessions". The keys `fence', `clear' and `end_record' of the map
+    %% "Sessions". The keys `fence' and `end_record' of the map
     %% plant defects for the simulation (`redwall_session:work()'), and
     %% the keys `compare' and `keep_record' also
     %% (`redwall_session:cleanup()'). With `cleanup => false', the leader
@@ -1203,7 +1203,7 @@ start_session_job(
             Ends =/= [] orelse Creates =/= [] orelse Closes =/= [],
     case Needed of
         true ->
-            Defects = maps:with([fence, clear, end_record], Options),
+            Defects = maps:with([fence, end_record], Options),
             Work = Defects#{ends => Ends, creates => [{Id, Node} || {Id, _Pid, Node} <- Creates]},
             Arguments = [Proxy, storages(Numbered), Term, Work],
             {Pid, Monitor} = spawn_monitor(?MODULE, session_job, Arguments),

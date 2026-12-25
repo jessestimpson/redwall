@@ -19,10 +19,6 @@ NeverLostCommit ==
     \A t \in Terms :
         ~(ljob[t] = None /\ lreread[t] /\ \E s \in dbOpen : s[1] = t /\ s \notin DOMAIN lsess[t])
 
-\* A commit clears the key of a session between the read and the commit
-\* of a client, so that the commit of the client fails.
-NeverAbort == \A c \in Clients : ~txn[c].stale
-
 \* The lease of a worker lasts for a session that a leader of an earlier
 \* term opened, after an answer of the leader of a later term.
 NeverTakeover ==

@@ -68,14 +68,14 @@ opts(Seed, Config) -> redwall_dst_tests:opts(Seed, Config).
 %% The sweeps with the most work are divided into shards, because
 %% `dst/run.sh' runs several tests at the same time.
 
-%% Runs without kills, partitions and lost messages. 40 seeds in 2 shards.
+%% Runs without kills, partitions and disconnects. 40 seeds in 2 shards.
 calm_1_test_() -> calm_shard(1, 20).
 calm_2_test_() -> calm_shard(21, 40).
 
 calm_shard(From, To) ->
     {timeout, ?TIMEOUT, fun() -> exercised(sweep("calm", lists:seq(From, To), fun redwall_dst_tests:calm/1)) end}.
 
-%% Kills, partitions, and lost and delayed messages. 100 seeds in 2 shards.
+%% Kills, partitions, disconnects and delayed messages. 100 seeds in 2 shards.
 faults_1_test_() -> faults_shard(1, 50).
 faults_2_test_() -> faults_shard(51, 100).
 
@@ -115,7 +115,7 @@ no_report_is_rejected_test_() ->
 
 %% A LogServer stores a record whose previous record it does not have.
 no_push_order_is_rejected_test_() ->
-    {timeout, ?TIMEOUT, fun() -> rejected("no-push-order", no_push_order, "") end}.
+    {timeout, ?TIMEOUT, fun() -> rejected("no-push-order", fun redwall_dst_tests:disconnects/2, no_push_order, "") end}.
 
 %% A Proxy gives a read version without the confirmation that the epoch is
 %% live. The model requires the confirmation of `Confirms' LogServers.
@@ -137,10 +137,13 @@ no_rollback_is_rejected_test_() ->
 %% description contains `Action'. TLC accepts the trace of the same seed
 %% without the defect.
 rejected(Prefix, Mode, Action) ->
-    {Seed, Outcome, Output} = first_rejected(Prefix, lists:seq(1, 300), fun(S) -> opts(S, #{mode => Mode}) end),
+    rejected(Prefix, fun(Seed, M) -> opts(Seed, #{mode => M}) end, Mode, Action).
+
+rejected(Prefix, OptsFun, Mode, Action) ->
+    {Seed, Outcome, Output} = first_rejected(Prefix, lists:seq(1, 300), fun(S) -> OptsFun(S, Mode) end),
     ?debugFmt("~s: seed ~b, invariants ~0p, ~s", [Prefix, Seed, verdict(Outcome), string:trim(Output)]),
     ?assertNotEqual(nomatch, string:find(Output, Action), Output),
-    ?assertMatch({accepted, ok, _, _}, check(Prefix ++ "-fixed", opts(Seed, #{}))).
+    ?assertMatch({accepted, ok, _, _}, check(Prefix ++ "-fixed", OptsFun(Seed, correct))).
 
 %% Asserts that the sweep contains every action of the trace spec.
 exercised(Counts) ->

@@ -76,13 +76,13 @@ record `push_timeout_ms` after the Proxy sent it. The default is
   every later commit of the epoch.
 - Erlang distribution loses a message only together with its
   connection. The monitor of the request then stops the Proxy. The time
-  limit covers a LogServer that runs and does not answer, and a message
-  that the simulation drops without a signal.
+  limit covers a LogServer that runs and does not answer.
 - FoundationDB ends a generation in the same way when its failure
   monitor finds that a TLog does not answer. The ClusterController then
   recruits a new epoch.
 
-The simulation found the case on 2026-12-19: a dropped record left a
+The simulation found the case on 2026-12-19, when its network could drop a
+message without the end of the connection: a dropped record left a
 LogServer of the second cluster at the Recovery Version, and no commit
 of that epoch finished (`b_live`).
 
