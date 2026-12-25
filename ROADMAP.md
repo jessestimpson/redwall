@@ -316,8 +316,7 @@ functions. The remaining parts, in the planned order:
       design.
 - [x] Owned keys of a session: the functions of `redwall_session`, the
       cleanup by the ClusterController, and their simulation.
-- [x] Use owned keys in `layers/redwall_registry`, with a stop of the
-      supervisor in its simulation.
+- [x] Use owned keys in `layers/redwall_registry`.
 - [x] Add `redwall_session:close/2`, which ends a session without the wait
       for `grace_ms`, with its part of `formal/Session.tla`.
 - [ ] Measure the cleanup of the owned keys with several values of

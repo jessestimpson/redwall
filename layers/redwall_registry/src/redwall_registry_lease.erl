@@ -50,16 +50,16 @@ handle_info(subscribe, _WorkerMonitor) ->
         Worker ->
             WorkerMonitor = erlang:monitor(process, Worker),
             {ok, Session} = redwall_session:subscribe(redwall_registry_db:cluster()),
-            ok = redwall_registry_table:kill(registered_outside(Session)),
+            ok = kill(registered_outside(Session)),
             {noreply, WorkerMonitor}
     end;
 handle_info({redwall_session, _Cluster, {held, _Id}}, WorkerMonitor) ->
     {noreply, WorkerMonitor};
 handle_info({redwall_session, _Cluster, {_LostOrEnded, Id}}, WorkerMonitor) ->
-    ok = redwall_registry_table:kill(ets:select(redwall_registry_sup, [{{'$1', Id, '_'}, [], ['$1']}])),
+    ok = kill(ets:select(redwall_registry_sup, [{{'$1', Id, '_'}, [], ['$1']}])),
     {noreply, WorkerMonitor};
 handle_info({'DOWN', WorkerMonitor, process, _Worker, _Reason}, WorkerMonitor) ->
-    ok = redwall_registry_table:kill(registered_outside(none)),
+    ok = kill(registered_outside(none)),
     _ = erlang:send_after(?SUBSCRIBE_RETRY_MS, self(), subscribe),
     {noreply, undefined};
 handle_info(_Message, WorkerMonitor) ->
@@ -69,3 +69,9 @@ registered_outside({held, Id}) ->
     ets:select(redwall_registry_sup, [{{'$1', '$2', '_'}, [{'=/=', '$2', {const, Id}}], ['$1']}]);
 registered_outside(_NoLease) ->
     ets:select(redwall_registry_sup, [{{'$1', '_', '_'}, [], ['$1']}]).
+
+kill([]) ->
+    ok;
+kill([Pid | Rest]) ->
+    true = exit(Pid, kill),
+    kill(Rest).

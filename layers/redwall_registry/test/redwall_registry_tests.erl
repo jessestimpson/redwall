@@ -16,7 +16,7 @@ registry_test_() ->
         {timeout, 30, fun unregister/0},
         {timeout, 30, fun via_name/0},
         {timeout, 30, fun session_ended/0},
-        {timeout, 30, fun supervisor_stops/0}
+        {timeout, 30, fun supervisor_restarts/0}
     ]}.
 
 setup() ->
@@ -121,22 +121,17 @@ session_ended() ->
     ?assertEqual(yes, redwall_registry:register_name(left, Later)),
     ?assertEqual(Later, redwall_registry:whereis_name(left)).
 
-%% The registered processes of the node end with the supervisor. The next
-%% supervisor removes their names, because the session is still open.
-supervisor_stops() ->
+%% A supervisor that starts again monitors the registered processes of the
+%% node, because their names are in the session of the node.
+supervisor_restarts() ->
     Pid = holder(),
-    Monitor = erlang:monitor(process, Pid),
     ?assertEqual(yes, redwall_registry:register_name(supervised, Pid)),
     ok = gen_server:stop(redwall_registry_sup),
-    receive
-        {'DOWN', Monitor, process, Pid, Reason} ->
-            ?assertEqual(killed, Reason)
-    after 5000 ->
-        error(timeout)
-    end,
     {ok, _Sup} = redwall_registry_sup:start_link(),
-    ok = await(fun() -> redwall_registry:whereis_name(supervised) =:= undefined end, 1000),
-    ?assertEqual(yes, redwall_registry:register_name(supervised, holder())).
+    ?assertEqual(Pid, redwall_registry:whereis_name(supervised)),
+    ok = await(fun() -> ets:member(redwall_registry_sup, Pid) end, 1000),
+    true = exit(Pid, kill),
+    ok = await(fun() -> redwall_registry:whereis_name(supervised) =:= undefined end, 1000).
 
 init(Value) ->
     {ok, Value}.

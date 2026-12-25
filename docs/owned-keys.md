@@ -291,7 +291,7 @@ ClusterController does not wait for that. Two cases need more than the lease:
 
 | Case | Effect | Solution |
 |---|---|---|
-| `redwall_registry_sup` stops while its node holds the session | If the lease ends before a new supervisor reads the names, `redwall_registry_lease` does not kill the registered processes | `redwall_registry_table`, which is not a child of the supervisor, kills the registered processes when the supervisor ends. The simulation kills the supervisor |
+| `redwall_registry_sup` stops while its node holds the session | If the lease ends before a new supervisor reads the names, `redwall_registry_lease` does not kill the registered processes | The application starts `redwall_registry_sup` before the registered processes, under a `rest_for_one` supervisor. The registered processes then end with `redwall_registry_sup`. No test covers this case |
 | A node is suspended for longer than `grace_ms - timeout_ms` | Its processes can run after another node has registered their names | Fencing by the application |
 
 For fencing, a process calls `redwall_session:check(Tx, Id)` with the session of
@@ -358,8 +358,7 @@ The order of the work:
 2. The model of the owned keys, `formal/Owned.tla`. This step is done.
 3. `set_owned/4`, `get_owned/2`, `clear_owned/3`, `owned/2`, `is_open/2`, the
    end record and the cleanup, with the simulation. This step is done.
-4. `redwall_registry` on owned keys, with a stop of the supervisor in its
-   simulation. This step is done.
+4. `redwall_registry` on owned keys. This step is done.
 5. `close/2`, with its part of the model `formal/Session.tla`. This step is done.
 
 ## Verification

@@ -53,6 +53,22 @@ supervisor:
 #{id => redwall_registry_sup, start => {redwall_registry_sup, start_link, []}, type => supervisor}
 ```
 
+### Place in the supervision tree
+
+Start `redwall_registry_sup` before the processes that register a name, under a
+supervisor with the strategy `rest_for_one`:
+
+```erlang
+init([]) ->
+    {ok, {#{strategy => rest_for_one}, [
+        #{id => redwall_registry_sup, start => {redwall_registry_sup, start_link, []}, type => supervisor},
+        #{id => my_servers_sup, start => {my_servers_sup, start_link, []}, type => supervisor}
+    ]}}.
+```
+
+If `redwall_registry_sup` ends, the supervisor then stops the registered
+processes and starts them again after `redwall_registry_sup`.
+
 A process on any node of the cluster registers a name and looks it up:
 
 ```erlang
@@ -129,14 +145,14 @@ that a node is gone. No node of redwall_registry monitors another node.
 - **Table.** The public ETS table `redwall_registry_sup` has one row
   `{Pid, SessionId, Names}` for each registered process of the node. The
   monitor writes a name to the row before the transaction that registers the
-  name. [redwall_registry_table](src/redwall_registry_table.erl) owns the
-  table. The supervisor starts this process, and the process is not a child
-  of the supervisor.
-- **Stop of the supervisor.** After the supervisor ends, no process kills the
-  registered processes at the end of a lease. `redwall_registry_table`
-  therefore kills every registered process of the node when the supervisor
-  ends, for any reason. A supervisor that starts in that time waits until the
-  processes are killed.
+  name. The supervisor owns the table, so the table stays when one of the two
+  children ends.
+- **Stop of the supervisor.** The table ends with the supervisor. The
+  registered processes do not end with it. While no supervisor runs, no
+  process kills the registered processes at the end of the lease. The
+  application therefore starts the supervisor under a `rest_for_one`
+  supervisor, before the registered processes. See
+  [Place in the supervision tree](#place-in-the-supervision-tree).
 - **Start of a monitor.** A monitor that starts monitors the processes of the
   table, and needs no transaction for that. It then reads the names of the
   session of the node from the database and monitors each process. A process that
@@ -157,16 +173,14 @@ Run the commands in the root directory of the repository.
 | Level | What it checks | Command | Time |
 |---|---|---|---|
 | Unit tests | The functions of `redwall_registry` on a redwall cluster of one node. 6 tests | `make layers` | 1 second |
-| Simulation | redwall_registry, redwall and peace on three simulated nodes, under the scheduler and the simulated network of [eta](https://github.com/jessestimpson/eta). 13 tests | `make registry-dst` | 42 seconds with 8 Erlang nodes |
+| Simulation | redwall_registry, redwall and peace on three simulated nodes, under the scheduler and the simulated network of [eta](https://github.com/jessestimpson/eta). 10 tests | `make registry-dst` | 26 seconds with 8 Erlang nodes |
 
 The simulation harness is
 [dst/redwall_registry_dst.erl](dst/redwall_registry_dst.erl). A run has 60
 operations: registrations, lookups, calls of `unregister_name/1`, stops of
 registered processes, kills and restarts of one node, and partitions. With
 the config `crashes => true`, a run also kills `redwall_registry_monitor` or
-`redwall_registry_lease` on a node. With the config
-`supervisor_stops => true`, a run also kills `redwall_registry_sup` on a node,
-and half of these kills also cut the node off from the other nodes. The
+`redwall_registry_lease` on a node. No run kills `redwall_registry_sup`. The
 sessions of the simulation have a
 `timeout_ms` of 2,000 and a `grace_ms` of 3,000, so that a session ends
 during a partition of a run.
@@ -183,28 +197,26 @@ The tests of the simulation suite, with the results of one run on 2026-12-25:
 
 | Test | Seeds | Result |
 |---|---|---|
-| A seed gives the same trace each time, and the trace replays | 7, of which 2 with kills of `redwall_registry_sup` | Passed |
-| Runs without faults | 20 | Passed. 242 registrations returned `yes`, 258 returned `no`, 3 ended with an error, and 200 processes were stopped |
-| Runs with kills of one node, restarts and partitions | 40 | Passed. 83 kills, 83 restarts, 115 partitions, and 287 registrations that returned `yes` |
-| Runs that end with the killed node stopped | 20 | Passed. 51 kills, and 156 registrations that returned `yes` |
-| Runs in which the lease of a node with registered processes ends | 16 | Passed. 37 kills, 59 partitions, and 119 registrations that returned `yes` |
-| Runs with faults and kills of `redwall_registry_monitor` and `redwall_registry_lease` | 40 | Passed. 340 kills of the two processes, 70 kills of a node, 91 partitions, and 236 registrations that returned `yes` |
-| Runs with faults and kills of `redwall_registry_sup` | 80 | Passed. 421 kills of the supervisor, and 245 cuts of its node from the other nodes. The nodes had 126 registered processes at these kills. 213 registrations returned `yes` |
+| A seed gives the same trace each time, and the trace replays | 5 | Passed |
+| Runs without faults | 20 | Passed. 260 registrations returned `yes`, 257 returned `no`, 2 ended with an error, and 207 processes were stopped |
+| Runs with kills of one node, restarts and partitions | 40 | Passed. 90 kills, 90 restarts, 111 partitions, and 273 registrations that returned `yes` |
+| Runs that end with the killed node stopped | 20 | Passed. 57 kills, and 160 registrations that returned `yes` |
+| Runs in which the lease of a node with registered processes ends | 20 | Passed. 45 kills, 71 partitions, and 172 registrations that returned `yes` |
+| Runs with faults and kills of `redwall_registry_monitor` and `redwall_registry_lease` | 40 | Passed. 363 kills of the two processes, 73 kills of a node, 90 partitions, and 232 registrations that returned `yes` |
 | Planted defect: a registration reads and writes in two transactions | 20 | The harness reported `unique` |
 | Planted defect: a registration without the monitor | 5 | The harness reported `final` |
-| Planted defect: no process kills the registered processes after the end of `redwall_registry_sup` | 40 | The harness reported `unique` and `final` |
 
 Two changes of the source were checked by hand on 2026-12-25. The changes are
 not in the repository:
 
 | Source | Runs | Seeds | Runs that passed | Runs that reported `unique` | Runs that reported `final` |
 |---|---|---|---|---|---|
-| No change | Kills of one node, restarts and partitions | 1 to 360 | 360 | 0 | 0 |
-| `redwall_registry_lease` kills no process | Kills of one node, restarts and partitions | 1 to 360 | 343 | 7 | 10 |
-| `redwall_registry_monitor` does not monitor the processes of the table when it starts | The same, with `crashes => true` | 1 to 40 | 24 | 0 | 16 |
+| No change | Kills of one node, restarts and partitions | 1 to 720 | 720 | 0 | 0 |
+| `redwall_registry_lease` kills no process | Kills of one node, restarts and partitions | 1 to 720 | 697 | 6 | 17 |
+| `redwall_registry_monitor` does not monitor the processes of the table when it starts | The same, with `crashes => true` | 1 to 40 | 28 | 0 | 12 |
 
 The test "Runs in which the lease of a node with registered processes ends"
-has 16 of the 17 seeds that failed without the kill. The other seed is among
+has 20 of the 23 seeds that failed without the kill. The other 3 seeds are among
 the seeds 1 to 40 of the runs with kills, restarts and partitions.
 
 An earlier check, with earlier versions of redwall, peace and eta, removed
@@ -236,18 +248,20 @@ seeds failed, so the simulation does not show that this kill is necessary.
 - A worker of redwall that starts again has a new session.
   `redwall_registry_lease` kills the registered processes of the node when
   the worker stops.
-- A stop of `redwall_registry_sup` kills every registered process of the
-  node, also when the lease of the node lasts. `redwall_registry_sup` ends
-  after more than 10 restarts of its children in 1 second.
-- If `redwall_registry_table` ends without the supervisor, for example after
-  an `exit(Pid, kill)`, the table ends and no process kills the registered
-  processes. The children then fail, and the supervisor ends. The next
-  supervisor monitors the processes whose names are in the session of the
-  node.
-- A registration that is in progress when the supervisor is killed can commit
-  after the next monitor has read the names. The name then has the pid of an
-  ended process until the session of the node ends. The simulation has not
-  shown this case.
+- `redwall_registry_sup` ends after more than 10 restarts of its children in
+  1 second. If the registered processes do not end with it, two live
+  processes can have one name in these cases:
+  - The lease of the node ends before the next monitor has read the names of
+    the session. The next monitor needs a transaction for that.
+  - The worker of redwall starts again before the next monitor has read the
+    names. The names are then in the earlier session.
+  - A registration that is in progress when the supervisor ends commits after
+    the next monitor has read the names. No process monitors the registered
+    process or kills it at the end of the lease.
+
+  A `rest_for_one` supervisor prevents these cases for the registered
+  processes that it starts after `redwall_registry_sup`. No test covers these
+  cases.
 - The database of an earlier version of redwall_registry has two keys for
   each name. This version does not read those keys. Every node of a cluster
   must have the same version.
@@ -284,7 +298,6 @@ seeds failed, so the simulation does not show that this kill is necessary.
 | `src/redwall_registry.erl` | The functions of the registry |
 | `src/redwall_registry_db.erl` | The transactions on the names |
 | `src/redwall_registry_sup.erl` | The supervisor of a node |
-| `src/redwall_registry_table.erl` | The owner of the table of registered processes, which kills the processes after the end of the supervisor |
 | `src/redwall_registry_monitor.erl` | The monitor of a node |
 | `src/redwall_registry_lease.erl` | The process that kills the registered processes of a node at the end of a lease |
 | `test/` | The unit tests |

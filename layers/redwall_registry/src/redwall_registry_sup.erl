@@ -10,10 +10,17 @@
 %%     when the lease of the session of the node ends.
 %%   - `redwall_registry_monitor' registers the processes of the node.
 %%
-%% The supervisor also starts `redwall_registry_table', which owns the table
-%% of the registered processes and is not a child of the supervisor. When
-%% the supervisor ends, `redwall_registry_table' kills the registered
-%% processes of the node.
+%% The supervisor owns the table `redwall_registry_sup', which has one row
+%% `{Pid, SessionId, Names}' for each registered process of the node.
+%% `redwall_registry_monitor' writes the rows and `redwall_registry_lease'
+%% reads them. The table is public, and it stays when one of the two
+%% children ends.
+%%
+%% The table ends with the supervisor. The registered processes do not end
+%% with the supervisor, and no process kills them at the end of the lease
+%% until the supervisor runs again. The application therefore starts the
+%% supervisor before the registered processes, under a supervisor with the
+%% strategy `rest_for_one'.
 %%
 %% The supervisor ends after more than 10 restarts in 1 second. A child that
 %% ends each time it starts reaches that limit. A child that ends for
@@ -31,7 +38,7 @@ start_link() ->
     supervisor:start_link({local, ?MODULE}, ?MODULE, []).
 
 init([]) ->
-    {ok, _Table} = redwall_registry_table:start(self()),
+    ?MODULE = ets:new(?MODULE, [named_table, public, set]),
     Children = [
         #{id => redwall_registry_lease, start => {redwall_registry_lease, start_link, []}},
         #{id => redwall_registry_monitor, start => {redwall_registry_monitor, start_link, []}}

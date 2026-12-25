@@ -17,14 +17,6 @@
 %%                     `redwall_registry_lease' on one node.
 %%                     `redwall_registry_sup' starts the process again. Only
 %%                     with the config `crashes => true'.
-%%   {stop_supervisor, _}
-%%                   - kills `redwall_registry_sup' on a node with a live
-%%                     process that got `yes', if there is one. Half of the
-%%                     operations also cut the node off from the other
-%%                     nodes. The process that started the supervisor starts
-%%                     it again after 0, 500 or 4,000 ms. The time depends
-%%                     on the seed, or is the config `restart_ms'. Only with
-%%                     the config `supervisor_stops => true'.
 %%   {partition, _}  - cuts the connection between two nodes.
 %%   heal            - removes every cut.
 %%
@@ -54,8 +46,7 @@
 %% database.
 %%
 %% The config key `mode' selects a planted defect of
-%% `redwall_registry_dst_client:register/5' or of
-%% `redwall_registry_dst_client:stop_supervisor/2'. The config key `stops' turns the
+%% `redwall_registry_dst_client:register/5'. The config key `stops' turns the
 %% operation `stop' off.
 -module(redwall_registry_dst).
 
@@ -104,8 +95,6 @@ init(Seed, Config) ->
         faults => maps:get(faults, Config, true),
         stops => maps:get(stops, Config, true),
         crashes => maps:get(crashes, Config, false),
-        supervisor_stops => maps:get(supervisor_stops, Config, false),
-        restart_ms => maps:get(restart_ms, Config, pick(Seed div 3, [0, 500, 4000])),
         restart_at_end => maps:get(restart_at_end, Config, true),
         victim => pick(Seed, ?NODES),
         ops => [],
@@ -120,17 +109,10 @@ processes(#{ops := Ops}) ->
 
 generate(#{op_number := 0}, Rand) ->
     {boot, Rand};
-generate(#{faults := Faults, crashes := Crashes, supervisor_stops := SupervisorStops}, Rand) ->
+generate(#{faults := Faults, crashes := Crashes}, Rand) ->
     {Roll, RandAfterRoll} = rand:uniform_s(Rand),
     {Pick, RandAfterPick} = rand:uniform_s(100000, RandAfterRoll),
-    {stop_or_operation(SupervisorStops, Crashes, Faults, Roll, Pick), RandAfterPick}.
-
-stop_or_operation(true, _Crashes, _Faults, Roll, Pick) when Roll < 0.10 ->
-    {stop_supervisor, Pick};
-stop_or_operation(true, Crashes, Faults, Roll, Pick) ->
-    crash_or_operation(Crashes, Faults, (Roll - 0.10) / 0.90, Pick);
-stop_or_operation(false, Crashes, Faults, Roll, Pick) ->
-    crash_or_operation(Crashes, Faults, Roll, Pick).
+    {crash_or_operation(Crashes, Faults, Roll, Pick), RandAfterPick}.
 
 crash_or_operation(true, _Faults, Roll, Pick) when Roll < 0.15 ->
     {crash, Pick};
@@ -195,11 +177,6 @@ execute(restart, _OpNumber, State) ->
 execute({crash, Pick}, _OpNumber, State = #{tab := Tab}) ->
     Name = pick(Pick div 7, [redwall_registry_monitor, redwall_registry_lease]),
     spawn_op(pick(Pick, running_nodes(State)), fun() -> redwall_registry_dst_client:kill_registered(Tab, Name) end, State);
-execute({stop_supervisor, Pick}, _OpNumber, State = #{tab := Tab, mode := Mode}) ->
-    Running = running_nodes(State),
-    Node = pick(Pick, nodes_with_holder(live_holders(Tab), Running)),
-    ok = cut_off(Pick div 7 rem 2, Node),
-    spawn_op(Node, fun() -> redwall_registry_dst_client:stop_supervisor(Tab, Mode) end, State);
 execute({partition, Pick}, _OpNumber, State) ->
     NodeA = pick(Pick, ?NODES),
     NodeB = pick(Pick div 7, lists:delete(NodeA, ?NODES)),
@@ -209,24 +186,6 @@ execute({partition, Pick}, _OpNumber, State) ->
 execute(heal, _OpNumber, State) ->
     ok = eta_net:heal_all(),
     State.
-
-%% The running nodes with a live process that got `yes', or every running
-%% node if there is none.
-nodes_with_holder(Holders, Running) ->
-    WithHolder = [eta_net:node_of(Pid) || #{pid := Pid} <- Holders],
-    case [Node || Node <- Running, lists:member(Node, WithHolder)] of
-        [] ->
-            Running;
-        Nodes ->
-            Nodes
-    end.
-
-%% Cuts the connections of the node to every other node.
-cut_off(0, _Node) ->
-    ok;
-cut_off(1, Node) ->
-    ok = bump(cut_off),
-    lists:foreach(fun(Other) -> ok = eta_net:partition(Node, Other) end, lists:delete(Node, ?NODES)).
 
 repair_after_last_op(?LAST_OP, State = #{tab := Tab}) ->
     ok = eta_net:heal_all(),
@@ -273,10 +232,10 @@ restart_victim(State = #{tab := Tab, victim := Victim}) ->
 
 start_nodes([], State) ->
     State;
-start_nodes([Node | Rest], State = #{tab := Tab, restart_ms := RestartMs}) ->
+start_nodes([Node | Rest], State = #{tab := Tab}) ->
     Coordinators = coordinators(),
     Dir = disk_dir(),
-    start_nodes(Rest, spawn_op(Node, fun() -> redwall_registry_dst_client:node(Tab, Coordinators, Dir, RestartMs) end, State)).
+    start_nodes(Rest, spawn_op(Node, fun() -> redwall_registry_dst_client:node(Tab, Coordinators, Dir) end, State)).
 
 start_final_clients([], State) ->
     State;
@@ -451,8 +410,6 @@ violation(Property, Detail) ->
 terminate(#{tab := Tab, ops := Ops}) ->
     ok = count_results(ets:match(Tab, {{registered, '_'}, '$1'})),
     ok = bump(crashes, ets:lookup(Tab, crashes)),
-    ok = bump(supervisor_stops, ets:lookup(Tab, supervisor_stops)),
-    ok = bump(supervisor_rows, ets:lookup(Tab, supervisor_rows)),
     ok = bump(runs),
     ok = eta_net:kill_node(n1),
     ok = eta_net:kill_node(n2),
