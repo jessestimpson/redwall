@@ -1,8 +1,8 @@
 # Owned keys of a session
 
 Status: proposal. The design is of 2026-12-24. redwall does not have this
-feature. The design needs a change of `redwall:get/2` first. See
-[Futures of reads](#futures-of-reads).
+feature. The first step of the work, the futures of `redwall:get/2`, is done.
+See [Futures of reads](#futures-of-reads).
 
 This document describes keys that belong to a session and that are outside
 the key range of the session. The ClusterController clears these keys after
@@ -112,6 +112,9 @@ The following are not goals:
 3. If `Key` has another owner, clear the ownership row of that owner.
 4. Set `Key` and the ownership row of `Id`.
 
+The reads of step 1 and step 2 do not depend on each other. `set_owned/4`
+starts both reads before it waits for the first one.
+
 `set_owned/4` replaces the value of any owner. An application that must not
 replace the value of an open session reads the key first.
 
@@ -177,49 +180,19 @@ The cleanup then runs again, and finds the new owner or no row.
 
 ### Futures of reads
 
-`redwall:get/2` of today waits for the answer of the StorageServer, and returns
-the value. `redwall:wait/1` returns its argument. A transaction that reads 100
-keys from a StorageServer on another node has 100 round trips, one after
-another. In erlfdb, `get/2` returns a future, and the application can start
-many reads before it waits for the first one.
+`redwall:get/2` returns a future if the read needs an answer. A transaction can
+start many reads before it waits for the first one.
+[client.md](client.md#futures) describes the futures of redwall.
 
-This step gives `redwall:get/2` the behaviour of erlfdb:
+The cleanup depends on these properties:
 
-| Case | Result of `get/2` |
-|---|---|
-| The transaction has set or cleared the key | The value or `not_found`, as today |
-| A StorageServer on the node of the client answers with a direct read | The value or `not_found`, as today |
-| Every other read | A future. `get/2` has sent the request |
-
-The rules are:
-
-- `get/2` returns the state of the key at the time of the call. A later `set/3`
-  of the same transaction does not change the result of the future.
-- `get/2` adds the read conflict key at the time of the call. A future without a
-  `wait/1` counts as a read.
-- The first read of a transaction waits for the read version, as today.
-- `wait/1` receives the answer. If the StorageServer does not answer in its part
-  of the 5 seconds, or has stopped, `wait/1` sends the request to the next
-  StorageServer. The errors are those of `get/2` today, and `wait/1` raises
-  them.
-- `is_ready/1`, `get/1`, `get_error/1`, `wait_for_any/1,2` and
-  `wait_for_all/1,2` accept the future.
-- Only the process that called `get/2` can wait for the future.
-- An answer that arrives after the end of the transaction does not stay in the
-  mailbox of the process. The request uses an alias of the process, and the end
-  of the transaction removes the alias and the answers that have arrived.
-
-A caller without `wait/1` works today, and gets a future after this change when
-no direct read answers. Some tests and some clients of the simulation have no
-`wait/1`. This step corrects them. A part of the tests runs with
-`direct => false`, so that a missing `wait/1` fails.
-
-`get_range/3,4`, `select/4` and `get_mapped_range/4,5` still wait for their
-answer after this step. The cleanup needs `get/2` only.
-
-The step changes each read by message, so it is a change of its own. The whole
-simulation, the check with Porcupine and the trace validation run before the
-next step.
+- The range read of step 1 obtains the read version. `get/2` therefore sends
+  each request of step 2 at the time of the call.
+- `get/2` adds the read conflict key at the time of the call.
+- The process of the cleanup starts the reads and waits for them. Only the
+  process that started an operation can wait for its future.
+- If a StorageServer does not answer in its part of the 5 seconds, or has
+  stopped, the wait sends the request to the next StorageServer.
 
 ### Owned keys during the cleanup
 
@@ -318,9 +291,9 @@ system must reject a write of an earlier owner.
 Estimates, not measurements, of the time of the reads of owned keys, for a node
 with 100,000 owned keys and a batch of 100:
 
-| Time of one read | `get/2` of today | `get/2` with futures |
+| Time of one read | A wait for each read before the next one | Every read of a batch started before the first wait |
 |---|---|---|
-| 25 us, the p50 of a read by message in the benchmark of the README, on one computer | 2.5 s | Not estimated. The work of the StorageServer is the larger part of the time |
+| 25 us, the p50 of a read by message in the benchmark of the README, on one computer | 2.5 s | 0.7 s, from the measurement of 100 reads in [client.md](client.md#futures) |
 | 500 us, assumed for a network | 50 s | 0.5 s, and the work of the StorageServer |
 
 Each transaction of the cleanup also reads its ownership rows, gets a read
@@ -346,13 +319,12 @@ version and commits. The estimates do not contain these times.
 | A periodic read of the whole index, which clears abandoned keys | The cost grows with the number of keys of all sessions |
 | No end record. The leader compares the sessions of the ownership rows with the open sessions | Each search reads at least one row for each session with owned keys. The end record gives the same result with one range read |
 | A cleanup that does not read the owned keys | Saves one read for each key. R-1 makes the read unnecessary. The design keeps the read, because a write of the application without `set_owned/4` could otherwise cause the loss of a key of another session |
-| A function `get_many/2` that reads several keys with one message | It saves messages, and no round trip compared with futures. erlfdb has no such function, and code that is written for erlfdb does not become faster. A benchmark can show later that the number of messages matters |
+| A function `get_many/2` that reads several keys with one message | It saves messages, and no round trip compared with the futures of `get/2`. erlfdb has no such function, and code that is written for erlfdb does not become faster. A benchmark can show later that the number of messages matters |
 
 ## Changes
 
 | Part | Change |
 |---|---|
-| `redwall`, `redwall_tx` | The futures of `get/2` |
 | `redwall_session` | The functions, the end record in `manage/3`, and the transaction of the cleanup |
 | `redwall_cluster_controller` | The process of the cleanup, and the end of a session on request |
 | `redwall_worker` | `close/2` |
@@ -364,7 +336,7 @@ record, and the owned keys of the sessions that it ends are abandoned.
 
 The order of the work:
 
-1. The futures of `get/2`, as a change of its own.
+1. The futures of `get/2`. This step is done.
 2. The model of the owned keys.
 3. `set_owned/4`, `get_owned/2`, `clear_owned/3`, `owned/2`, `is_open/2`, the
    end record and the cleanup, with the simulation.
@@ -376,13 +348,10 @@ The order of the work:
 
 ### Futures
 
-| Check | Method |
-|---|---|
-| The results of several futures that wait in any order are the results of the reads one after another | A unit test with random transactions, with `direct => false` |
-| A StorageServer stops between `get/2` and `wait/1` | The simulation, with clients that start several reads before the first `wait/1` |
-| A future without `wait/1` adds a read conflict key | A planted defect that adds the key in `wait/1`. `no_conflict` must find it |
-| No answer stays in the mailbox after the end of a transaction | A unit test |
-| The client histories are strictly serializable | Porcupine, on runs with these clients |
+The checks of the futures are complete. The entry `C5` of
+[VERIFIED.md](../VERIFIED.md) covers reads that are in progress at the same
+time. The clients of the simulation also start such reads.
+[verification.md](verification.md) has the example-based tests of the futures.
 
 ### Model
 
@@ -452,8 +421,8 @@ VERIFIED.md gets entries only after these checks have passed.
   until the cleanup has cleared the name. It returns such a pid for up to
   `grace_ms` also today.
 
-- `redwall:get/2` returns a future for a read by message. This is the first step
-  of the work.
+- `redwall:get/2` returns a future for a read that needs an answer. This was the
+  first step of the work, and it is done.
 
 ## Open question
 
