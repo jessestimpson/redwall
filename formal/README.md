@@ -1,6 +1,6 @@
 # Formal model
 
-The directory has four models:
+The directory has five models:
 
 | Model | Contents | Module for model checking |
 |---|---|---|
@@ -8,6 +8,7 @@ The directory has four models:
 | [Resolver.tla](Resolver.tla) | The Resolver and the versions that protect a Resolver without history (paper, section 2.4.2 and Algorithm 1) | [MCResolver.tla](MCResolver.tla) |
 | [Watch.tla](Watch.tla) | The watch: the request to the StorageServer, the answer, and the read of the client after the answer (FoundationDB 7.3, `watchValue` and `watchWaitForValueChange`). The paper does not describe watches | [MCWatch.tla](MCWatch.tla) |
 | [Session.tla](Session.tla) | The sessions of the workers: the lease of a worker, the transactions of the leaders that open and end sessions, and the writes of clients to the key range of a session. FoundationDB has no sessions of workers | [MCSession.tla](MCSession.tla) |
+| [Owned.tla](Owned.tla) | The owned keys of a session, and the cleanup of these keys after the end of the session. FoundationDB has no sessions of workers | [MCOwned.tla](MCOwned.tla) |
 
 The models are separate:
 
@@ -20,6 +21,9 @@ The models are separate:
 - A session depends on the transactions of the database only. In
   `Session.tla`, a transaction of a leader is one atomic step, and the
   database is three values.
+- The cleanup of the owned keys depends on the start and the end of a
+  session only, and not on the lease. `Owned.tla` has no workers and no
+  clocks. `SessionSafe` already has 17 million states without owned keys.
 
 ## Contents of Recovery.tla
 
@@ -133,6 +137,7 @@ condition, so `Fires` does not depend on the time limit of a request.
 | Worker | `ReadBegin` records the time of the clock and starts a read of the coordinated state. `ReadEnd` returns a term that the coordinated state had during the read. `ReadFail` ends a read without a result. `Register` sends a registration to the leader of the last read. `Receive` takes an answer of that leader. `Restart` starts a new worker process without a session |
 | Registration | A message with the term, the worker process, the session of the worker and the start time of the last read. `Deliver` gives the message to the leader of its term. The leader has the last registration of each worker process that it has not answered. `Forget` removes the registration of a worker process whose connection the leader has lost |
 | Answer | A message with the session and the start time of the registration. A worker receives the answers in any order. A message can be delivered more than one time, because two messages of the code can have the same content |
+| End of a session by its worker | `Close` ends the lease of the worker. The registrations of the worker then ask for the end of the session and have no start time. The next `JobStart` of the leader ends the session. `JobReturn` answers the worker, if the worker asked before `JobStart` and no session of the worker is open. `ReceiveClosed` takes the answer. `MaxCloses` is the number of workers that end their session |
 | Clock | One for each worker and one for each leader. `Tick` advances a set of clocks by 1. Two clocks differ by at most `Drift` |
 | Lease | The lease of a worker ends `Timeout` after the start time of the answer. A leader ends a session `Grace` after the last answer for the session |
 | Transaction of a client | Two steps. `TxnBegin` reads the key of a session. `TxnCommit` writes a key in the key range of the session, and fails if a commit has cleared the key of the session since the read |
@@ -156,6 +161,39 @@ keys inside a key range, or the subscribers of the events of a session.
    term of the leader.
 5. A new leader gives each session that it reads from the database
    `Grace` from the time of the result of its first transaction.
+6. A worker that ends its session ends its lease before it sends the
+   request (`CloseLease`), and then ignores each answer with a session
+   (`CloseIgnore`).
+7. A leader answers the request after a transaction that started after the
+   request (`CloseCommit`).
+
+## Contents of Owned.tla
+
+`Owned.tla` is a model of the owned keys of `redwall_session`.
+[docs/owned-keys.md](../docs/owned-keys.md) has the design and the terms.
+
+| Part | In the model |
+|---|---|
+| Session | `Open` starts a session, and `End` ends it at any time. `EndAgain` is a second transaction that ends the same session, also after the cleanup |
+| Database | The open sessions, the end records, the owner of each owned key, and the ownership rows |
+| Transaction of a client | Two steps. `SetBegin` has the reads of `set_owned/4`, and `ClearBegin` has the read of `clear_owned/3`. `TxnCommit` is the commit |
+| Transaction of the cleanup | Two steps. `CleanBegin` reads at most `Batch` ownership rows, and the owned key of each row. `CleanCommit` is the commit. `CleanLose` stops the process before the commit |
+| Conflict | A commit fails if another commit has written a key that the transaction read. The range read of a full batch conflicts up to the last row of the batch only |
+
+The model does not contain workers, leases, clocks, terms, the values of the
+owned keys, a reset of the database, or an application that changes an owned
+key with `redwall:set/3` or `redwall:clear/2`.
+
+`CleanupEnds` and `RecordsEnd` are liveness properties. They need two fairness
+conditions for one leader and for each session:
+
+1. The leader starts the cleanup of a session with an end record again and
+   again.
+2. If the cleanup of a session starts again and again, its transaction reaches
+   the commit again and again. The process of the cleanup can stop any number
+   of times between these commits.
+
+Clients and the other leaders have no fairness condition.
 
 ## Trace validation
 
@@ -258,37 +296,44 @@ behaviour of `Session.tla`.
    that module describes the derivation.
 3. `TraceSession.tla` has one behaviour, which takes the actions in
    order. After an action, the variables of the model must equal the
-   values of the code. TLC checks `LeaseSafe`, `KeysOfOpen` and
-   `OneHolder` in each state.
+   values of the code. TLC checks `LeaseSafe`, `KeysOfOpen`,
+   `OneHolder` and `ClosedSafe` in each state.
 4. `check_trace.sh <dir> TraceSession` runs TLC.
 
 The trace spec has the times of the simulation: a `Timeout` of 200, a
 `Grace` of 500 and a `Drift` of 0. A `Clock` step sets every clock of the
 model to the time of the virtual clock.
 
-`make trace` validates 280 runs with sessions. Results of 2026-12-21:
+`make trace` validates 380 runs with sessions. Results of 2026-12-25:
 
 | Runs | Seeds | Actions of the model | `Receive` | `JobCommit` | `TxnCommit` | Transactions that end a session |
 |---|---|---|---|---|---|---|
-| No faults | 30 | 30,911 | 3,667 | 60 | 273 | 0 |
-| Cuts of a worker node | 100 | 268,280 | 24,053 | 432 | 839 | 115 |
-| Every fault | 100 | 101,555 | 8,114 | 335 | 88 | 37 |
-| Partitions between ClusterController nodes | 50 | 48,550 | 3,768 | 164 | 38 | 19 |
+| No faults | 30 | 31,563 | 3,815 | 60 | 270 | 0 |
+| Cuts of a worker node | 100 | 260,456 | 24,833 | 404 | 918 | 91 |
+| Every fault | 100 | 97,181 | 7,341 | 321 | 82 | 47 |
+| Partitions between ClusterController nodes | 50 | 46,984 | 3,853 | 166 | 50 | 26 |
+| Cuts of a worker node, and calls of `redwall_session:close/2` | 50 | 119,569 | 10,420 | 294 | 287 | 139 |
+| Every fault, and calls of `redwall_session:close/2` | 50 | 50,350 | 3,213 | 171 | 24 | 42 |
 
-A trace has 300 to 4,768 actions. TLC takes under 2 seconds for one
-run. The runs also have 5 planted defects, which TLC must reject. The
-seeds are the results of 2026-12-24:
+The last two rows have 242 `Close` actions and 234 `ReceiveClosed` actions.
+
+A trace has 325 to 4,225 actions. TLC takes under 2 seconds for one
+run. The runs also have 8 planted defects, which TLC must reject. The
+seeds are the results of 2026-12-25:
 
 | Planted defect | First seed that TLC rejects | Rejected action |
 |---|---|---|
 | `session_long_lease` | 1 | `Receive`: the end of the lease of the code is not the start time of the read plus `Timeout` |
-| `session_no_check` | 5 | `TxnBegin`: the session of the write is not open |
-| `session_no_clear` | 5 | `JobCommit`: the database of the code has a key of a session that the transaction of the model cleared |
-| `session_clear_all` | 5 | `JobCommit`: the database of the code does not have the keys of the other sessions |
-| `session_no_fence` | 10 | `JobCommit` of a leader, after the database has a higher term |
+| `session_no_check` | 4 | `TxnBegin`: the session of the write is not open |
+| `session_no_clear` | 3 | `JobCommit`: the database of the code has a key of a session that the transaction of the model cleared |
+| `session_clear_all` | 2 | `JobCommit`: the database of the code does not have the keys of the other sessions |
+| `session_no_fence` | 1 | `JobCommit` of a leader, after the database has a higher term |
+| `session_close_held` | 2 | `Close`: the lease of the code does not end |
+| `session_close_answer` | 32 | `Receive`: the worker of the code has the lease of an answer after its request for the end |
+| `session_close_early` | 2 | `ReceiveClosed`: the leader of the model has not answered the request |
 
-At seed 1, no invariant of the simulation is violated with
-`session_long_lease`.
+No invariant of the simulation is violated in the rejected run of
+`session_long_lease` and of `session_no_check`.
 
 Limitations:
 
@@ -302,7 +347,10 @@ Limitations:
   state had since the start of the read.
 - A commit is placed at the step in which the harness sees that the
   record is committed.
-- No trace has the action `ZombieCommit` or `Restart`.
+- One trace has the action `ZombieCommit`, in a transaction that ends and
+  opens no session. No trace has the action `Restart`.
+- The trace does not have the owned keys, the ownership rows, the end
+  records or the cleanup.
 - A message that is lost stays in flight in the model.
 - The trace does not follow a run after a reset of the database. No run
   has a reset.
@@ -326,6 +374,12 @@ Limitations:
 | Session | `LeaseSafe` | While the lease of a worker lasts, the session of the worker is open |
 | Session | `KeysOfOpen` | The database has a key in the key range of an open session only |
 | Session | `OneHolder` | No two workers have a lease that lasts for one session |
+| Session | `ClosedSafe` | After a worker has the answer that its session has ended, the session is not open |
+| Owned | `RowsMatch` | A session is the owner of a key exactly if the session has the ownership row of the key |
+| Owned | `NoAbandonedKey` | A session with an ownership row is open or has an end record |
+| Owned | `ForeignKeyKept` | The cleanup of a session clears no key of another session |
+| Owned | `CleanupEnds` (temporal property) | Each owned key of an ended session is cleared or gets another owner |
+| Owned | `RecordsEnd` (temporal property) | Each end record is cleared |
 
 ## Configs and results
 
@@ -334,7 +388,8 @@ All Recovery configs have 3 LogServers, a replication degree of 2 and a
 versions and a `MaxStep` of 2. All Watch configs have 2 values. All
 Session configs have a `Timeout` of 1. The results are from one machine
 with 10 processors, on 2026-11-22 for Recovery and Resolver, on
-2026-11-24 for Watch, and on 2026-12-21 for Session.
+2026-11-24 for Watch, on 2026-12-25 for Session, and on 2026-12-24 for
+Owned.
 
 ### Configs that must pass
 
@@ -349,15 +404,25 @@ with 10 processors, on 2026-11-22 for Recovery and Resolver, on
 | `ResolverSafeThreeEpochs` | 3 epochs, 15 versions, `Gap` 3 | As `ResolverSafe` | 4,445,361 | 14 s |
 | `ResolverSmallestGap` | 2 epochs, 10 versions, `Gap` 2 | As `ResolverSafe` | 970,557 | 3 s |
 | `WatchSafe` | 6 LSNs, 2 recoveries | `ReadySound`, and the temporal property `Fires` | 1,591,146 | 22 s |
-| `SessionSafe` | 1 worker, 2 leaders, 1 session for each leader, no restart, clock times 0 to 3, `Grace` 2, `Drift` 0 | `LeaseSafe`, `KeysOfOpen`, `OneHolder` | 17,376,197 | 2 min 28 s |
-| `SessionRestart` | 1 worker with 1 restart, 1 leader, 2 sessions, clock times 0 to 3, `Grace` 2, `Drift` 0, 1 stopped transaction that commits later | As `SessionSafe` | 5,255,944 | 40 s |
-| `SessionTwoWorkers` | 2 workers, 1 leader, 2 sessions, no restart, clock times 0 and 1, `Grace` 1, `Drift` 0 | As `SessionSafe` | 1,595,221 | 15 s |
+| `SessionSafe` | 1 worker, 2 leaders, 1 session for each leader, no restart, clock times 0 to 3, `Grace` 2, `Drift` 0 | `LeaseSafe`, `KeysOfOpen`, `OneHolder`, `ClosedSafe` | 17,376,197 | 2 min 40 s |
+| `SessionRestart` | 1 worker with 1 restart, 1 leader, 2 sessions, clock times 0 to 3, `Grace` 2, `Drift` 0, 1 stopped transaction that commits later | As `SessionSafe` | 5,255,944 | 41 s |
+| `SessionTwoWorkers` | 2 workers, 1 leader, 2 sessions, no restart, clock times 0 and 1, `Grace` 1, `Drift` 0 | As `SessionSafe` | 1,595,221 | 16 s |
 | `SessionDrift` | 1 worker, 1 leader, 1 session, no restart, clock times 0 to 4, `Grace` 3, `Drift` 1, 1 stopped transaction that commits later | As `SessionSafe` | 605,900 | 5 s |
 | `SessionKeys` | 1 worker, 1 transaction of a client at a time, 1 leader, 1 session, no restart, clock times 0 to 3, `Grace` 2, `Drift` 0, 1 stopped transaction that commits later | As `SessionSafe` | 249,010 | 2 s |
-| `SessionZombie` | 1 worker, 2 leaders, 1 session for each leader, no restart, clock times 0 and 1, `Grace` 1, `Drift` 0, 1 stopped transaction that commits later | As `SessionSafe` | 1,979,727 | 17 s |
+| `SessionZombie` | 1 worker, 2 leaders, 1 session for each leader, no restart, clock times 0 and 1, `Grace` 1, `Drift` 0, 1 stopped transaction that commits later | As `SessionSafe` | 1,979,727 | 18 s |
+| `SessionClose` | 1 worker that ends its session, 2 leaders, 1 session for each leader, no restart, clock times 0 to 2, `Grace` 2, `Drift` 0 | As `SessionSafe` | 16,800,186 | 2 min 21 s |
+| `SessionCloseRestart` | 1 worker that ends its session, with 1 restart, 1 leader, 2 sessions, clock times 0 to 2, `Grace` 2, `Drift` 0, 1 stopped transaction that commits later | As `SessionSafe` | 8,756,691 | 1 min 2 s |
+| `SessionCloseKeys` | 1 worker that ends its session, 1 transaction of a client at a time, 1 leader, 1 session, no restart, clock times 0 to 3, `Grace` 2, `Drift` 0, 1 stopped transaction that commits later | As `SessionSafe` | 1,264,476 | 9 s |
+| `OwnedSafe` | 3 sessions, 2 owned keys, 2 clients, 2 leaders, `Batch` 1, 1 second end of a session | `RowsMatch`, `NoAbandonedKey`, `ForeignKeyKept` | 9,888,874 | 41 s |
+| `OwnedBatch` | 2 sessions, 3 owned keys, 2 clients, 2 leaders, `Batch` 2, 1 second end of a session | As `OwnedSafe` | 3,638,700 | 16 s |
+| `OwnedCleanup` | 2 sessions, 3 owned keys, 1 client, 2 leaders, `Batch` 1, 1 second end of a session | As `OwnedSafe`, and the temporal properties `CleanupEnds` and `RecordsEnd` | 56,456 | 47 s |
+| `OwnedNoCompare` | As `OwnedSafe`, with `CompareOwner = FALSE` | As `OwnedSafe` | 9,888,874 | 58 s |
 
-Every config also checks `TypeOK`. Only `SessionKeys` has a transaction
-of a client, so `KeysOfOpen` has no key to check in the other 5 Session
+Every config also checks `TypeOK`. Only `SessionKeys` and
+`SessionCloseKeys` have a transaction of a client, so `KeysOfOpen` has no
+key to check in the other 7 Session configs. Only `SessionClose`,
+`SessionCloseRestart` and `SessionCloseKeys` have a worker that ends its
+session, so `ClosedSafe` has no session to check in the other 6 Session
 configs. Every Session config has at most 1 registration in flight for
 each worker process.
 
@@ -380,12 +445,21 @@ Each config must produce a counterexample.
 | `WatchNoVerify` | `Verify = FALSE` | `ReadySound` | under 1 s |
 | `WatchNoTrigger` | `Trigger = FALSE` | `Fires` | under 1 s |
 | `WatchNoRecheck` | `Recheck = FALSE` | `Fires` | 3 s |
-| `SessionNoFence` | `Fence = FALSE` | `LeaseSafe` | 5 s |
+| `SessionNoFence` | `Fence = FALSE` | `LeaseSafe` | 6 s |
 | `SessionAnswerWhileEnding` | `HoldAnswer = FALSE` | `LeaseSafe` | 2 s |
 | `SessionLeaseFromAnswer` | `LeaseFromRead = FALSE` | `LeaseSafe` | 1 s |
 | `SessionShortGrace` | `Grace = 2` with a `Timeout` of 1 and a `Drift` of 1 | `LeaseSafe` | 1 s |
 | `SessionNoCheck` | `Check = FALSE` | `KeysOfOpen` | under 1 s |
 | `SessionNoClear` | `Clear = FALSE` | `KeysOfOpen` | under 1 s |
+| `SessionCloseHeld` | `CloseLease = FALSE` | `LeaseSafe` | 1 s |
+| `SessionCloseAnswer` | `CloseIgnore = FALSE` | `LeaseSafe` | 1 s |
+| `SessionCloseEarly` | `CloseCommit = FALSE` | `ClosedSafe` | 2 s |
+| `OwnedNoEndRecord` | `EndRecord = FALSE` | `NoAbandonedKey` | under 1 s |
+| `OwnedNoCheck` | `CheckSession = FALSE` | `NoAbandonedKey` | under 1 s |
+| `OwnedKeepRow` | `MoveRow = FALSE` | `RowsMatch` | under 1 s |
+| `OwnedClearRecord` | `KeepRecord = FALSE` | `NoAbandonedKey` | under 1 s |
+| `OwnedClearForeign` | `MoveRow = FALSE` and `CompareOwner = FALSE` | `ForeignKeyKept` | under 1 s |
+| `OwnedNoCleanup` | `EndRecord = FALSE` | `CleanupEnds` | 1 s |
 
 - **`RecoveryAckReplicasOnly`**. A Proxy answers a client after the `K`
   LogServers that store the body have persisted the LSN. A LogServer that
@@ -458,6 +532,36 @@ Each config must produce a counterexample.
   transaction clears the key.
 - **`SessionNoClear`**. The end of a session clears the key of the
   session and not its key range.
+- **`SessionCloseHeld`**. A worker asks for the end of its session and
+  keeps its lease. The leader ends the session during the lease.
+- **`SessionCloseAnswer`**. A leader answers a registration, and the worker
+  then asks for the end of its session. The worker receives the answer
+  after the request, and has a lease when the leader ends the session.
+- **`SessionCloseEarly`**. A leader answers the request at the start of its
+  transaction. The worker has the answer before the commit, and the
+  session is open.
+
+- **`OwnedNoEndRecord`**. A session with an owned key ends. No record names
+  the session, so no leader finds its ownership rows.
+- **`OwnedNoCheck`**. A session ends, and its cleanup clears the end record.
+  A client then sets an owned key of the session.
+- **`OwnedKeepRow`**. A session takes a key of another session, and the
+  ownership row of the first session stays.
+- **`OwnedClearRecord`**. A session has 2 owned keys. The first transaction
+  of the cleanup reads 1 row and clears the end record.
+- **`OwnedClearForeign`**. A session takes a key of another session, and the
+  row of the first session stays. The cleanup of the first session clears the
+  key of the second session.
+- **`OwnedNoCleanup`**. A session has no end record, so no cleanup starts.
+
+### The read of the owned keys in the cleanup
+
+`OwnedNoCompare` passes without the read of the owned keys in the cleanup
+(`CompareOwner = FALSE`). `OwnedClearForeign` has the same constant, and fails
+because `set_owned/4` also keeps the row of the earlier owner. The read is
+therefore necessary only if a row can name a key of another session. The
+design keeps the read, because an application can cause that state with
+`redwall:set/3`.
 
 ### The smallest gap
 
@@ -500,9 +604,18 @@ Each config must reach the state that its invariant says is never reached.
 | `SessionReachEndWithDrift` | A transaction ends the session of a worker, with a `Drift` of 1 |
 | `SessionReachLateCommit` | A transaction whose process stopped before the commit ends the session of a worker |
 | `SessionReachStaleRead` | The read of a worker returns an earlier term than the term of the coordinated state |
+| `SessionReachClosed` | A worker with a session has the answer that its session has ended, before the clock of a leader is at `Grace` |
+| `SessionReachClosedTakeover` | A leader ends a session that the leader of an earlier term opened, because the worker asks for the end |
+| `OwnedReachTake` | A client takes a key of an ended session before the cleanup |
+| `OwnedReachLateSet` | The end of a session makes a commit of `set_owned/4` fail |
+| `OwnedReachCleanConflict` | A commit of a client makes the commit of a cleanup fail |
+| `OwnedReachTwoCleanups` | Two leaders clean the same rows of one session |
+| `OwnedReachSecondBatch` | The cleanup of a session needs more than one transaction |
+| `OwnedReachRecordAgain` | A session has an end record after a second end, and has no ownership row |
 
-All 26 configs reach their state in 2 s or less, except
-`SessionReachSwitch`, which takes 9 s.
+All 34 configs reach their state in 2 s or less, except
+`SessionReachSwitch`, which takes 11 s, and `SessionReachClosedTakeover`,
+which takes 4 s.
 
 ### The smallest grace
 
@@ -530,9 +643,10 @@ invariant now applies to the records of clients, and the comments in
 ./check.sh RecoveryNoCas fail      # one config that must find a violation
 ./check_all.sh resolver            # the Resolver configs, about 30 seconds
 ./check_all.sh watch               # the Watch configs, about 40 seconds
-./check_all.sh session             # the Session configs, about 5 minutes
+./check_all.sh session             # the Session configs, about 9 minutes
 ./check_all.sh recovery            # the quick Recovery configs, about 5 minutes
-./check_all.sh quick               # resolver, watch, session and recovery
+./check_all.sh owned               # the Owned configs, about 3 minutes
+./check_all.sh quick               # resolver, watch, session, owned and recovery
 ./check_all.sh long                # the Recovery configs with 3 epochs, about 4 hours
 ```
 
@@ -547,7 +661,8 @@ every config. The rule is:
 | A comment in a model | None | 0 |
 | `Resolver.tla` or `MCResolver.tla` | `./check_all.sh resolver` | about 30 seconds |
 | `Watch.tla` or `MCWatch.tla` | `./check_all.sh watch` | about 40 seconds |
-| `Session.tla` or `MCSession.tla` | `./check_all.sh session`, and `make trace` | about 5 minutes, and 9 minutes |
+| `Session.tla` or `MCSession.tla` | `./check_all.sh session`, and `make trace` | about 9 minutes, and 6 minutes |
+| `Owned.tla` or `MCOwned.tla` | `./check_all.sh owned` | about 3 minutes |
 | `Recovery.tla` or `MCRecovery.tla` | `./check_all.sh recovery` | about 5 minutes |
 | `Recovery.tla`, before the end of a milestone or before a release | `./check_all.sh long`, as a background job | about 4 hours |
 
@@ -561,15 +676,21 @@ again.
 
 - The bounds are small: 3 LogServers, at most 3 epochs and 7 versions in
   Recovery; 2 keys, 3 transactions and at most 3 epochs in Resolver; at
-  most 2 workers, 2 leaders, 2 sessions and 5 clock times in Session.
-- The four models are not composed. Session assumes that a transaction
+  most 2 workers, 2 leaders, 2 sessions and 5 clock times in Session; at
+  most 3 sessions, 3 owned keys, 2 clients and 2 leaders in Owned.
+- The five models are not composed. Session assumes that a transaction
   of a leader is one atomic step, and that the commit of a client fails
   after a commit that cleared a key that the client read. Resolver
   states the second assumption as `NoConflict`. Resolver assumes that a recovery keeps
   every record, and Recovery treats every transaction as admitted. Watch
   assumes that a read at a read version returns the value of the last
   acknowledged record, which Recovery states as `StorageSafe` and
-  `StorageComplete`.
+  `StorageComplete`. Owned assumes that no session has the identifier of an
+  ended session. `Session.tla` gives each session a new identifier.
+- No trace validation covers Owned. The simulation checks the statements of
+  Owned on the code (`S7` to `S10` of [VERIFIED.md](../VERIFIED.md)).
+- The liveness properties of Owned are checked with 1 client, 2 sessions and
+  3 owned keys only.
 - Watch has one key, one watch, one StorageServer, 2 values, at most 6
   LSNs and at most 2 recoveries. It has no LogServers and no epochs.
 - Recovery has no keys and no values. `StorageSafe` and `StorageComplete`
@@ -588,9 +709,15 @@ again.
   version.
 - A Sequencer whose lock fails is not modelled, because that Sequencer
   changes nothing.
-- Recovery, Resolver and Session check safety only. Watch has one
-  liveness property, `Fires`. No property states that a leader ends the
+- Recovery, Resolver and Session check safety only. Watch has the
+  liveness property `Fires`, and Owned has `CleanupEnds` and `RecordsEnd`. No property states that a leader ends the
   session of a stopped worker.
+- In Session, a worker that ends its session has 1 leader and 2 sessions,
+  or 2 leaders and 1 session for each leader. No config has a worker that
+  ends its session together with a second worker, or with a `Drift` of 1.
+- `ClosedSafe` covers the session that the worker knows. A registration
+  from before the request that arrives after the answer can open another
+  session. That session ends after `Grace`.
 - No Session config has 2 workers with 2 leaders, a restart with 2
   leaders, a transaction of a client with 2 leaders or with a restart,
   or 2 registrations of one worker process in flight. The config with 2

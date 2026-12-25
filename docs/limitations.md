@@ -239,8 +239,27 @@
   - A transaction that writes a key of a session without
     `redwall_session:check/2` or `redwall_session:set/4` can write the
     key after the end of the session. The key then stays in the database.
+  - An application that changes an owned key without
+    `redwall_session:set_owned/4` or `redwall_session:clear_owned/3` can
+    leave a key that no transaction of redwall clears.
+  - The owned keys of a session stay in the database until the cleanup
+    has cleared them. The time has no bound while the cluster has no
+    epoch or is overloaded. `redwall_session:get_owned/2` can return the
+    value of an ended session in that time.
+  - Each owned key uses the memory of two keys.
+  - No benchmark has measured the cleanup. The default of 100 for
+    `cleanup_batch` is a first value.
+  - A ClusterController of a version without owned keys writes no end
+    record. The owned keys of the sessions that it ends stay in the
+    database.
   - A worker that stops does not end its session. The session ends
-    after `grace_ms`.
+    after `grace_ms`, unless the application calls
+    `redwall_session:close/2` before the stop.
+  - `redwall_session:close/2` does not wait for the subscribers of the
+    events or for the cleanup of the owned keys. A worker whose session
+    was closed receives a new session only after a new start.
+  - A ClusterController of a version without `redwall_session:close/2`
+    does not know the request. The session then ends after `grace_ms`.
   - The ClusterController needs an epoch and a StorageServer of the list
     of the coordinated state to open or to end a session.
   - A session belongs to a worker process. redwall has no session for a
@@ -251,7 +270,8 @@
     the read of a client. In these runs, one virtual clock serves every
     node, no process subscribes to the events of a session, and no run
     resets the database. See [VERIFIED.md](../VERIFIED.md), `L1` to
-    `L3`, `S1` to `S5` and `V4`.
+    `L8`, `S1` to `S5`, `S7` to `S11` and `V4`. Trace validation does
+    not cover the owned keys.
 - redwall does not send a message again. In the simulation, a lost
   message to a LogServer stops the commits of the epoch until the next
   recovery.

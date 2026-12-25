@@ -14,11 +14,13 @@ EXPECT="${2:-pass}"
 JAR="${TLA2TOOLS_JAR:-vendor/tla2tools-v1.8.0.jar}"
 # A config whose name starts with "Resolver" belongs to MCResolver.tla, a
 # config whose name starts with "Watch" belongs to MCWatch.tla, and a
-# config whose name starts with "Session" belongs to MCSession.tla.
+# config whose name starts with "Session" belongs to MCSession.tla. A config
+# whose name starts with "Owned" belongs to MCOwned.tla.
 case "$CFG" in
   Resolver*) MODULE=MCResolver.tla ;;
   Watch*) MODULE=MCWatch.tla ;;
   Session*) MODULE=MCSession.tla ;;
+  Owned*) MODULE=MCOwned.tla ;;
   *) MODULE=MCRecovery.tla ;;
 esac
 OUT="$(mktemp)"

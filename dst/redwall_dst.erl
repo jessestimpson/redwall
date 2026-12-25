@@ -646,6 +646,9 @@
 %% <li>`session_audit': a client on the node `clients' reads the open
 %%   sessions and the keys of every session at one read version. See
 %%   `redwall_dst_client:session_audit/2'.</li>
+%% <li>`session_close', with the config `closes => true': a client on a
+%%   worker node ends the session of the worker. See
+%%   `redwall_dst_client:session_close/2'.</li>
 %% <li>`session_cut', in a run with faults: the harness cuts the
 %%   connections between a worker node without a ClusterController
 %%   process and each node with such a process. The worker runs, and its
@@ -679,6 +682,10 @@
 %% <li>`session_range' - in each audit, the database has the key of each
 %%   write that was acknowledged before the audit started, if the session
 %%   of the key is open.</li>
+%% <li>`session_closed' - after the result `ok' of
+%%   `redwall_session:close/2', the lease of the worker does not last, and
+%%   a transaction that starts after the result does not read the session
+%%   as open.</li>
 %% </ul>
 %%
 %% The check at the end of a run (`sessions_final/1'):
@@ -688,7 +695,8 @@
 %%   the lease of each worker that runs lasts, and the open sessions of
 %%   the last audit are the sessions of the workers that run, each with
 %%   the node of its worker. The session of each killed worker has
-%%   therefore ended.</li>
+%%   therefore ended. A worker that a client told to end its session has
+%%   received the answer, and is not one of these workers.</li>
 %% </ul>
 %%
 %% Limits of these runs:
@@ -700,6 +708,60 @@
 %% <li>No run has a reset of the database.</li>
 %% <li>No client clears a key of a session, and no client writes one key
 %%   twice.</li>
+%% </ul>
+%%
+%% == Runs with owned keys ==
+%%
+%% With the config `owned => true' in a run with sessions, clients also
+%% change owned keys (`redwall_session:set_owned/4'). One transaction of
+%% the cleanup clears at most 1 owned key in a run with an even seed, and
+%% at most 2 in the other runs.
+%%
+%% The workload has these operations in addition:
+%%
+%% <ul>
+%% <li>`owned_write': a client on a worker node sets or clears 2 to 5 of
+%%   24 owned keys in one transaction. See
+%%   `redwall_dst_client:owned_write/3'.</li>
+%% <li>`owned_take': a client sets keys of a session that is in the list of
+%%   a leader for the cleanup, for the session of its own node. See
+%%   `redwall_dst_client:owned_take/4'.</li>
+%% <li>`kill_cleaner': the harness kills the node of a leader that has a
+%%   session in its list for the cleanup.</li>
+%% </ul>
+%%
+%% The harness generates the last two operations only while such a leader
+%% runs (`cleaning/1'). After the last operation, the harness starts a late
+%% write of owned keys for an ended session.
+%%
+%% The invariants of these runs, in each audit:
+%%
+%% <ul>
+%% <li>`owned_rows' - each owned key has the ownership row of its owner,
+%%   and each ownership row names a key of its session.</li>
+%% <li>`owned_abandoned' - each session with an ownership row is open or
+%%   has an end record.</li>
+%% <li>`owned_kept' - the database has the value of the last set of a key
+%%   that was acknowledged before the audit started, if the session of the
+%%   set is open and no other client can have changed the key after the
+%%   set.</li>
+%% </ul>
+%%
+%% The check at the end of a run (`owned_final/1'):
+%%
+%% <ul>
+%% <li>`owned_final' - the last audit has no end record, and the owner of
+%%   each owned key is open.</li>
+%% </ul>
+%%
+%% Limits of these runs, in addition to the limits of the runs with
+%% sessions:
+%%
+%% <ul>
+%% <li>No client changes an owned key without the functions of
+%%   `redwall_session'.</li>
+%% <li>Trace validation does not cover the owned keys, the ownership rows,
+%%   the end records or the cleanup.</li>
 %% </ul>
 %%
 %% == Runs with two clusters ==
@@ -848,6 +910,24 @@
 %% <li>`session_clear_all' - the end of a session clears the key range of
 %%   every session.</li>
 %% <li>`session_no_end' - a leader ends no session.</li>
+%% <li>`session_close_held' - a worker that ends its session keeps its
+%%   lease.</li>
+%% <li>`session_close_answer' - a worker that ends its session accepts an
+%%   answer with a session.</li>
+%% <li>`session_close_early' - a leader answers a request for the end of a
+%%   session at the start of its transaction.</li>
+%% <li>`owned_no_end_record' - the end of a session writes no end record.
+%%   See "Runs with owned keys".</li>
+%% <li>`owned_no_check' - the transaction of a client that sets an owned
+%%   key does not read the key of the session.</li>
+%% <li>`owned_keep_row' - a client that takes an owned key keeps the
+%%   ownership row of the earlier owner.</li>
+%% <li>`owned_clear_record' - each transaction of the cleanup clears the
+%%   end record.</li>
+%% <li>`owned_clear_foreign' - `owned_keep_row', and the cleanup does not
+%%   compare the owner of a key with its session. The audit does not check
+%%   `owned_rows'.</li>
+%% <li>`owned_no_cleanup' - a leader performs no cleanup.</li>
 %% </ul>
 %%
 %% == Limitations ==
@@ -1105,7 +1185,11 @@ init(Seed, Config) ->
     %% row has the planted defect of the run.
     Sessions = maps:get(sessions, Config, false),
     true = not Sessions orelse (Watches =:= false andalso maps:get(controller, Config, false) andalso maps:get(pop, Config, false) andalso is_integer(maps:get(last_op, Config, undefined))),
-    _ = Sessions andalso ets:insert(Tab, {sessions, Mode}),
+    _ = Sessions andalso ets:insert(Tab, [{sessions, Mode}, {cleanup_batch, 1 + Seed rem 2}]),
+    %% Whether the clients write owned keys. See "Runs with owned keys".
+    Owned = maps:get(owned, Config, false),
+    true = not Owned orelse Sessions,
+    _ = Owned andalso ets:insert(Tab, {owned, true}),
     %% An ETS table of the caller for trace validation, of the kind
     %% `ordered_set'. See `redwall_dst_trace'.
     _ = [ets:insert(Tab, {trace, Table}) || Table <- [maps:get(trace, Config, undefined)], Table =/= undefined],
@@ -1173,6 +1257,9 @@ init(Seed, Config) ->
         watch_clears => WatchClears,
         late_watches => Late,
         sessions => Sessions,
+        owned => Owned,
+        closes => maps:get(closes, Config, false),
+        cleaning => Owned,
         seed => Seed,
         %% Whether ClusterControllers recruit the Sequencers of the run.
         controller => maps:get(controller, Config, false),
@@ -1305,7 +1392,18 @@ generate(#{n := 0}, Rand) ->
 %% `conflict_r/0'.
 generate(#{workload := conflict}, Rand) ->
     {{conflict, conflict_r()}, Rand};
-generate(#{faults := Faults, cstate := CState, watches := Watches, coordinator_changes := Changes, second_cluster := Second, sessions := Sessions, rate := Rate}, Rand0) ->
+%% In a run with owned keys, while a leader has a session in its list for
+%% the cleanup, 1 operation in 2 takes keys of that session, and 1
+%% operation in 5 kills the node of the leader.
+generate(State = #{owned := true, tab := Tab, cleaning := true}, Rand0) ->
+    {Roll, Rand1} = rand:uniform_s(Rand0),
+    {R, Rand} = rand:uniform_s(1000, Rand1),
+    case cleaning(Tab) of
+        [_ | _] when Roll < 0.5 -> {{owned_take, R}, Rand};
+        [_ | _] when Roll < 0.7 -> {{kill_cleaner, R}, Rand};
+        _ -> generate(State#{cleaning := false}, Rand)
+    end;
+generate(#{faults := Faults, cstate := CState, watches := Watches, coordinator_changes := Changes, second_cluster := Second, sessions := Sessions, owned := Owned, closes := Closes, rate := Rate}, Rand0) ->
     {Roll, Rand1} = rand:uniform_s(Rand0),
     {R, Rand2} = rand:uniform_s(1000, Rand1),
     Op =
@@ -1319,8 +1417,15 @@ generate(#{faults := Faults, cstate := CState, watches := Watches, coordinator_c
             %% In a run with watches, 1 operation in 4 is a watch. Every
             %% kind of run has a transaction for these values of `Roll'.
             Watches =/= false, Roll >= 0.55, Roll < 0.80 -> {watch, R};
+            %% In a run with owned keys, 1 operation in 4 changes owned
+            %% keys, and 1 operation in 20 writes a key of a session.
+            Owned, Roll >= 0.55, Roll < 0.70 -> {owned_write, R};
+            Owned, Roll >= 0.80, Roll < 0.90 -> {owned_write, R};
             %% In a run with sessions, 1 operation in 5 writes a key of
             %% a session, and 1 operation in 20 is an audit.
+            %% With `closes => true', 1 operation in 25 ends the session
+            %% of a worker.
+            Closes, Roll >= 0.55, Roll < 0.59 -> {session_close, R};
             Sessions, Roll >= 0.55, Roll < 0.75 -> {session_write, R};
             Sessions, Roll >= 0.75, Roll < 0.80 -> session_audit;
             %% In a run with sessions and faults, 3 operations in 100 cut
@@ -1417,7 +1522,11 @@ session_auditor(N, S0 = #{tab := Tab, sessions := true}) ->
         S0,
         [1, 2]
     ),
-    spawn_op(clients, fun() -> redwall_dst_client:session_auditor(Tab, N * 100 + 98) end, S);
+    Audited = spawn_op(clients, fun() -> redwall_dst_client:session_auditor(Tab, N * 100 + 98) end, S),
+    case S of
+        #{owned := true} -> spawn_op(clients, fun() -> redwall_dst_client:owned_late_write(Tab, N * 100 + 97, N) end, Audited);
+        _ -> Audited
+    end;
 session_auditor(_N, S) ->
     S.
 
@@ -1618,6 +1727,29 @@ execute({session_write, R}, N, S = #{tab := Tab}) ->
     case pick(R, [Node || [Node, Pid] <- lists:sort(ets:match(Tab, {{worker, '$1'}, '$2', '_'})), is_process_alive(Pid)]) of
         none -> S;
         Node -> spawn_op(Node, fun() -> redwall_dst_client:session_write(Tab, N, R) end, S)
+    end;
+execute({session_close, R}, N, S = #{tab := Tab}) ->
+    case pick(R, [Node || [Node, Pid] <- lists:sort(ets:match(Tab, {{worker, '$1'}, '$2', '_'})), is_process_alive(Pid)]) of
+        none -> S;
+        Node -> spawn_op(Node, fun() -> redwall_dst_client:session_close(Tab, N) end, S)
+    end;
+execute({owned_write, R}, N, S = #{tab := Tab}) ->
+    case pick(R, [Node || [Node, Pid] <- lists:sort(ets:match(Tab, {{worker, '$1'}, '$2', '_'})), is_process_alive(Pid)]) of
+        none -> S;
+        Node -> spawn_op(Node, fun() -> redwall_dst_client:owned_write(Tab, N, R) end, S)
+    end;
+execute({owned_take, R}, N, S = #{tab := Tab}) ->
+    Nodes = [Node || [Node, Pid] <- lists:sort(ets:match(Tab, {{worker, '$1'}, '$2', '_'})), is_process_alive(Pid)],
+    case {pick(R, Nodes), pick(R, cleaning(Tab))} of
+        {Node, {_Leader, Ended}} when Node =/= none ->
+            spawn_op(Node, fun() -> redwall_dst_client:owned_take(Tab, N, R, Ended) end, S);
+        _ ->
+            S
+    end;
+execute({kill_cleaner, R}, _N, S = #{tab := Tab}) ->
+    case pick(R, cleaning(Tab)) of
+        none -> S;
+        {Leader, _Ended} -> kill_worker(Leader, cleaner, S)
     end;
 execute({session_cut, R}, _N, S = #{tab := Tab}) ->
     %% A cut between a worker node without a ClusterController process
@@ -2170,6 +2302,16 @@ leaders(Tab) ->
         #{role := leader, term := Term, db_info := Info} <- [eta_observe:read(Pid)]
     ].
 
+%% The node of each leader that has a session in its list for the cleanup,
+%% with the first session of the list.
+cleaning(Tab) ->
+    [
+        {Node, Ended}
+     || [Node, Pid] <- lists:sort(ets:match(Tab, {{controller, '$1'}, '$2'})),
+        is_process_alive(Pid),
+        #{role := leader, ended := [Ended | _]} <- [eta_observe:read(Pid)]
+    ].
+
 %% No two ClusterController processes are the leader of one term. Two
 %% leaders of two terms can run at the same time. The harness counts the
 %% runs with that state.
@@ -2229,22 +2371,35 @@ session_workers(Tab) ->
 %% The check `session_final' at the end of a run with sessions: the last
 %% audit has succeeded, the lease of each worker that runs lasts, and the
 %% open sessions of the last audit are the sessions of the workers that
-%% run, each with the node of its worker.
+%% run, each with the node of its worker. A worker that ends its session
+%% has received the answer, and has no open session.
 sessions_final(#{sessions := false}) ->
     ok;
 sessions_final(#{tab := Tab}) ->
     Now = eta_time:now_ms(),
-    Workers = session_workers(Tab),
+    {Workers, Closing} = lists:partition(fun({_Node, #{closing := State}}) -> State =:= undefined end, session_workers(Tab)),
+    AllClosed = lists:all(fun({_Node, #{closing := State}}) -> State =:= closed end, Closing),
     Held = lists:sort([{Id, Node} || {Node, #{session_id := Id, lease_end := End}} <- Workers, is_integer(End), End > Now]),
     case ets:lookup(Tab, session_latest) of
-        [{session_latest, #{open := Open}}] when length(Held) =:= length(Workers) ->
+        [{session_latest, Latest = #{open := Open}}] when AllClosed, length(Held) =:= length(Workers) ->
             case lists:sort(Open) of
-                Held -> ok;
+                Held -> owned_final(Latest);
                 _ -> violation(session_final, #{open => Open, held => Held})
             end;
         _ ->
-            violation(session_final, #{held => Held, workers => [Node || {Node, _} <- Workers]})
+            violation(session_final, #{held => Held, workers => [Node || {Node, _} <- Workers], closing => Closing})
     end.
+
+%% The check `owned_final' at the end of a run with owned keys: the last
+%% audit has no end record, and the owner of each owned key is open.
+owned_final(#{open := Open, owned := Owned, rows := Rows, ended := Ended}) ->
+    Ids = [Id || {Id, _Node} <- Open],
+    case {Ended, [Id || Id <- [O || {_, O, _} <- Owned] ++ [O || {O, _} <- Rows], not lists:member(Id, Ids)]} of
+        {[], []} -> ok;
+        {_, NotOpen} -> violation(owned_final, #{ended => Ended, owners_not_open => lists:usort(NotOpen)})
+    end;
+owned_final(_NoOwnedKeys) ->
+    ok.
 
 %% The checks at the end of a run with ClusterControllers
 %% (`controller_final/1'). Before the end, the harness has removed every
@@ -2453,6 +2608,11 @@ record_session_stats(Tab) ->
     Outcomes = [Outcome || [#{outcome := Outcome}] <- ets:match(Tab, {{session_write, '_'}, '$1'})],
     %% The time of the virtual clock at the end of the run.
     bump(session_run_ms, eta_time:now_ms()),
+    Closes = [Row || [Row] <- ets:match(Tab, {{session_close, '_'}, '$1'})],
+    bump(session_closes_ok, length([ok || #{outcome := ok} <- Closes])),
+    bump(session_closes_failed, length([Outcome || #{outcome := Outcome} <- Closes, Outcome =/= ok])),
+    %% The calls that returned `ok' before `grace_ms'.
+    bump(session_closes_fast, length([Ms || #{outcome := ok, ms := Ms} <- Closes, Ms < 500])),
     bump(sessions_opened, length(ets:match(Tab, {{session_opened, '_'}, '_'}))),
     bump(sessions_ended, length(ets:match(Tab, {{session_ended, '_'}, '_'}))),
     bump(session_writes_acked, length([acked || acked <- Outcomes])),
@@ -2463,7 +2623,37 @@ record_session_stats(Tab) ->
     bump(session_writes_conflict, length([conflict || {error, 1020} <- Outcomes])),
     [
         bump(Counter, case ets:lookup(Tab, Counter) of [{Counter, Count}] -> Count; [] -> 0 end)
-     || Counter <- [session_audits, session_audit_keys]
+     || Counter <- [session_audits, session_audit_keys, session_closes_checked]
+    ],
+    _ = ets:member(Tab, owned) andalso record_owned_stats(Tab),
+    ok.
+
+%% The statistics of a run with owned keys: the writes of the clients by
+%% their outcome, the acknowledged takes of a key of a session that is not
+%% open, the transactions of the cleanup that a leader reported, and the
+%% sessions whose cleanup two leaders performed. `session_owned_audit_ended'
+%% counts the owned keys of ended sessions that the audits read.
+record_owned_stats(Tab) ->
+    Writes = [Write || [Write] <- ets:match(Tab, {{owned_write, '_'}, '$1'})],
+    Outcomes = [Outcome || #{outcome := Outcome} <- Writes],
+    bump(session_owned_acked, length([acked || {acked, _} <- Outcomes])),
+    bump(session_owned_ended, length([ended || ended <- Outcomes])),
+    bump(session_owned_conflict, length([conflict || conflict <- Outcomes])),
+    bump(session_owned_unknown, length([unknown || unknown <- Outcomes])),
+    bump(session_owned_takes, lists:sum([Takes || #{takes := Takes, outcome := {acked, _}} <- Writes])),
+    Cleanups = [Result || [Result] <- ets:match(Tab, {{session_cleanup, '_'}, '$1'})],
+    bump(session_owned_cleanups, length(Cleanups)),
+    bump(session_owned_cleanup_rows, lists:sum([Rows || #{rows := Rows} <- Cleanups])),
+    bump(session_owned_cleanups_partial, length([Id || #{id := Id, complete := false} <- Cleanups])),
+    Changed = [
+        Id
+     || Id <- lists:usort([Id || #{id := Id, complete := false} <- Cleanups]),
+        length(lists:usort([Term || #{id := Other, term := Term} <- Cleanups, Other =:= Id])) > 1
+    ],
+    bump(session_owned_cleanups_two_leaders, length(Changed)),
+    [
+        bump(Counter, case ets:lookup(Tab, Counter) of [{Counter, Count}] -> Count; [] -> 0 end)
+     || Counter <- [session_owned_audit_keys, session_owned_audit_ended]
     ],
     ok.
 

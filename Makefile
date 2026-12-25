@@ -1,4 +1,4 @@
-.PHONY: all compile test mutations coordinators coordinators-erlfdb quick dst dst-serial porcupine trace bench tlc tlc-long
+.PHONY: all compile test mutations coordinators coordinators-erlfdb layers registry-dst quick dst dst-serial porcupine trace bench tlc tlc-long
 
 all: compile
 
@@ -29,6 +29,15 @@ coordinators:
 # the tests do not find them.
 coordinators-erlfdb:
 	rebar3 as coordinators_erlfdb eunit --dir=coordinators/redwall_erlfdb/test
+
+# The unit tests of the applications in layers/. This target downloads
+# peace, which keeps the coordinated state of the tests.
+layers:
+	rebar3 as layers eunit --dir=layers/redwall_registry/test
+
+# The simulation of layers/redwall_registry. This target needs eta.
+registry-dst:
+	dst/run.sh -s registry
 
 # The quick form of the simulation, for use during a change: about 1 seed
 # in 10 of each test without a planted defect. `make dst' is the check
@@ -67,7 +76,7 @@ bench:
 
 # Model checking with TLC. This target needs Java. formal/README.md states
 # which configs a change needs: `formal/check_all.sh resolver' takes about
-# 30 seconds, `make tlc' about 10 minutes and `make tlc-long' about 4 hours.
+# 30 seconds, `make tlc' about 20 minutes and `make tlc-long' about 4 hours.
 tlc:
 	formal/check_all.sh quick
 

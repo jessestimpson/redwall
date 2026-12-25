@@ -33,6 +33,10 @@ transaction system of FoundationDB, and follows this paper:
 - A cluster is configured with a storage engine. redwall has one
   engine, `ets`, which keeps the data in memory. See "Limitations".
 
+The directory [layers/](layers) has applications on redwall:
+[redwall_registry](layers/redwall_registry) is a process registry for a
+cluster of Erlang nodes.
+
 [etx](https://github.com/jessestimpson/etx) is an application on redwall
 with the interface of `ets`.
 
@@ -194,7 +198,8 @@ Two ideas for this approach:
   name is free. With [sessions](docs/cluster.md#sessions), the
   ClusterController clears the names of a node after the session of its
   worker ends. The processes also exist only in memory, so a registry
-  needs no data on a disk.
+  needs no data on a disk. The application
+  [redwall_registry](layers/redwall_registry) is such a registry.
 
 Limitations of this approach:
 
@@ -241,8 +246,10 @@ the complete interface.
   applied a second time.
 - **Sessions.** A worker holds a session with the ClusterController.
   Each session has one key range, and the ClusterController clears the
-  key range when the session ends (`redwall_session`). FoundationDB has
-  no such feature.
+  key range when the session ends (`redwall_session`). A node that stops
+  can end its session at once with `redwall_session:close/2`. An application can
+  also give a session [owned keys](docs/cluster.md#owned-keys) outside the
+  range. FoundationDB has no such feature.
 - **Fault tolerance.** With the defaults, each log record is on 2 of 3
   LogServers on different nodes. The cluster starts a new epoch after
   the failure of a role. A new StorageServer copies the data from
@@ -311,17 +318,17 @@ Each module also has its design in its module documentation.
 
 | Level | What it checks | Command | Time |
 |---|---|---|---|
-| Unit tests | Each module, and clusters on one node, on two Erlang nodes and on four Erlang nodes. 170 tests | `make test` | 40 seconds |
+| Unit tests | Each module, and clusters on one node, on two Erlang nodes and on four Erlang nodes. 172 tests | `make test` | 40 seconds |
 | Mutations | The 6 unit tests with random inputs that VERIFIED.md names can fail. Each of 8 changes of the source makes one of these tests fail | `make mutations` | about 80 seconds |
 | Unit tests of `redwall_peace`, `redwall_ra` and `redwall_postgres` | The coordinated state in a peace cluster, on one node and on two Erlang nodes, with 11 tests. The coordinated state in a ra cluster, on one node and on three Erlang nodes, with 8 tests. The coordinated state in PostgreSQL, on one node and on three Erlang nodes, with 12 tests | `make coordinators` | 40 seconds |
 | Unit tests of `redwall_erlfdb` | The coordinated state in FoundationDB, on one node and on three Erlang nodes. 9 tests | `make coordinators-erlfdb` | 30 seconds |
-| Simulation | The whole system under the scheduler and the simulated network of [eta](https://github.com/jessestimpson/eta), with kills, partitions, and lost and delayed messages. 100 tests with about 3,230 seeds and 40 planted defects | `make dst` | about 10 minutes |
+| Simulation | The whole system under the scheduler and the simulated network of [eta](https://github.com/jessestimpson/eta), with kills, partitions, and lost and delayed messages. 120 tests with about 3,610 seeds and 49 planted defects | `make dst` | about 15 minutes |
 | Strict serializability | The client histories of 400 simulation runs, with [Porcupine](https://github.com/anishathalye/porcupine), a checker that shares no code with redwall. 18 tests with 9 planted defects | `make porcupine` | 7 minutes |
-| Trace validation | 220 simulation runs are behaviours of the TLA+ model of the logging protocol, the recovery, the read versions and the StorageServer, and 280 simulation runs with sessions are behaviours of the TLA+ model of the sessions, checked with TLC. 26 tests with 12 planted defects | `make trace` | 9 minutes |
-| Model checking | Four TLA+ models with TLC: the logging protocol, the recovery, the read versions and the StorageServer; the Resolver; the watch; and the sessions. 19 planted bugs | `make tlc` | about 10 minutes |
+| Trace validation | 220 simulation runs are behaviours of the TLA+ model of the logging protocol, the recovery, the read versions and the StorageServer, and 380 simulation runs with sessions are behaviours of the TLA+ model of the sessions, checked with TLC. 31 tests with 15 planted defects | `make trace` | about 6 minutes |
+| Model checking | Five TLA+ models with TLC: the logging protocol, the recovery, the read versions and the StorageServer; the Resolver; the watch; the sessions; and the owned keys of a session. 28 planted bugs | `make tlc` | about 20 minutes |
 | Model checking | The recovery with 3 epochs | `make tlc-long` | about 4 hours |
 
-The simulation checks 21 invariants after every step, for example: no
+The simulation checks 24 invariants after every step, for example: no
 acknowledged transaction is lost by a recovery, no two acknowledged
 transactions conflict, and a read returns the last acknowledged write at
 or below its read version. See
@@ -389,6 +396,8 @@ The most important limitations are:
 | `make mutations` | Show that the unit tests that VERIFIED.md names can fail |
 | `make coordinators` | Run the unit tests of the applications in `coordinators/`, without `redwall_erlfdb`. This command downloads peace, ra and epgsql, and needs the programs of a PostgreSQL server. Five tests need `epmd` |
 | `make coordinators-erlfdb` | Run the unit tests of `redwall_erlfdb`. This command downloads erlfdb, and needs the client and the server of FoundationDB. Three tests need `epmd` |
+| `make layers` | Run the unit tests of the applications in `layers/`. This command downloads peace |
+| `make registry-dst` | Run the simulation of `layers/redwall_registry` |
 | `make quick` | Run about 1 seed in 10 of the simulation, without the tests with a planted defect. This command takes about 2 minutes |
 | `make dst` | Run the simulation suite, each test in an Erlang node of its own |
 | `make dst-serial` | Run the simulation suite in one node |
@@ -418,6 +427,8 @@ The most important limitations are:
 |---|---|
 | `src/` | The application. [docs/README.md](docs/README.md) lists each module |
 | `test/` | The unit tests |
+| `coordinators/` | The applications that keep the coordinated state in another system |
+| `layers/` | The applications on redwall |
 | `config/` | `test.config`, which turns off the log reports during the unit tests |
 | `dst/` | The simulation: the eta harness, its clients and the suite |
 | `formal/` | The TLA+ models and their configs |

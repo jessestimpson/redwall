@@ -20,6 +20,7 @@ documents state where redwall departs from the two sources.
 | [client.md](client.md) | The client, the kinds of key and the idempotency ids |
 | [commit-rate.md](commit-rate.md) | The limit of the commit rate by the lag of the StorageServers |
 | [cluster.md](cluster.md) | The ClusterController, the start of a node, the coordinators and the status |
+| [owned-keys.md](owned-keys.md) | A proposal: keys outside the key range of a session that the ClusterController clears after the end of the session |
 | [verification.md](verification.md) | The unit tests, the simulation with its invariants and results, and the planted defects |
 | [limitations.md](limitations.md) | The complete list of limitations |
 | [../formal/README.md](../formal/README.md) | The TLA+ models, the configs and the results |
@@ -59,6 +60,7 @@ documents state where redwall departs from the two sources.
 | [coordinators/redwall_peace](../coordinators/redwall_peace) | The application `redwall_peace`: the coordinated state in a peace cluster, the coordinators and their change, with its own dependencies and tests |
 | [coordinators/redwall_postgres](../coordinators/redwall_postgres) | The application `redwall_postgres`: the coordinated state in a PostgreSQL database, with its own dependencies and tests |
 | [coordinators/redwall_ra](../coordinators/redwall_ra) | The application `redwall_ra`: the coordinated state in a ra cluster, with its own dependencies and tests |
+| [layers/redwall_registry](../layers/redwall_registry) | The application `redwall_registry`: a process registry on redwall, with its own tests, simulation and [README](../layers/redwall_registry/README.md) |
 | [include/redwall_eta.hrl](../include/redwall_eta.hrl) | The header that puts a module under the parse transform of eta in the `dst` profile |
 | [dst/redwall_dst.erl](../dst/redwall_dst.erl) | The eta harness: the workload and the invariants |
 | [dst/redwall_dst_client.erl](../dst/redwall_dst_client.erl) | The processes that perform the operations of the simulation |

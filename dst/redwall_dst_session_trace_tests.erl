@@ -95,6 +95,19 @@ session_partitions_test_() ->
         report(sweep("session-partitions", lists:seq(1, 50), fun(Seed) -> redwall_dst_tests:sessions_partitions(Seed, correct) end))
     end}.
 
+%% Runs in which clients end the session of a worker: 50 seeds with cuts of
+%% a worker node, and 50 seeds with every fault.
+session_closes_cuts_test_() -> session_closes(cuts).
+session_closes_faults_test_() -> session_closes(faults).
+
+session_closes(Faults) ->
+    {timeout, ?TIMEOUT, fun() ->
+        Prefix = "session-closes-" ++ atom_to_list(Faults),
+        Counts = sweep(Prefix, lists:seq(1, 50), fun(Seed) -> redwall_dst_tests:closes(Faults, Seed, correct) end),
+        ?assert(maps:get("ReceiveClosed", Counts, 0) > 40, Counts),
+        report(Counts)
+    end}.
+
 %% The following tests show that TLC can reject a trace. Each test plants
 %% a defect and searches for a seed whose trace TLC rejects.
 
@@ -120,6 +133,19 @@ clear_all_is_rejected_test_() ->
 %% the database with its term, and a leader does not step down.
 no_fence_is_rejected_test_() ->
     {timeout, ?TIMEOUT, fun() -> rejected("session-no-fence", session_no_fence, fun redwall_dst_tests:sessions_partitions/2, "\"JobCommit\"") end}.
+
+%% A worker that ends its session keeps its lease.
+close_held_is_rejected_test_() ->
+    {timeout, ?TIMEOUT, fun() -> rejected("session-close-held", session_close_held, fun(S, M) -> redwall_dst_tests:closes(cuts, S, M) end, "\"Close\"") end}.
+
+%% A worker that ends its session accepts an answer with a session.
+close_answer_is_rejected_test_() ->
+    {timeout, ?TIMEOUT, fun() -> rejected("session-close-answer", session_close_answer, fun(S, M) -> redwall_dst_tests:closes(cuts, S, M) end, "\"Receive\"") end}.
+
+%% A leader answers a request for the end of a session at the start of its
+%% transaction.
+close_early_is_rejected_test_() ->
+    {timeout, ?TIMEOUT, fun() -> rejected("session-close-early", session_close_early, fun(S, M) -> redwall_dst_tests:closes(cuts, S, M) end, "\"ReceiveClosed\"") end}.
 
 %% TLC rejects a trace with the planted defect `Mode', at an action whose
 %% description contains `Action'. TLC accepts the trace of the same seed

@@ -6,11 +6,15 @@
 -define(WORKER, redwall_worker_session_test).
 %% The tag of the events of the tests.
 -define(TAG, session_test).
--define(SESSIONS, #{timeout_ms => 300, grace_ms => 600}).
+-define(SESSIONS, #{timeout_ms => 300, grace_ms => 600, cleanup_batch => 2}).
 
 options_test() ->
-    ?assertEqual(#{timeout_ms => 5000, grace_ms => 10000}, redwall_session:options(#{})),
-    ?assertEqual(#{timeout_ms => 10, grace_ms => 11}, redwall_session:options(#{timeout_ms => 10, grace_ms => 11})),
+    ?assertEqual(#{timeout_ms => 5000, grace_ms => 10000, cleanup_batch => 100}, redwall_session:options(#{})),
+    ?assertEqual(
+        #{timeout_ms => 10, grace_ms => 11, cleanup_batch => 1},
+        redwall_session:options(#{timeout_ms => 10, grace_ms => 11, cleanup_batch => 1})
+    ),
+    ?assertError({badarg, {sessions, _}}, redwall_session:options(#{cleanup_batch => 0})),
     ?assertError({badarg, {sessions, _}}, redwall_session:options(#{timeout_ms => 10, grace_ms => 10})),
     ?assertError({badarg, {sessions, _}}, redwall_session:options(#{timeout_ms => 0})),
     ?assertError({badarg, {sessions, _}}, redwall_session:options(true)).
@@ -93,6 +97,111 @@ bound_keys() ->
         after
             exit(B, kill)
         end
+    end).
+
+%% ---------------------------------------------------------------------------
+%% The end of a session by its worker
+%% ---------------------------------------------------------------------------
+
+close_test_() ->
+    {timeout, 60, fun close/0}.
+
+close() ->
+    with_cluster(fun(_Coordinators, A, Db) ->
+        Id = await_held(),
+        {ok, {held, Id}} = redwall_worker:subscribe(?WORKER, self(), ?TAG),
+        ok = redwall:transactional(Db, fun(Tx) ->
+            ok = redwall_session:set(Tx, Id, [name, a], 1),
+            redwall_session:set_owned(Tx, Id, [owned], 2)
+        end),
+        %% The leader does not answer while its process is suspended. The
+        %% lease has ended.
+        ok = sys:suspend(A),
+        ?assertEqual({error, timeout}, redwall_worker:close(?WORKER, 50)),
+        ?assertEqual({lost, Id}, redwall_worker:session(?WORKER)),
+        ?assertEqual({lost, Id}, next_event()),
+        ok = sys:resume(A),
+        Start = erlang:monotonic_time(millisecond),
+        ?assertEqual(ok, redwall_worker:close(?WORKER, 5000)),
+        %% The session has ended before `grace_ms', which is 600.
+        ?assert(erlang:monotonic_time(millisecond) - Start < 500),
+        ?assertEqual({ended, Id}, next_event()),
+        ?assertEqual([], redwall_cluster_controller:sessions(A)),
+        ?assertEqual([], session_rows(Db, Id, [])),
+        ?assertError(
+            {session_ended, Id},
+            redwall:transactional(Db, fun(Tx) -> redwall_session:set(Tx, Id, [name, b], 1) end)
+        ),
+        ok = await(
+            fun() -> redwall:transactional(Db, fun(Tx) -> redwall_session:get_owned(Tx, [owned]) end) =:= not_found end, 400
+        ),
+        %% The worker registers and receives no new session.
+        timer:sleep(300),
+        ?assertEqual(ok, redwall_worker:close(?WORKER, 1000)),
+        ?assertEqual({lost, Id}, redwall_worker:session(?WORKER)),
+        ?assertEqual([], redwall_cluster_controller:sessions(A)),
+        ?assertEqual([], events())
+    end).
+
+%% ---------------------------------------------------------------------------
+%% Owned keys
+%% ---------------------------------------------------------------------------
+
+owned_keys_test_() ->
+    {timeout, 60, fun owned_keys/0}.
+
+owned_keys() ->
+    with_cluster(fun(_Coordinators, A, Db) ->
+        Id = await_held(),
+        Run = fun(Fun) -> redwall:transactional(Db, Fun) end,
+        Get = fun(Key) -> Run(fun(Tx) -> redwall_session:get_owned(Tx, Key) end) end,
+        Keys = [[name, N] || N <- lists:seq(1, 5)],
+        ok = Run(fun(Tx) -> [ok = redwall_session:set_owned(Tx, Id, Key, {value, Key}) || Key <- Keys], ok end),
+        ?assertEqual({Id, {value, [name, 1]}}, Get([name, 1])),
+        ?assertEqual(Keys, Run(fun(Tx) -> redwall_session:owned(Tx, Id) end)),
+        ?assertEqual({true, false}, Run(fun(Tx) -> {redwall_session:is_open(Tx, Id), redwall_session:is_open(Tx, {7, 7})} end)),
+        %% A key that is absent, and a key that is not an owned key.
+        ok = Run(fun(Tx) -> redwall:set(Tx, [plain], 1) end),
+        ?assertEqual([not_found, not_found], [Get([absent]), Get([plain])]),
+        %% A session that is not open sets no key, and a session clears no
+        %% key of another session.
+        ?assertError({session_ended, {7, 7}}, Run(fun(Tx) -> redwall_session:set_owned(Tx, {7, 7}, [name, 1], x) end)),
+        ok = Run(fun(Tx) -> redwall_session:clear_owned(Tx, {7, 7}, [name, 1]) end),
+        ?assertEqual({Id, {value, [name, 1]}}, Get([name, 1])),
+        ok = Run(fun(Tx) -> redwall_session:clear_owned(Tx, Id, [name, 1]) end),
+        ?assertEqual(not_found, Get([name, 1])),
+        ?assertEqual(tl(Keys), Run(fun(Tx) -> redwall_session:owned(Tx, Id) end)),
+        %% A write without the functions of the module replaces an owned
+        %% key. The cleanup leaves the key in place.
+        ok = Run(fun(Tx) -> redwall:set(Tx, [name, 2], other) end),
+        %% The worker stops. The leader ends the session, and clears the 4
+        %% ownership rows with 3 transactions and the end record.
+        exit(whereis(?WORKER), kill),
+        ok = await(fun() -> redwall_cluster_controller:sessions(A) =:= [] end, 400),
+        ok = await(fun() -> Run(fun(Tx) -> {redwall_session:owned(Tx, Id), redwall_session:ended(Tx)} end) =:= {[], []} end, 400),
+        {Begin, End} = redwall_key:range([name]),
+        ?assertEqual([{[name, 2], other}], Run(fun(Tx) -> redwall:get_range(Tx, Begin, End) end)),
+        %% The transactions of a ClusterController of the term 9. The
+        %% leader of the term 1 then manages no session.
+        Old = {9, 1},
+        New = {9, 2},
+        {ok, #{ended := []}} = redwall_session:manage(Db, 9, #{ends => [], creates => [{Old, n}, {New, n}]}),
+        ok = Run(fun(Tx) -> [ok = redwall_session:set_owned(Tx, Old, Key, old) || Key <- Keys], ok end),
+        {ok, #{ended := [Old]}} = redwall_session:manage(Db, 9, #{ends => [Old], creates => []}),
+        {ok, #{ended := [Old]}} = redwall_session:manage(Db, 9, #{ends => [], creates => []}),
+        %% Before the cleanup, a reader has the value of the ended session,
+        %% and another session can take the key.
+        ?assertEqual({Old, old}, Get([name, 1])),
+        ?assertNot(Run(fun(Tx) -> redwall_session:is_open(Tx, Old) end)),
+        ok = Run(fun(Tx) -> redwall_session:set_owned(Tx, New, [name, 1], new) end),
+        ?assertEqual({ok, #{rows => 2, complete => false}}, redwall_session:clean(Db, Old, #{batch => 2})),
+        ?assertEqual([{New, new}, not_found, not_found, {Old, old}, {Old, old}], [Get(Key) || Key <- Keys]),
+        ?assertEqual({ok, #{rows => 2, complete => false}}, redwall_session:clean(Db, Old, #{batch => 2})),
+        ?assertEqual([Old], Run(fun redwall_session:ended/1)),
+        ?assertEqual({ok, #{rows => 0, complete => true}}, redwall_session:clean(Db, Old, #{batch => 2})),
+        ?assertEqual([], Run(fun redwall_session:ended/1)),
+        ?assertEqual([{New, new}, not_found, not_found, not_found, not_found], [Get(Key) || Key <- Keys]),
+        ?assertEqual([[name, 1]], Run(fun(Tx) -> redwall_session:owned(Tx, New) end))
     end).
 
 %% ---------------------------------------------------------------------------

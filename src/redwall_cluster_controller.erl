@@ -167,6 +167,12 @@
 %% <li>At each poll, the leader ends the sessions without a registration
 %%   for `grace_ms', in a transaction. The leader does not answer a
 %%   registration of a session while a transaction ends the session.</li>
+%% <li>A registration with the key `close' asks for the end of the
+%%   session of the worker (`redwall_session:close/2'). The leader ends
+%%   the session with its next transaction, without the wait for
+%%   `grace_ms'. The leader sends the message `session_closed' after a
+%%   transaction that started after the registration, if no session of the
+%%   worker is open. Otherwise the next transaction ends the session.</li>
 %% </ol>
 %%
 %% A temporary process performs each transaction, and one transaction
@@ -176,6 +182,30 @@
 %% nothing, and the leader has no sessions again. After a recovery that
 %% has reset the database, the leader also has no sessions, and reads them
 %% again.
+%%
+%% The transaction that ends a session writes an end record. The leader
+%% then clears the owned keys of the session, in the cleanup:
+%%
+%% <ol>
+%% <li>Each transaction for the sessions returns the sessions with an end
+%%   record. The leader adds them to its list of ended sessions. The
+%%   first transaction of a leader therefore returns the ended sessions
+%%   whose cleanup an earlier leader did not complete.</li>
+%% <li>A temporary process performs one transaction of the cleanup for the
+%%   first session of the list (`redwall_session:clean/3'). It is not the
+%%   process of the transactions for the sessions, so a long cleanup does
+%%   not delay the start or the end of another session.</li>
+%% <li>If the cleanup of the session is not complete, the leader moves the
+%%   session to the end of the list. The leader then starts the
+%%   next transaction.</li>
+%% <li>If the transaction has no result, the leader also moves the session
+%%   to the end of the list, so that a session whose cleanup fails does
+%%   not stop the cleanup of another session. The leader starts the next
+%%   transaction at the next poll or registration.</li>
+%% </ol>
+%%
+%% The leader stops the process of the cleanup in the same cases as the
+%% process of a transaction for the sessions.
 %%
 %% == Departures from FoundationDB ==
 %%
@@ -222,11 +252,11 @@
 -behaviour(gen_server).
 
 -include("redwall_eta.hrl").
--eta_observe({state, [role, term, db_info]}).
+-eta_observe({state, [role, term, db_info, ended]}).
 
 -export([start/1, start_link/1, stop/1, info/1, sessions/1, force_recovery/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
--export([recruit/4, pop/2, session_job/4]).
+-export([recruit/4, pop/2, session_job/4, cleanup_job/4]).
 
 -export_type([options/0, event/0]).
 
@@ -245,9 +275,14 @@
     cstate_timeout_ms => pos_integer(),
     notify => fun((event()) -> term()),
     %% The leader manages the sessions of the workers. The map has
-    %% `grace_ms' (`redwall_session:options/1'). See "Sessions". The keys
-    %% `fence' and `clear' of the map plant defects for the simulation
-    %% (`redwall_session:work()').
+    %% `grace_ms' and `cleanup_batch' (`redwall_session:options/1'). See
+    %% "Sessions". The keys `fence', `clear' and `end_record' of the map
+    %% plant defects for the simulation (`redwall_session:work()'), and
+    %% the keys `compare' and `keep_record' also
+    %% (`redwall_session:cleanup()'). With `cleanup => false', the leader
+    %% performs no cleanup. With `close_commit => false', the leader
+    %% answers a request for the end of a session at the start of its
+    %% transaction.
     sessions => map(),
     %% The lowest number of StorageServers in the list of the coordinated
     %% state with which the leader sends a pop. The default is
@@ -275,11 +310,15 @@
     | {recovery_failed, term()}
     | {role_failed, redwall_worker:role(), pid()}
     | {superseded, Epoch :: pos_integer(), Count :: pos_integer()}
-    | {sessions, map()}.
+    | {sessions, map()}
+    | {cleanup, map()}.
 %% `{sessions, Result}' follows a committed transaction for the sessions.
 %% It has the result of the transaction (`redwall_session:result()') with
 %% the keys `term' and `ends': the term of the leader, and the sessions
 %% that the transaction ended.
+%% `{cleanup, Result}' follows a committed transaction of the cleanup. It
+%% has the result of the transaction (`redwall_session:clean/3') with the
+%% keys `term' and `id': the term of the leader, and the session.
 %% `{recovered, Result}' has the result of the recovery
 %% (`redwall_recovery:result()') with the key `proxy'. `{reset, Epoch}'
 %% follows it when the recovery of the epoch has reset the database
@@ -303,7 +342,10 @@
     storage :: pid() | undefined,
     %% The session of the last registration that the leader has not
     %% answered, with the start time of the lease of the worker.
-    session :: {redwall_session:id() | undefined, integer()} | undefined
+    session :: {redwall_session:id() | undefined, integer()} | undefined,
+    %% The worker asks for the end of this session, and the leader has not
+    %% answered.
+    close :: {close, redwall_session:id() | undefined} | undefined
 }).
 
 %% An open session.
@@ -329,7 +371,19 @@
     %% The sessions that the transaction ends, and the workers of the
     %% sessions that it opens.
     ends :: [redwall_session:id()],
-    creates :: [{redwall_session:id(), pid(), node()}]
+    creates :: [{redwall_session:id(), pid(), node()}],
+    %% The workers that asked for the end of their session before the start
+    %% of the transaction.
+    closes :: [pid()]
+}).
+
+%% The process of a transaction of the cleanup.
+-record(cleanup_job, {
+    pid :: pid(),
+    monitor :: reference(),
+    started :: integer(),
+    proxy :: pid(),
+    id :: redwall_session:id()
 }).
 
 %% The epoch of one attempt.
@@ -381,7 +435,11 @@
     session_number = 0 :: non_neg_integer(),
     %% Whether a transaction has failed, so that the leader reads the
     %% sessions again.
-    session_read = false :: boolean()
+    session_read = false :: boolean(),
+    %% The sessions with an end record, in the order in which the leader
+    %% performs their cleanup.
+    ended = [] :: [redwall_session:id()],
+    cleanup_job :: #cleanup_job{} | undefined
 }).
 
 %% @doc Starts a candidate without a link to the caller.
@@ -473,16 +531,23 @@ register_worker(Worker, Registration = #{node := Node, class := Class}, State) -
         class = Class,
         monitor = worker_monitor(Worker, Workers),
         storage = Storage,
-        session = maps:get(session, Registration, undefined)
+        session = maps:get(session, Registration, undefined),
+        close = close_request(Registration)
     },
     _ = ?ETA_LOG(
         {session_trace,
             {reg_in, self(), erlang:monotonic_time(millisecond), State#state.term, Worker,
-                Registered#worker.session}}
+                case Registered of
+                    #worker{close = undefined, session = Session} -> Session;
+                    #worker{close = Close} -> Close
+                end}}
     ),
     ok = record_storage(Node, Storage, State),
     ok = gen_server:cast(Worker, {db_info, Info}),
     maybe_recruit(manage_sessions(State#state{workers = Workers#{Worker => Registered}})).
+
+close_request(#{close := Id}) -> {close, Id};
+close_request(_Registration) -> undefined.
 
 worker_monitor(Worker, Workers) ->
     case Workers of
@@ -523,7 +588,7 @@ record_storage(_Node, _NoStorage, _State) ->
 handle_info(poll, State = #state{options = Options, timer = Timer}) ->
     _ = is_reference(Timer) andalso erlang:cancel_timer(Timer),
     Next = erlang:send_after(maps:get(poll_ms, Options, 1000), self(), poll),
-    {noreply, poll(manage_sessions(stop_old_session_job(State#state{timer = Next})))};
+    {noreply, poll(manage_sessions(stop_old_session_jobs(State#state{timer = Next})))};
 handle_info(recruit, State) ->
     {noreply, maybe_recruit(State#state{waiting = false})};
 handle_info(
@@ -556,6 +621,11 @@ handle_info(
     State = #state{session_job = Job = #session_job{monitor = Monitor}}
 ) ->
     {noreply, session_job_ended(Reason, Job, State#state{session_job = undefined})};
+handle_info(
+    {'DOWN', Monitor, process, _Pid, Reason},
+    State = #state{cleanup_job = Job = #cleanup_job{monitor = Monitor}}
+) ->
+    {noreply, cleanup_job_ended(Reason, Job, State#state{cleanup_job = undefined})};
 handle_info({'DOWN', Monitor, process, _Pid, _Reason}, State = #state{monitor = Watched})
         when Monitor =:= Watched ->
     {noreply, elect(State#state{monitor = undefined, down = true})};
@@ -1060,10 +1130,11 @@ pop_logs([Log | Rest], Version, LogLimit) ->
     pop_logs(Rest, Version, LogLimit).
 
 %% Answers the registrations with an open session, and starts a
-%% transaction for the sessions if the leader has work for one. See
+%% transaction for the sessions and one of the cleanup if the leader has
+%% work for them. See
 %% "Sessions" in the module documentation.
 manage_sessions(State = #state{role = leader, options = #{sessions := _}}) ->
-    start_session_job(answer_sessions(State));
+    start_cleanup_job(start_session_job(answer_sessions(State)));
 manage_sessions(State) ->
     State.
 
@@ -1112,8 +1183,9 @@ session_of_worker(Pid, Requested, Sessions) ->
 
 %% Starts the process of one transaction, if no such process runs, the
 %% cluster has an epoch, and the leader has work: it has not read the
-%% sessions, a session has had no registration for `grace_ms', or a
-%% registration has no open session.
+%% sessions, a session has had no registration for `grace_ms', a
+%% registration has no open session, or a worker asks for the end of its
+%% session.
 start_session_job(
     State = #state{
         session_job = undefined,
@@ -1122,22 +1194,24 @@ start_session_job(
         term = Term
     }
 ) ->
-    #{grace_ms := Grace} = redwall_session:options(maps:without([fence, clear], Options)),
-    {Ends, Ending} = sessions_to_end(Grace, State),
+    #{grace_ms := Grace} = redwall_session:options(Options),
+    Closes = sessions_to_close(State),
+    {Ends, Ending} = sessions_to_end(Grace, Closes, State),
     {Creates, Numbered} = sessions_to_open(Ending),
     Needed =
         Numbered#state.sessions =:= undefined orelse Numbered#state.session_read orelse
-            Ends =/= [] orelse Creates =/= [],
+            Ends =/= [] orelse Creates =/= [] orelse Closes =/= [],
     case Needed of
         true ->
-            Defects = maps:with([fence, clear], Options),
+            Defects = maps:with([fence, clear, end_record], Options),
             Work = Defects#{ends => Ends, creates => [{Id, Node} || {Id, _Pid, Node} <- Creates]},
             Arguments = [Proxy, storages(Numbered), Term, Work],
             {Pid, Monitor} = spawn_monitor(?MODULE, session_job, Arguments),
             _ = ?ETA_LOG(
                 {session_trace,
                     {job_start, self(), erlang:monotonic_time(millisecond), Term, Ends,
-                        [{Id, Worker} || {Id, Worker, _Node} <- Creates]}}
+                        [{Id, Worker} || {Id, Worker, _Node} <- Creates],
+                        [Closing || {Closing, _Id} <- Closes]}}
             ),
             Job = #session_job{
                 pid = Pid,
@@ -1146,25 +1220,57 @@ start_session_job(
                 started = erlang:monotonic_time(millisecond),
                 proxy = Proxy,
                 ends = Ends,
-                creates = Creates
+                creates = Creates,
+                closes = [Closing || {Closing, _Id} <- Closes]
             },
-            Numbered#state{session_job = Job, session_read = false};
+            Started = Numbered#state{session_job = Job, session_read = false},
+            case maps:get(close_commit, Options, true) of
+                true -> Started;
+                false -> answer_closes(Closes, Started)
+            end;
         false ->
             State
     end;
 start_session_job(State) ->
     State.
 
-%% The sessions without a registration for `Grace' milliseconds, and the
-%% sessions that an earlier transaction did not end. The leader marks
-%% them, and answers no registration of them.
-sessions_to_end(_Grace, State = #state{sessions = undefined}) ->
+%% The workers that ask for the end of their session, each with the
+%% identifier of its request.
+sessions_to_close(#state{workers = Workers}) ->
+    [{Pid, Id} || {Pid, #worker{close = {close, Id}}} <- lists:sort(maps:to_list(Workers))].
+
+%% Whether the open session `Id' is a session of a worker that asks for
+%% the end of its session. A worker that has not received the answer with
+%% its session does not know the identifier.
+is_session_to_close(Id, #session{worker = Worker}, Closes) ->
+    lists:any(fun({Pid, Requested}) -> Pid =:= Worker orelse Requested =:= Id end, Closes).
+
+%% Answers the requests for the end of a session.
+answer_closes(Closes, State) ->
+    lists:foldl(
+        fun({Pid, _Id}, Acc = #state{workers = Workers}) ->
+            #{Pid := Worker} = Workers,
+            ok = gen_server:cast(Pid, session_closed),
+            Acc#state{workers = Workers#{Pid := Worker#worker{close = undefined}}}
+        end,
+        State,
+        Closes
+    ).
+
+%% The sessions without a registration for `Grace' milliseconds, the
+%% sessions that an earlier transaction did not end, and the sessions of
+%% the workers of `Closes'. The leader marks them, and answers no
+%% registration of them.
+sessions_to_end(_Grace, _Closes, State = #state{sessions = undefined}) ->
     {[], State};
-sessions_to_end(Grace, State = #state{sessions = Sessions}) ->
+sessions_to_end(Grace, Closes, State = #state{sessions = Sessions}) ->
     Now = erlang:monotonic_time(millisecond),
     Marked = maps:map(
-        fun(_Id, Session = #session{heard = Heard, ending = Ending}) ->
-            Session#session{ending = Ending orelse Now - Heard >= Grace}
+        fun(Id, Session = #session{heard = Heard, ending = Ending}) ->
+            End =
+                Ending orelse Now - Heard >= Grace orelse
+                    is_session_to_close(Id, Session, Closes),
+            Session#session{ending = End}
         end,
         Sessions
     ),
@@ -1198,8 +1304,12 @@ session_job(Proxy, Storages, Term, Work) ->
 %% time. A session that the transaction opened has its worker. Another
 %% session is one that an earlier leader opened, and has `grace_ms' from
 %% now.
-session_job_ended({sessions, {ok, Result = #{open := Open}}}, Job, State) ->
-    #session_job{ends = Ends, creates = Creates} = Job,
+%%
+%% The leader answers each worker that asked for the end of its session
+%% before the start of the transaction, if no session of the worker is
+%% open.
+session_job_ended({sessions, {ok, Result = #{open := Open, ended := Ended}}}, Job, State) ->
+    #session_job{ends = Ends, creates = Creates, closes = Before} = Job,
     ok = notify({sessions, Result#{term => State#state.term, ends => Ends}}, State),
     Known = known_sessions(State),
     Now = erlang:monotonic_time(millisecond),
@@ -1207,15 +1317,27 @@ session_job_ended({sessions, {ok, Result = #{open := Open}}}, Job, State) ->
         {Id, open_session(Id, Node, Known, Creates, Now)}
      || {Id, Node} <- Open
     ]),
+    Closed = [
+        Close
+     || Close = {Pid, _Id} <- sessions_to_close(State),
+        lists:member(Pid, Before),
+        not lists:any(
+            fun({Id, Session}) -> is_session_to_close(Id, Session, [Close]) end,
+            maps:to_list(Sessions)
+        )
+    ],
     _ = ?ETA_LOG(
         {session_trace,
-            {job_return, self(), Now, Job#session_job.term, {ok, maps:get(read_version, Result)}, [
+            {job_return, self(), Now, Job#session_job.term,
+                {ok, maps:get(read_version, Result), [Pid || {Pid, _} <- Closed]}, [
                 {Id, Heard, Ending, Worker}
              || {Id, #session{heard = Heard, ending = Ending, worker = Worker}} <-
                     lists:sort(maps:to_list(Sessions))
             ]}}
     ),
-    manage_sessions(State#state{sessions = Sessions});
+    Queue = State#state.ended,
+    Answered = answer_closes(Closed, State),
+    manage_sessions(Answered#state{sessions = Sessions, ended = Queue ++ (Ended -- Queue)});
 %% The database has a higher term: another leader manages the sessions.
 %% This leader has no sessions and answers no registration.
 session_job_ended({sessions, superseded}, _Job, State) ->
@@ -1224,7 +1346,7 @@ session_job_ended({sessions, superseded}, _Job, State) ->
             {job_return, self(), erlang:monotonic_time(millisecond), _Job#session_job.term,
                 superseded, []}}
     ),
-    State#state{sessions = undefined};
+    State#state{sessions = undefined, ended = []};
 %% The transaction has no result. The leader performs the work again at
 %% the next poll, and reads the sessions also when it has no other work.
 session_job_ended(_NoResult, _Job, State) ->
@@ -1250,39 +1372,115 @@ open_session(Id, Node, Known, Creates, Now) ->
             #session{node = Node, heard = Now}
     end.
 
+%% Starts the process of one transaction of the cleanup, if no such
+%% process runs, the cluster has an epoch, and a session has an end
+%% record.
+start_cleanup_job(
+    State = #state{
+        cleanup_job = undefined,
+        ended = [Id | _],
+        options = #{sessions := Options},
+        db_info = #{proxies := [Proxy | _]}
+    }
+) when not is_map_key(cleanup, Options) ->
+    #{cleanup_batch := Batch} = redwall_session:options(Options),
+    Cleanup = (maps:with([compare, keep_record], Options))#{batch => Batch},
+    {Pid, Monitor} = spawn_monitor(?MODULE, cleanup_job, [Proxy, storages(State), Id, Cleanup]),
+    Job = #cleanup_job{
+        pid = Pid,
+        monitor = Monitor,
+        started = erlang:monotonic_time(millisecond),
+        proxy = Proxy,
+        id = Id
+    },
+    State#state{cleanup_job = Job};
+start_cleanup_job(State) ->
+    State.
+
+%% @private
+%% The process of one transaction of the cleanup. The reason of its exit
+%% has the result.
+-spec cleanup_job(pid(), [pid()], redwall_session:id(), redwall_session:cleanup()) -> no_return().
+cleanup_job(Proxy, Storages, Id, Cleanup) ->
+    Db = redwall:open(#{proxy => Proxy, storage => Storages}),
+    exit({cleanup, redwall_session:clean(Db, Id, Cleanup)}).
+
+%% After a transaction without a result, the leader does not start the
+%% next one here, so that a transaction that fails at once does not run
+%% again without a pause.
+cleanup_job_ended({cleanup, {ok, Result = #{complete := Complete}}}, Job, State) ->
+    #cleanup_job{id = Id} = Job,
+    ok = notify({cleanup, Result#{term => State#state.term, id => Id}}, State),
+    Others = lists:delete(Id, State#state.ended),
+    case Complete of
+        true -> start_cleanup_job(State#state{ended = Others});
+        false -> start_cleanup_job(State#state{ended = Others ++ [Id]})
+    end;
+cleanup_job_ended(_NoResult, #cleanup_job{id = Id}, State = #state{ended = Ended}) ->
+    State#state{ended = lists:delete(Id, Ended) ++ [Id]}.
+
 %% Stops the process of a transaction that has run for 5 seconds, or whose
 %% Proxy is not the Proxy of the epoch. A transaction waits without a
 %% limit while its Proxy does not answer.
-stop_old_session_job(State = #state{session_job = #session_job{pid = Pid} = Job}) ->
-    Age = erlang:monotonic_time(millisecond) - Job#session_job.started,
+stop_old_session_jobs(State = #state{session_job = SessionJob, cleanup_job = CleanupJob}) ->
+    ok =
+        case SessionJob of
+            #session_job{pid = SessionPid, started = SessionStarted, proxy = SessionProxy} ->
+                stop_old_job(SessionPid, SessionStarted, SessionProxy, State);
+            undefined ->
+                ok
+        end,
+    ok =
+        case CleanupJob of
+            #cleanup_job{pid = CleanupPid, started = CleanupStarted, proxy = CleanupProxy} ->
+                stop_old_job(CleanupPid, CleanupStarted, CleanupProxy, State);
+            undefined ->
+                ok
+        end,
+    State.
+
+stop_old_job(Pid, Started, JobProxy, #state{db_info = Info}) ->
+    Age = erlang:monotonic_time(millisecond) - Started,
     Current =
-        case State#state.db_info of
-            #{proxies := [Proxy | _]} -> Proxy =:= Job#session_job.proxy;
+        case Info of
+            #{proxies := [Proxy | _]} -> Proxy =:= JobProxy;
             _ -> false
         end,
     _ = (Age >= ?SESSION_JOB_MS orelse not Current) andalso exit(Pid, kill),
-    State;
-stop_old_session_job(State) ->
-    State.
+    ok.
 
 %% The leader has no sessions after a reset of the database, and a
 %% candidate has none.
 forget_sessions_if(false, State) ->
     State;
-forget_sessions_if(true, State = #state{session_job = Job}) ->
+forget_sessions_if(true, State = #state{session_job = Job, cleanup_job = CleanupJob}) ->
     _ = ?ETA_LOG(
         {session_trace,
             {forget, self(), erlang:monotonic_time(millisecond), State#state.role,
                 State#state.term, Job =/= undefined andalso Job#session_job.term}}
     ),
     ok = stop_session_job(Job),
-    State#state{sessions = undefined, session_job = undefined, session_read = false}.
+    ok = stop_cleanup_job(CleanupJob),
+    State#state{
+        sessions = undefined,
+        session_job = undefined,
+        session_read = false,
+        ended = [],
+        cleanup_job = undefined
+    }.
 
 stop_session_job(#session_job{pid = Pid, monitor = Monitor}) ->
     true = erlang:demonitor(Monitor, [flush]),
     true = exit(Pid, kill),
     ok;
 stop_session_job(undefined) ->
+    ok.
+
+stop_cleanup_job(#cleanup_job{pid = Pid, monitor = Monitor}) ->
+    true = erlang:demonitor(Monitor, [flush]),
+    true = exit(Pid, kill),
+    ok;
+stop_cleanup_job(undefined) ->
     ok.
 
 %% The StorageServers of the cluster from the coordinated state, in the
