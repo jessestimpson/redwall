@@ -395,6 +395,7 @@ The most important limitations are:
 | `make coordinators-erlfdb` | Run the unit tests of `redwall_erlfdb`. This command downloads erlfdb, and needs the client and the server of FoundationDB. Three tests need `epmd` |
 | `make layers` | Run the unit tests of the applications in `layers/`. This command downloads peace |
 | `make registry-dst` | Run the simulation of `layers/redwall_registry` |
+| `make etx-mutations` | Check that the unit test of the properties of `layers/etx` rejects each mutation of the source |
 | `make etx-dst` | Run the simulation of `layers/etx` |
 | `make quick` | Run about 1 seed in 10 of the simulation, without the tests with a planted defect. This command takes about 2 minutes |
 | `make dst` | Run the simulation suite, each test in an Erlang node of its own |

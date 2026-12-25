@@ -97,6 +97,11 @@ jobs:
       - name: Unit tests of the applications in layers/
         run: make layers
 
+      # The unit test that layers/etx/VERIFIED.md names must reject each
+      # mutation.
+      - name: Mutations of etx
+        run: make etx-mutations
+
       - name: Simulation of redwall_registry
         run: dst/run.sh -s registry -j "$(nproc)"
 

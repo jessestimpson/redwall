@@ -70,16 +70,46 @@ instrument(Module) ->
 determinism_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         lists:foreach(
-            fun(Seed) ->
-                Opts = opts(Seed, #{}),
-                [First | _] = Results = [run(Opts) || _ <- lists:seq(1, 3)],
-                ?assertEqual(1, length(lists:usort([maps:get(trace, R) || R <- Results])), {seed, Seed, [eta_run:summary(R) || R <- Results]}),
-                ?assertEqual(ok, eta_run:audit(First), {seed, Seed, eta_run:summary(First)}),
-                Replayed = eta_run:replay(etx_dst, maps:get(trace, First), Opts),
-                ?assertEqual({maps:get(outcome, First), 0}, {maps:get(outcome, Replayed), maps:get(skipped, Replayed)}, {seed, Seed})
-            end,
+            fun(Seed) -> ?assertEqual({true, ok, true}, determinism(opts(Seed, #{}), fun run/1), {seed, Seed}) end,
             lists:seq(1, 8)
         )
+    end}.
+
+%% Runs one seed 3 times, and replays the trace of the first run. Returns
+%% whether the traces are equal, the result of the audit of the first run,
+%% and whether the replay has the outcome of the first run and skips no
+%% entry of the trace.
+determinism(Opts, Run) ->
+    [First | _] = Results = [Run(Opts) || _ <- lists:seq(1, 3)],
+    Traces = lists:usort([maps:get(trace, R) || R <- Results]),
+    Replayed = eta_run:replay(etx_dst, maps:get(trace, First), Opts),
+    {
+        length(Traces) =:= 1,
+        eta_run:audit(First),
+        {maps:get(outcome, First), 0} =:= {maps:get(outcome, Replayed), maps:get(skipped, Replayed, undefined)}
+    }.
+
+%% A planted defect: a client selects its operation with a random number
+%% that does not depend on the seed. The traces of one seed differ, and
+%% the trace does not replay.
+unseeded_is_found_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        Result = determinism(opts(1, #{mode => unseeded}), fun run/1),
+        ?debugFmt("unseeded: ~p", [Result]),
+        ?assertMatch({false, _, false}, Result)
+    end}.
+
+%% A planted defect: the module `supervisor' is not rewritten, so the
+%% children of a supervisor run before the scheduler has adopted them. The
+%% audit of eta reports the processes. The test needs an Erlang node in
+%% which no other test has rewritten the module. `dst/run.sh' starts one
+%% node for each test.
+not_instrumented_is_found_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        ?assertEqual(false, persistent_term:get({?MODULE, instrumented, supervisor}, false)),
+        Audit = eta_run:audit(eta_run:run(etx_dst, opts(1, #{}))),
+        ?debugFmt("not_instrumented: ~p", [Audit]),
+        ?assertMatch({suspect, _}, Audit)
     end}.
 
 %% Runs without faults. 50 seeds.
@@ -145,6 +175,39 @@ no_idempotency_is_found_test_() ->
         ?debugFmt("no_idempotency: seed ~p, ~p", [Seed, Violation]),
         ?assertMatch(#{property := at_most_once}, Violation),
         ?assertEqual(ok, maps:get(outcome, run(opts(Seed, #{}))), {seed, Seed})
+    end}.
+
+%% A planted defect: a node returns the result of an earlier call of
+%% `update_counter/3'.
+held_value_is_found_test_() ->
+    is_found(held_value, counter_order, 100, fun opts/2).
+
+%% A planted defect: a node returns the result of its first read of the
+%% counter for every later read.
+cached_read_is_found_test_() ->
+    is_found(cached_read, stale_read, 100, fun opts/2).
+
+%% A planted defect: a client records the end of a write before the call.
+early_note_is_found_test_() ->
+    is_found(early_note, durable, 300, fun opts/2).
+
+%% A planted defect: a StorageServer asks for records at an interval of
+%% 4,000 ms, so a node that starts on a cluster without commits is
+%% current too late.
+slow_poll_is_found_test_() ->
+    %% The violation stays until the end of the run, so a run with the
+    %% defect uses every settle step. A run without the defect has about
+    %% 5,000 steps.
+    is_found(slow_poll, idle_convergence, 60, fun(Seed, Config) -> (idle(Seed, Config))#{settle_steps => 60000} end).
+
+%% A seed from 1 to `Seeds' finds the planted defect `Mode' with the
+%% invariant `Property'. The same seed passes without the defect.
+is_found(Mode, Property, Seeds, OptsFun) ->
+    {timeout, ?TIMEOUT, fun() ->
+        {Seed, Violation} = first_violation(lists:seq(1, Seeds), fun(Seed) -> OptsFun(Seed, #{mode => Mode}) end),
+        ?debugFmt("~s: seed ~p, ~p", [Mode, Seed, Violation]),
+        ?assertMatch(#{property := Property}, Violation),
+        ?assertEqual(ok, maps:get(outcome, run(OptsFun(Seed, #{}))), {seed, Seed})
     end}.
 
 %% The options of a run with kills and restarts of different nodes, one at
@@ -288,7 +351,10 @@ no_epoch_end_is_found_test_() ->
     end}.
 
 idle(Seed) ->
-    Opts = #{config := Config} = opts(Seed, #{idle => true}),
+    idle(Seed, #{}).
+
+idle(Seed, Config0) ->
+    Opts = #{config := Config} = opts(Seed, Config0#{idle => true}),
     Opts#{config := Config, settle_steps => 1000000, max_steps => 3000000}.
 
 %% Runs with a stop and a start of every node at the operation 30, and

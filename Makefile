@@ -1,4 +1,4 @@
-.PHONY: all compile test mutations coordinators coordinators-erlfdb layers registry-dst etx-dst quick dst dst-serial porcupine trace bench tlc tlc-long
+.PHONY: all compile test mutations coordinators coordinators-erlfdb layers registry-dst etx-mutations etx-dst quick dst dst-serial porcupine trace bench tlc tlc-long
 
 all: compile
 
@@ -42,6 +42,11 @@ layers:
 # The simulation of layers/redwall_registry. This target needs eta.
 registry-dst:
 	dst/run.sh -s registry
+
+# Shows that the unit test that an entry of layers/etx/VERIFIED.md names can
+# fail. See layers/etx/test/mutations.sh.
+etx-mutations:
+	layers/etx/test/mutations.sh
 
 # The simulation of layers/etx. This target needs eta.
 etx-dst:

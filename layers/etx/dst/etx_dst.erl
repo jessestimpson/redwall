@@ -201,6 +201,23 @@
 %%   after a commit is durable and before the client has the answer, the
 %%   client runs the transaction again. This defect violates
 %%   `at_most_once'.</li>
+%% <li>`held_value' - a node keeps the result of a call of
+%%   `update_counter/3', and a later count of the node returns it. The
+%%   results are unique, and are not in the order of the calls. This
+%%   defect violates `counter_order'.</li>
+%% <li>`cached_read' - a node keeps the result of its first read of the
+%%   counter, and every later read of the node returns it. This defect
+%%   violates `stale_read'.</li>
+%% <li>`early_note' - a client records the end of a write without a read
+%%   before the call of `insert/2'. A kill of the node can then lose a
+%%   write that has ended for the harness. This defect violates
+%%   `durable'.</li>
+%% <li>`slow_poll' - a StorageServer asks the LogServers for records at an
+%%   interval of 4,000 ms. With the config `idle', this defect violates
+%%   `idle_convergence'.</li>
+%% <li>`unseeded' - a client selects its operation with a random number
+%%   that does not depend on the seed. Two runs of one seed then have
+%%   different traces.</li>
 %% </ul>
 %%
 %% == Limitations ==
@@ -245,7 +262,7 @@ init(Seed, Config) ->
     %% same configuration.
     _ = application:load(etx),
     ok = application:set_env(etx, clusters, #{
-        default => #{
+        default => (planted_options(maps:get(mode, Config, correct)))#{
             coordinators => [{etx_dst_coordinator, Node} || Node <- ?NODES],
             dir => disk_dir(),
             %% The planted defect `no_idempotency'.
@@ -285,6 +302,10 @@ init(Seed, Config) ->
         ops => [],
         n => 0
     }}.
+
+%% The planted defect `slow_poll'.
+planted_options(slow_poll) -> #{poll_ms => 4000};
+planted_options(_Mode) -> #{}.
 
 processes(#{ops := Ops}) ->
     [Pid || Pid <- Ops, is_process_alive(Pid)].
@@ -578,8 +599,11 @@ final(Tab) ->
     end.
 
 %% The operation of a client, with the planted defect of `Mode'.
-client(Tab, N, R, Mode) when Mode =:= correct; Mode =:= no_idempotency; Mode =:= no_copy; Mode =:= no_status; Mode =:= no_reset; Mode =:= alone_no_wait; Mode =:= no_epoch_end ->
+client(Tab, N, R, Mode) when Mode =:= correct; Mode =:= no_idempotency; Mode =:= no_copy; Mode =:= no_status; Mode =:= no_reset; Mode =:= alone_no_wait; Mode =:= no_epoch_end; Mode =:= slow_poll ->
     etx_dst_client:op(Tab, N, R);
+client(Tab, N, _R, unseeded) ->
+    %% The planted defect: the operation does not depend on the seed.
+    etx_dst_client:op(Tab, N, erlang:phash2({os:system_time(), make_ref()}));
 client(Tab, N, R, Mode) ->
     case {ets:lookup(Tab, ready), Mode, R rem 10} of
         {[{ready, T}], split_transfer, Transfer} when Transfer < 4 ->
@@ -603,6 +627,33 @@ client(Tab, N, R, Mode) ->
             true = etx:insert(T, {counter, Value}),
             End = ets:update_counter(Tab, stamp, 1, {stamp, 0}),
             true = ets:insert(Tab, {{count, N}, #{node => node(), start => Start, 'end' => End, value => Value}});
+        {[{ready, T}], held_value, Count} when Count >= 6, Count < 9 ->
+            %% The planted defect: the result of an earlier call of the
+            %% node.
+            Start = ets:update_counter(Tab, stamp, 1, {stamp, 0}),
+            Held = ets:take(Tab, {held, eta_net:local_node()}),
+            true = ets:insert(Tab, {{count_started, N}, eta_net:local_node()}),
+            true = ets:insert(Tab, {{held, eta_net:local_node()}, etx:update_counter(T, counter, 1)}),
+            case Held of
+                [{_, Value}] ->
+                    End = ets:update_counter(Tab, stamp, 1, {stamp, 0}),
+                    true = ets:insert(Tab, {{count, N}, #{node => eta_net:local_node(), start => Start, 'end' => End, value => Value}});
+                [] ->
+                    ok
+            end;
+        {[{ready, T}], cached_read, 9} when (R div 10) rem 2 =:= 0 ->
+            %% The planted defect: the result of the first read of the
+            %% node.
+            Start = ets:update_counter(Tab, stamp, 1, {stamp, 0}),
+            _ = ets:member(Tab, {cached, eta_net:local_node()}) orelse ets:insert_new(Tab, {{cached, eta_net:local_node()}, etx:lookup_element(T, counter, 2)}),
+            Cached = ets:lookup_element(Tab, {cached, eta_net:local_node()}, 2),
+            true = ets:insert(Tab, {{count_read, N}, #{node => eta_net:local_node(), start => Start, value => Cached}});
+        {[{ready, T}], early_note, 9} ->
+            %% The planted defect: the end of the call is recorded before
+            %% the call.
+            End = ets:update_counter(Tab, stamp, 1, {stamp, 0}),
+            true = ets:insert(Tab, {{note, N}, End}),
+            true = etx:insert(T, {{note, N}, eta_net:local_node()});
         _ ->
             etx_dst_client:op(Tab, N, R)
     end.

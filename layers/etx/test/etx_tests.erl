@@ -12,12 +12,16 @@ etx_test_() ->
         {timeout, 60, fun counters/0},
         {timeout, 60, fun equal_keys/0},
         {timeout, 60, fun match_specs/0},
-        {timeout, 120, fun model/0},
         {timeout, 60, fun transactions/0},
         {timeout, 120, fun concurrent/0},
         {timeout, 60, fun two_clusters/0},
         {timeout, 60, fun restart/0}
     ]}.
+
+%% The check of the entry T1 of VERIFIED.md. The test is separate, so that
+%% test/mutations.sh can run it alone.
+model_test_() ->
+    {setup, fun setup/0, fun cleanup/1, [{timeout, 120, fun model/0}]}.
 
 %% An empty directory for the data of one cluster.
 %%
