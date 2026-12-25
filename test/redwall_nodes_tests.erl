@@ -36,7 +36,7 @@ two_nodes() ->
         ?assertEqual(Node, node(Second)),
         Both = redwall:open(#{proxy => Proxy, storage => [First, Second]}),
         Remote = redwall:open(#{proxy => Proxy, storage => Second}),
-        Read = fun(Tx) -> {redwall:get(Tx, a), redwall:get_range(Tx, a, z)} end,
+        Read = fun(Tx) -> {redwall:wait(redwall:get(Tx, a)), redwall:get_range(Tx, a, z)} end,
         lists:foreach(
             fun(N) ->
                 ok = redwall:transactional(Both, fun(Tx) -> redwall:set(Tx, a, N) end),
@@ -61,7 +61,7 @@ two_nodes() ->
         ?assertEqual({7, [{a, 7}, {b, 1}]}, redwall:transactional(Both, Read)),
         %% After the stop of the second node, no StorageServer is alive.
         ok = peer:stop(Peer),
-        ?assertError({redwall_error, 1037}, redwall:get(redwall:create_transaction(Both), a))
+        ?assertError({redwall_error, 1037}, redwall:wait(redwall:get(redwall:create_transaction(Both), a)))
     after
         catch peer:stop(Peer),
         ok = application:stop(redwall),
@@ -114,11 +114,11 @@ controller() ->
         ?assertMatch(#{role := leader, term := 2, workers := [_, _]}, peer:call(Peer, redwall_cluster_controller, info, [B])),
         ?assertMatch(#{term := 2, controller := {2, B}}, maps:merge(redwall_worker:db_info(?WORKER), redwall_worker:info(?WORKER))),
         ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, b, 2) end),
-        ?assertEqual({1, 2}, redwall:transactional(Db, fun(Tx) -> {redwall:get(Tx, a), redwall:get(Tx, b)} end)),
+        ?assertEqual({1, 2}, redwall:transactional(Db, fun(Tx) -> {redwall:wait(redwall:get(Tx, a)), redwall:wait(redwall:get(Tx, b))} end)),
         %% A LogServer stops. The leader recruits the epoch 3.
         exit(hd(log_pids(Servers)), kill),
         ok = await(fun() -> epoch(redwall_worker:db_info(?WORKER)) =:= 3 end, 300),
-        ?assertEqual({1, 2}, redwall:transactional(Db, fun(Tx) -> {redwall:get(Tx, a), redwall:get(Tx, b)} end)),
+        ?assertEqual({1, 2}, redwall:transactional(Db, fun(Tx) -> {redwall:wait(redwall:get(Tx, a)), redwall:wait(redwall:get(Tx, b))} end)),
         %% The second node stops, with the leader and a LogServer. A
         %% new candidate on the first node wins the election of term 3.
         %% It has one worker and needs two, so it does not recruit.

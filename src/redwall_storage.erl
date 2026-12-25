@@ -503,7 +503,7 @@
 -export([start/1, start_link/1, stop/1]).
 -export([read/3, read/4, read_with_version/4, info/1, stored/2]).
 -export([read_range/4, read_range/5, read_range_with_version/5]).
--export([handle/1, read_direct/3, versions/1]).
+-export([handle/1, read_direct/3, request/3, versions/1]).
 -export([select/4, select_rows/2, mapped_range/4, scan/4, watch_value/5, watch_request/4]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, handle_continue/2]).
 
@@ -749,6 +749,25 @@ watch_request(Storage, Key, Value, Version) ->
     Tag = monitor(process, Storage),
     ok = gen_server:cast(Storage, {watch, {watch_request, self(), Tag}, Key, Value, Version}),
     Tag.
+
+%% @doc Sends a query of `read_direct/3' for the read version `Version' to
+%% the StorageServer, and does not wait. The answer is the result of
+%% `read_with_version/4', `read_range_with_version/5', `scan/4', `select/4'
+%% or `mapped_range/4' for that query.
+-spec request(gen_server:server_ref(), query(), version()) -> gen_server:request_id().
+request(Storage, Query, Version) ->
+    gen_server:send_request(Storage, request_message(Query, Version)).
+
+request_message({key, Key}, Version) ->
+    {read, Key, Version};
+request_message({range, Begin, End}, Version) ->
+    {read_range, Begin, End, Version};
+request_message({scan, From, To, Options}, Version) ->
+    {scan, From, To, Options, Version};
+request_message({select, Begin, End, MatchSpec, Limit}, Version) ->
+    {select, Begin, End, MatchSpec, Limit, Version};
+request_message({mapped, Begin, End, Mapper, Limit}, Version) ->
+    {mapped, Begin, End, Mapper, Limit, Version}.
 
 %% @doc Performs the query `{select, Begin, End, MatchSpec, Limit}':
 %% evaluates a match spec on the keys of the range `{Begin, End}' at the

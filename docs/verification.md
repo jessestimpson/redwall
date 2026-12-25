@@ -67,7 +67,9 @@ The workload has these operations:
   which reads every record from the LogServers of every epoch. The
   clients read from the other StorageServers in that time. 1 client in
   2 runs on the node of a StorageServer and reads the ETS table of that
-  StorageServer. The other clients read by message;
+  StorageServer. The other clients read by message. 1 client in 2 starts
+  its reads of keys and of ranges, and then waits for them in the reverse
+  order. The other clients wait for each read before the next one;
 - cut the connection between two nodes, and remove every cut.
 
 In the runs with ClusterControllers, the harness starts no process of an
@@ -329,7 +331,7 @@ writes does not find the older version.
 
 | Runs with the planted defect | Result |
 |---|---|
-| The pop and kills of StorageServers, with `preempt => 0.3` | Found at seed 22, by `range_options_agree` |
+| The pop and kills of StorageServers, with `preempt => 0.3` | Found at seed 11, by `own_writes` |
 | The same seed without the option | No violation |
 | Seeds 1 to 60 without the option | No violation |
 | ClusterControllers and faults, with `preempt => 0.3`, seeds 1 to 300 (run on 2026-11-27, before the step of a scan was a preemption point) | No violation |
@@ -737,37 +739,39 @@ One operation of the model is one transaction. The state is the value of
 each of the 4 keys. A transaction of the client `C` sets a key to the
 value `{client, C}`, so each value is written at most once.
 
-Results of 2026-12-22. The 18 tests pass in 2 min 24 s with 4 nodes, at the
-same time as `make quick`.
+Results of 2026-12-24. The 18 tests pass in 6 min 45 s with 8 nodes. The
+history of seed 7 of the runs with a limit of the commit rate takes 5 min 19 s
+of this time. Porcupine has no verdict for that history after 60 seconds, and
+the test repeats the check with a limit of 1,200 seconds.
 
 | Runs | Seeds | Operations | Verdict |
 |---|---|---|---|
-| No faults | 40 | 2,665 | ok |
-| Faults | 100 | 2,773 | ok |
-| ClusterControllers and faults | 40 | 1,053 | ok |
-| The pop and kills of StorageServers | 30 | 1,761 | ok |
-| Mixed keys and faults | 40 | 1,226 | ok |
-| A peace cluster and faults | 40 | 1,141 | ok |
-| Watches and faults | 40 | 800 | ok |
-| Mixed keys, the pop and kills of StorageServers | 30 | 1,800 | ok |
-| A limit of the commit rate and faults, with 80 operations in each run | 40 | 1,033 | ok |
+| No faults | 40 | 2,673 | ok |
+| Faults | 100 | 2,740 | ok |
+| ClusterControllers and faults | 40 | 1,075 | ok |
+| The pop and kills of StorageServers | 30 | 1,729 | ok |
+| Mixed keys and faults | 40 | 1,195 | ok |
+| A peace cluster and faults | 40 | 949 | ok |
+| Watches and faults | 40 | 723 | ok |
+| Mixed keys, the pop and kills of StorageServers | 30 | 1,767 | ok |
+| A limit of the commit rate and faults, with 80 operations in each run | 40 | 1,141 | ok |
 
-In the runs with a limit of the commit rate, the Proxy rejected 112
-transactions with `process_behind`. A run with 160 operations has more
+On 2026-12-22, the Proxy rejected 112 transactions with `process_behind` in
+the runs with a limit of the commit rate. A run with 160 operations has more
 transactions at the same time, and Porcupine had no verdict for one
 history after 60 seconds.
 
 | Planted defect | First seed that Porcupine rejects | Invariants of the simulation at that seed |
 |---|---|---|
 | `no_check` | 1 | violation |
-| `no_range_check` | 12 | violation |
+| `no_range_check` | 1 | violation |
 | `no_batch_check` | 1 | violation |
-| `no_write_range` | 8 | violation |
-| `no_equal_keys`, with mixed keys | 1 | violation |
-| `no_confirm` | 3 | violation |
+| `no_write_range` | 57 | violation |
+| `no_equal_keys`, with mixed keys | 2 | violation |
+| `no_confirm` | 20 | violation |
 | `no_report` | 1 | violation |
-| `no_clear` | 2 | violation |
-| `no_copy_rows` | 11 | ok |
+| `no_clear` | 1 | violation |
+| `no_copy_rows` | 3 | violation |
 
 The harness copies the history before eta releases the processes of the
 run. A run with a history continues after a violation of an invariant, so
@@ -847,14 +851,14 @@ The unit tests are of two kinds, in the terms of the
 
 | Kind | Tests | Supports an entry of VERIFIED.md |
 |---|---|---|
-| Generated | `random_test`, `random_window_test` and `random_backlog_test` in `test/redwall_resolver_tests.erl`. `select_random`, `range_options_random` and `mapped_range_random` in `test/redwall_tests.erl`. | Yes: `T3`, `C1` to `C3` and `X4`, with the method `GEN` |
+| Generated | `random_test`, `random_window_test` and `random_backlog_test` in `test/redwall_resolver_tests.erl`. `select_random`, `range_options_random`, `mapped_range_random` and `futures_random` in `test/redwall_tests.erl`. | Yes: `T3`, `C1` to `C3`, `C5` and `X4`, with the method `GEN` |
 | Generated | `removal_model_test_` in `test/redwall_storage_tests.erl`: 40 seeds of 300 random steps on the tables of a StorageServer | No. No entry names this test, and `test/mutations.sh` has no mutation for it |
 | Example-based | Every other test in `test/`, and every test in `coordinators/` | No |
 
 `make mutations` shows that each test of the method `GEN` can fail.
 [test/mutations.sh](../test/mutations.sh) changes one place of the source in
 a copy of the repository, and the test must fail with the change. The script
-has 8 mutations and takes about 80 seconds.
+has 9 mutations and takes about 80 seconds.
 
 ### Example-based tests
 
@@ -876,6 +880,7 @@ VERIFIED.md before the convention excluded example-based tests.
 | The status | `U4` | `redwall_status:status/1` reports the epoch, the ClusterController, the storage engine, the counts of coordinators, LogServers, workers and StorageServers, and these problems: no coordinated state, a coordinator down, no epoch, no ClusterController, too few workers, a StorageServer down, a LogServer down and a StorageServer that limits the commits. With 2 nodes, the fault tolerance in nodes follows from the replication degree, the StorageServers and `min_workers`. With a `redwall_cstate_local` process as the coordinated state, the majority of the coordinators is 0. A healthy cluster of 3 nodes with that process on a fourth node, a replication degree of 2 and `min_workers` of 2 has each of the 3 nodes in `safe_to_stop`. After the stop of the node of the ClusterController, the other 2 nodes start the next epoch, and `safe_to_stop` is empty. With `redwall_ra` and a coordinator on each of 3 nodes, the majority is 2 and one node can stop. After the stop of one node, the status has 2 coordinators up, the problem `coordinator_down` and an empty `safe_to_stop`. Without the option `min_workers`, the value is the `min_workers` of the candidate in the configuration of the cluster, or 1. | Two tests in `coordinators/redwall_peace/test/redwall_peace_status_tests.erl`: one Erlang node, and two Erlang nodes on one computer. `backend_nodes_test_` in `test/redwall_status_tests.erl`: four Erlang nodes on one computer. The cluster runs on 3 of the nodes, and the fourth node has only the `redwall_cstate_local` process. `nodes_test_` in `coordinators/redwall_ra/test/redwall_ra_tests.erl`: three Erlang nodes on one computer. `status_min_workers_test_` in `test/redwall_cluster_controller_tests.erl`: one Erlang node, a candidate with `min_workers` of 3 and a candidate without it. The test fails when the status does not read the configuration. No test has the problems `epoch_not_recruited`, `storage_copying` or `storage_behind`, and no test has a cluster of more than 3 nodes.  The test `engine` of `test/redwall_storage_tests.erl` has the problem `storage_engines_differ`. |
 | A second application of a value of the coordinated state | `U5` | The second application of a value of the coordinated state gives the same reply. It does not change the state for the values `lock`, `write`, `elect`, `storage`, `forget_storage` and `coordinators`. For the value `reset`, it raises the generation again and changes nothing else. | `values_are_idempotent_test`, `elect_is_compare_and_set_test`, `coordinators_is_compare_and_set_test` and `second_application_test` in `test/redwall_cstate_tests.erl`, on the function `redwall_cstate:transition/2`. |
 | `redwall_peace:change/2` and `redwall_peace:replace/2` | `U6` | `redwall_peace:change/2` changes the coordinators from c1, c2 and c3 to c2, c3 and c4. After the change, the peace cluster has the new members, the coordinated state has the new list, and the `persistent_term` of the caller has the new list. The term of another process learns the list with its next read, and a lower number of changes does not replace a higher one. A process that names c1, c2 and c3 reads the coordinated state while c1 runs and after c1 stops. A list without a coordinator of the present list is refused. A second call with the same list changes nothing. A call after a change that stopped between the change of the members of peace and the write of the list completes the change. `redwall_peace:replace/2` makes a coordinator that lost its directory a member again. | `change_test_` and `learn_test` in `coordinators/redwall_peace/test/redwall_peace_tests.erl`: two changes, 3 to 3 coordinators and 3 to 2 coordinators, on a peace cluster of 3 servers on one Erlang node, without faults. The reads of the test are repeated until they succeed. |
+| Futures | None | On one Erlang node with reads by message: the operations that start before the read version use one request to the Proxy, and their reads are at the StorageServer together. The functions for futures return a result, a timeout, 2015 for a future that is not ready, 1101 after a cancel, and 1025 after a reset, a cancel or the end of the transaction. No answer is in the mailbox after the end of a transaction. A read continues with the next StorageServer after a kill of the first one. `watch/2` does not wait for the value. A commit has the read conflict of a `get/2` without a `wait/1`. | `test/redwall_tests.erl`: `futures`, `futures_after_the_end`, `futures_next_storage` and `futures_of_a_watch`. |
 | Two clusters on one node | `U7` | The application starts two clusters on one node, `a` with the engine `ets` and `b` with `redwall_storage_test_engine`. Each cluster has its worker and StorageServer under the names of `redwall_cluster`. A write to one cluster is not visible in the other. `redwall_status:status/1` reports the engine and the durability of each cluster. A recovery of one cluster does not change the epoch of the other. `redwall:open/0` raises `{several_clusters, [a, b]}`. After `redwall:stop_cluster(a)`, cluster `b` keeps its epoch and its data, and `redwall:open/0` opens cluster `b`. | `two_clusters_test_` in `test/redwall_cluster_controller_tests.erl`: one Erlang node, each cluster with a `redwall_cstate_local` process as its coordinated state. |
 | The coordinator of the node with `redwall_peace` | `U8` | With `redwall_peace`, `redwall:start_cluster/2` puts the `id` of the key `coordinator` first in the list of the coordinators, also when the key `coordinators` does not have it. With the list `[Down]`, where `Down` is a server on a node that does not run, the list of the node is `[Id, Down]`, and a read of the coordinated state succeeds and replaces the list with the list of the coordinated state. A read through `[Down, Id]` succeeds, and a read through `[Down]` returns `{error, nodedown}`. | `local_coordinator_test_` in `coordinators/redwall_peace/test/redwall_peace_tests.erl`: one Erlang node, a peace cluster of 1 server. The test fails when `start_cluster/2` does not add the coordinator of the node. |
 | A backend of the coordinated state | `U9` | The functions of `redwall_cstate` with `{backend, Module, Arg}` call `read/2` and `propose/3` of `Module`. With a backend that keeps the coordinated state as a binary in an ETS table and replaces it by a compare-and-set, `lock`, `write`, `elect` and `storage` give the replies of `redwall_cstate:transition/2`, a second application does not write, and the list of the coordinators is empty. A cluster with that backend in the key `coordinators` reaches epoch 1, commits and reads a key, and reaches epoch 2 with the key after a kill of the process of the epoch. `redwall:start_cluster/2` raises `badarg` for the key `coordinator` with a backend that starts no coordinators, and for a list in the key `coordinators`. | `backend_test` in `test/redwall_cstate_tests.erl`, and `backend_cluster_test_` in `test/redwall_cluster_controller_tests.erl`: one Erlang node, with `redwall_cstate_test_backend`. |

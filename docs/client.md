@@ -44,8 +44,8 @@ end).
      5 seconds in total, in equal parts for the StorageServers. When a
      StorageServer is not alive or does not answer in its part of the
      time, the read continues with the next one.
-- `get/2` returns a future, as in erlfdb. The future of redwall is the
-  result itself, and `wait/1` returns its argument.
+- A read that waits for a process returns a future, as in erlfdb. See
+  [Futures](#futures).
 - An error is `error({redwall_error, Code})` with the error code of
   FoundationDB 7.3: 1007 `transaction_too_old`, 1009 `future_version`,
   1020 `not_committed`, 1021 `commit_unknown_result`, 1025
@@ -112,6 +112,83 @@ end).
 - The default is `any`. A key is then any term, and the application has
   to know the order of the Erlang terms for its key ranges.
 
+## Futures
+
+An operation that needs an answer of another process sends its request and
+returns a future. `redwall:wait/1` returns the result of the future, or
+raises its error. An application starts several operations before it waits
+for the first one:
+
+```erlang
+redwall:transactional(Db, fun(Tx) ->
+    Futures = [redwall:get(Tx, Key) || Key <- Keys],
+    redwall:wait_for_all(Futures)
+end).
+```
+
+| Function | Result |
+|---|---|
+| `get/2`, `get_key/2`, `get_read_version/1` | The result, or a future |
+| `commit/1` | `ok` for a transaction without a mutation and without a watch, and a future otherwise |
+| `on_error/2` | A future that is ready after the backoff |
+| `get_range/3,4`, `get_range_startswith/2,3`, `select/4,5`, `get_mapped_range/4,5` | The list. With the option `{wait, false}`, the list or a future |
+| `watch/2,3` | The future of the watch. See [Watches](#watches) |
+
+- An operation returns its result, and not a future, if it needs no
+  answer: a read of a key that the transaction has written, and a read
+  from an ETS table on the node after the read version is known.
+  `wait/1` returns an argument that is not a future, so an application
+  calls `wait/1` for each result. Code without `wait/1` can work with a
+  StorageServer on the node, and fail without one.
+- The first operation that needs the read version asks the Proxy for it.
+  The operations that start before the answer share this request. When the
+  process receives the read version, it sends their reads together.
+- A read returns the keys as they were at the start of the read. It does
+  not return a later write of the transaction.
+- `get/2` adds its read conflict key at its start. Another read adds its
+  read conflicts when it has its result, because the conflicts depend on
+  the result. If the application does not wait for such a read, the
+  transaction can have no read conflict for it.
+- Only the process that started an operation can wait for its future. In
+  another process, `wait/1` raises `{not_owner, Pid}` until the future is
+  ready.
+- The process receives the answers when it calls a function for futures.
+  No other process works on the future. A read that needs another request,
+  for example at the next StorageServer, sends it in one of these calls.
+- After `reset/1`, `cancel/1` and the end of `transactional/2`, the
+  futures of the transaction have the error 1025. The end of the
+  transaction also removes the answers to the process that ends it.
+
+The time of a transaction with 100 reads of one key each, with a
+StorageServer on another Erlang node of the same computer. The median of 5
+measurements of 200 transactions, in 2 runs on 2026-12-24:
+
+| Reads | Before the futures | With futures |
+|---|---|---|
+| A wait for each read before the next one | 2,425 and 2,499 us | 2,524 and 2,645 us |
+| Every read started before the first wait | 2,386 and 2,468 us | 661 and 669 us |
+
+A future costs about 1 us for each read by message. With a StorageServer in
+the same node and `direct => false`, the 100 reads take 280 us instead of
+179 us with a wait for each read, and 300 us to 348 us instead of 180 us with
+every read started first.
+
+Differences from erlfdb:
+
+- With `{wait, false}`, the functions of erlfdb return a future for
+  `erlfdb:fold_range_wait/4`. redwall returns a future for `wait/1`.
+- The future of an operation sends no message `{Reference, ready}`. The
+  future of a watch sends it.
+- A commit without an answer, in a transaction with an idempotency id,
+  determines its result in the call that receives the end of the wait.
+  `is_ready/1` can wait in this case, and `{timeout, Ms}` does not limit
+  the time.
+- `wait_for_any/1,2` with futures of watches and of other operations
+  examines the watches every 10 ms.
+
+[src/redwall_future.erl](../src/redwall_future.erl) has the state of a
+future.
+
 ## Range options and key selectors
 
 `redwall:get_range/4` is `erlfdb:get_range/4`, and `redwall:get_key/2`
@@ -124,7 +201,7 @@ redwall:transactional(Db, fun(Tx) ->
     %% The 10 highest keys with the prefix, the highest key first.
     Rows = redwall:get_range(Tx, Begin, End, [{reverse, true}, {limit, 10}]),
     %% The last key with the prefix.
-    Last = redwall:get_key(Tx, redwall_key:last_less_than(End)),
+    Last = redwall:wait(redwall:get_key(Tx, redwall_key:last_less_than(End))),
     {Rows, Last}
 end).
 ```
@@ -134,6 +211,7 @@ end).
 | `{limit, N}` | The result has the first `N` keys. 0 is no limit |
 | `{reverse, true}` | The result has the highest key first, and a limit keeps the highest keys |
 | `{snapshot, true}` | The read adds no read conflict range |
+| `{wait, false}` | The result can be a future |
 
 | Key selector | Key |
 |---|---|
@@ -163,8 +241,7 @@ end).
   key at or above `<<255>>`. In FoundationDB these keys are the system
   keys.
 - Differences from erlfdb: the first argument is a transaction or a
-  snapshot, and the result is the list or the key. erlfdb also takes a
-  database, and can return a future.
+  snapshot. erlfdb also takes a database.
 - Recommendation: list keys for an application in Erlang, and binary
   keys of the tuple layer for an application that comes from erlfdb.
   `get_mapped_range/5` needs binary keys of the tuple layer.
@@ -207,9 +284,12 @@ ok = redwall:wait(Future)
 
 In the transaction:
 
-- `watch/2` reads the key as `get/2` does. The value of the watch is the
-  value at the read version, or the write of this transaction. The read
-  adds a read conflict key.
+- `watch/2` reads the key as `get/2` does, and does not wait for the
+  value. The value of the watch is the value at the read version, or the
+  write of this transaction. The read adds a read conflict key.
+- `commit/1` waits for the values of the watches before it sends the
+  commit. A set or a clear of the key of a watch waits for the value of
+  that watch. Both raise the error of a read that failed.
 - A later set or clear of the key in the same transaction with another
   value makes the future ready at once.
 - The watch starts when the transaction commits. The version of the
@@ -283,8 +363,6 @@ Differences from FoundationDB and erlfdb:
   each watch is ready.
 - A watch ends when the process that receives its message ends. A
   future of FoundationDB is cancelled when the application drops it.
-- A future of a read is the result itself, so `wait_for_any/1` waits
-  only for the futures of watches.
 
 ## Error tags
 
@@ -310,7 +388,7 @@ A transaction with an idempotency id is applied once. The design follows
 ```erlang
 Db = redwall:open(#{automatic_idempotency => true}),
 redwall:transactional(Db, fun(Tx) ->
-    N = redwall:get(Tx, counter),
+    N = redwall:wait(redwall:get(Tx, counter)),
     redwall:set(Tx, counter, N + 1)
 end).
 ```

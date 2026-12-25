@@ -116,11 +116,14 @@ mutate "$client" mapped_range_random src/redwall_storage_ets.erl \
 
 # X4. A range read returns a stored key that the transaction has cleared.
 mutate "$client" range_options_random src/redwall_tx.erl \
-    '     || {Key, Value, _Written} <- Rows,
-        not ets:member(Table, {w, Key}),
-        not is_cleared(Table, Key)' \
-    '     || {Key, Value, _Written} <- Rows,
-        not ets:member(Table, {w, Key})'
+    'gb_sets:is_element(Key, Written) orelse is_in_ranges(Key, Cleared).' \
+    'gb_sets:is_element(Key, Written).'
+
+# C4. A range read returns a write that the transaction made after the start
+# of the read.
+mutate "$client" futures_random src/redwall_tx.erl \
+    'Merged = merged_rows(Table, View, {incl, Begin}' \
+    'Merged = merged_rows(Table, view(Table, Begin, End), {incl, Begin}'
 
 echo "$count mutations, $survived not rejected."
 [ "$survived" -eq 0 ]

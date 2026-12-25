@@ -2587,7 +2587,7 @@ record_stats(Tab) ->
     bump(range_option_reads, case ets:lookup(Tab, range_option_reads) of [{range_option_reads, Optioned}] -> Optioned; [] -> 0 end),
     [
         bump(Counter, case ets:lookup(Tab, Counter) of [{Counter, Count}] -> Count; [] -> 0 end)
-     || Counter <- [own_mapped_reads, own_write_checks, on_errors]
+     || Counter <- [own_mapped_reads, overlapping_reads, own_write_checks, on_errors]
     ],
     %% The watches: the committed ones, the ready futures, the reads
     %% after a ready future, the futures with the error of a failed

@@ -344,7 +344,7 @@ manage(Db, Term, Work = #{ends := Ends, creates := Creates}) ->
                 {ok, #{
                     open => Open,
                     before => Before,
-                    read_version => redwall:get_read_version(Tx)
+                    read_version => redwall:wait(redwall:get_read_version(Tx))
                 }}
         end
     end).

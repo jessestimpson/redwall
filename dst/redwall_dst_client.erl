@@ -229,7 +229,7 @@ session_write(Tab, C, Mode, Id) ->
                     _ -> redwall_session:check(Tx, Id)
                 end,
             ok = redwall:set(Tx, redwall_session:key(Id, [C]), {session, C}),
-            ok = redwall:commit(Tx),
+            ok = redwall:wait(redwall:commit(Tx)),
             acked
         catch
             error:{session_ended, Id} -> ended;
@@ -328,7 +328,7 @@ audit(Tab, C, Final) ->
         Open = redwall_session:sessions(Tx),
         {Begin, End} = redwall_session:range(),
         Rows = redwall:wait(redwall:get_range(Tx, Begin, End)),
-        {Open, Rows, redwall:get_read_version(Tx)}
+        {Open, Rows, redwall:wait(redwall:get_read_version(Tx))}
     of
         {Open, Rows, Version} ->
             Ids = [Id || {Id, _Node} <- Open],
@@ -443,7 +443,7 @@ b_final_transaction(TabB, C) ->
         Db = redwall:open(#{cluster => b}),
         {Counter, Found} = redwall:transactional(Db, fun(Tx) -> increment(Tx, hd(keys()), {b, C}) end),
         _ = isolated(TabB, C, hd(keys()), Found),
-        Final = redwall:transactional(Db, fun(Tx) -> redwall:get(Tx, counter) end),
+        Final = redwall:transactional(Db, fun(Tx) -> redwall:wait(redwall:get(Tx, counter)) end),
         true = ets:insert(TabB, [{{b_ack, C}, Counter}, {b_final, Final}]),
         ok
     catch
@@ -452,13 +452,15 @@ b_final_transaction(TabB, C) ->
             b_final_transaction(TabB, C)
     end.
 
+%% The two reads start before the read version is known.
 increment(Tx, Key, Value) ->
+    Reads = [redwall:get(Tx, counter), redwall:get(Tx, Key)],
+    [Stored, Found] = redwall:wait_for_all(Reads),
     Counter =
-        case redwall:get(Tx, counter) of
+        case Stored of
             not_found -> 0;
             Number -> Number
         end,
-    Found = redwall:get(Tx, Key),
     ok = redwall:set(Tx, counter, Counter + 1),
     ok = redwall:set(Tx, Key, Value),
     {Counter, Found}.
@@ -818,11 +820,11 @@ watch(Tab, C, R) ->
     of
         {Value, Future} ->
             true = watcher(Tab, C, Future),
-            try redwall:commit(Tx) of
+            try redwall:wait(redwall:commit(Tx)) of
                 ok ->
                     Version =
                         case redwall:get_committed_version(Tx) of
-                            -1 -> redwall:get_read_version(Tx);
+                            -1 -> redwall:wait(redwall:get_read_version(Tx));
                             LSN -> LSN
                         end,
                     true = ets:insert(Tab, {{watch, C}, watch_row(Tab, Key, Value, Version, Act)}),
@@ -907,7 +909,7 @@ watch_create(Tx, Key, C, Act) ->
                 ok = redwall:set(Tx, Key, {watch, C}),
                 {watch, C};
             read ->
-                redwall:get(Tx, Key);
+                redwall:wait(redwall:get(Tx, Key));
             clear ->
                 ok = redwall:clear(Tx, Key),
                 not_found
@@ -950,8 +952,8 @@ watch_reread(_Db, _Key, 0) ->
 watch_reread(Db, Key, Tries) ->
     Tx = {redwall_transaction, Table} = redwall:create_transaction(Db),
     try
-        Seen = redwall:get(redwall:snapshot(Tx), Key),
-        {ok, Seen, redwall:get_read_version(Tx)}
+        Seen = redwall:wait(redwall:get(redwall:snapshot(Tx), Key)),
+        {ok, Seen, redwall:wait(redwall:get_read_version(Tx))}
     catch
         error:{redwall_error, _Code} ->
             ok = timer:sleep(50),
@@ -1027,10 +1029,10 @@ late_commit(Tab, C, Db, Failed, Fun) ->
     try
         {Result, Future} = Fun(Tx),
         try
-            ok = redwall:commit(Tx),
+            ok = redwall:wait(redwall:commit(Tx)),
             Version =
                 case redwall:get_committed_version(Tx) of
-                    -1 -> redwall:get_read_version(Tx);
+                    -1 -> redwall:wait(redwall:get_read_version(Tx));
                     LSN -> LSN
                 end,
             {done, {Result, Version, Future}}
@@ -1104,29 +1106,36 @@ read_keys(Tab, Db, Tx, Keys, Ranges, Space = {Kind, _Keys, _Bound}) ->
     Generation = lists:sum([G || [G] <- ets:match(Tab, {{storage, '_'}, '_', '$1', '_'})]),
     Down = {length([x || Storage <- storages(Tab), not is_process_alive(Storage)]), length(storages(Tab))},
     try
-        Single = [{canon(Key), found(redwall:wait(redwall:get(Tx, Key)))} || Key <- Keys],
+        %% 1 range in 4 is read with `get_mapped_range/4' only, with a
+        %% mapper that maps each key to itself. The transaction then has
+        %% the read conflict ranges of the mapped range read and no other
+        %% for the range, and the invariant `no_conflict' checks them.
+        Planned = [
+            {Range, Kind =:= packed andalso ets:update_counter(Tab, range_number, 1, {range_number, 0}) rem 4 =:= 0}
+         || Range <- Ranges
+        ],
+        %% 1 client in 2 waits for each read before it starts the next one.
+        %% Another client starts its reads, and then waits for them in the
+        %% reverse order.
+        Overlap = ets:update_counter(Tab, read_number, 1, {read_number, 0}) rem 2 =:= 0,
+        {Single, RangeRows} = start_reads(Tab, Tx, Keys, [Range || {Range, false} <- Planned], Overlap),
         InRanges = lists:append([
             begin
-                %% 1 range in 4 is read with `get_mapped_range/4' only,
-                %% with a mapper that maps each key to itself. The
-                %% transaction then has the read conflict ranges of the
-                %% mapped range read and no other for the range, and the
-                %% invariant `no_conflict' checks them.
                 Found =
-                    case Kind =:= packed andalso ets:update_counter(Tab, range_number, 1, {range_number, 0}) rem 4 of
-                        0 ->
+                    case OnlyMapped of
+                        true ->
                             _ = ets:update_counter(Tab, own_mapped_reads, 1, {own_mapped_reads, 0}),
                             Mapped = redwall:get_mapped_range(Tx, Begin, End, {<<"k">>, <<"{K[1]}">>}),
                             Rows = [Row || {Row, _Second, [Same]} <- Mapped, Same =:= Row],
                             _ = length(Rows) =:= length(Mapped) orelse ets:insert(Tab, {{mapped_differs, {own, Begin, End}}, #{range => Range, mapped => Mapped}}),
                             Rows;
-                        _ ->
-                            Rows = redwall:get_range(Tx, Begin, End),
+                        false ->
+                            {Range, Rows} = lists:keyfind(Range, 1, RangeRows),
                             ok = select(Tab, Tx, Range, Rows),
                             Rows
                     end,
-                ok = mapped_range(Tab, Db, redwall:get_read_version(Tx), Range, Found, Kind),
-                ok = range_options(Tab, Db, redwall:get_read_version(Tx), Range, Found, Kind),
+                ok = mapped_range(Tab, Db, redwall:wait(redwall:get_read_version(Tx)), Range, Found, Kind),
+                ok = range_options(Tab, Db, redwall:wait(redwall:get_read_version(Tx)), Range, Found, Kind),
                 %% The read returns no key outside the range, and the keys
                 %% are in their order.
                 InRange = keys_in(Range, Space),
@@ -1137,13 +1146,25 @@ read_keys(Tab, Db, Tx, Keys, Ranges, Space = {Kind, _Keys, _Bound}) ->
                 _ = Other > 0 andalso ets:update_counter(Tab, other_form_rows, Other, {other_form_rows, 0}),
                 [{canon(Key), found(proplists:get_value(canon(Key), Canonical, not_found))} || Key <- InRange]
             end
-         || Range = {Begin, End} <- Ranges
+         || {Range = {Begin, End}, OnlyMapped} <- Planned
         ]),
         {ok, Single ++ InRanges, Generation, Down}
     catch
         error:{redwall_error, 1007} -> {error, transaction_too_old};
         error:{redwall_error, Code} -> {error, Code}
     end.
+
+start_reads(_Tab, Tx, Keys, Ranges, false) ->
+    Single = [{canon(Key), found(redwall:wait(redwall:get(Tx, Key)))} || Key <- Keys],
+    {Single, [{Range, redwall:get_range(Tx, Begin, End)} || Range = {Begin, End} <- Ranges]};
+start_reads(Tab, Tx, Keys, Ranges, true) ->
+    KeyReads = [{Key, redwall:get(Tx, Key)} || Key <- Keys],
+    RangeReads = [{Range, redwall:get_range(Tx, Begin, End, [{wait, false}])} || Range = {Begin, End} <- Ranges],
+    Waiting = length([x || {_, {redwall_future, _, _}} <- KeyReads ++ RangeReads]),
+    _ = Waiting > 1 andalso ets:update_counter(Tab, overlapping_reads, Waiting, {overlapping_reads, 0}),
+    RangeRows = [{Range, redwall:wait(Read)} || {Range, Read} <- lists:reverse(RangeReads)],
+    Single = [{canon(Key), found(redwall:wait(Read))} || {Key, Read} <- lists:reverse(KeyReads)],
+    {lists:reverse(Single), RangeRows}.
 
 %% Evaluates two match specs on the range with `redwall:select/4', at the
 %% read version of the transaction. The first one returns every row, and
@@ -1274,8 +1295,8 @@ range_options(Tab, {redwall_database, Servers}, ReadVersion, {Begin, End}, Found
             redwall:get_range(Tx, Begin, End, [{reverse, true}]),
             redwall:get_range(Tx, Begin, End, [{limit, Limit}]),
             redwall:get_range(Tx, Begin, End, [{limit, Limit}, {reverse, true}]),
-            redwall:get_key(Tx, redwall_key:first_greater_or_equal(Begin)),
-            redwall:get_key(Tx, redwall_key:last_less_than(End))
+            redwall:wait(redwall:get_key(Tx, redwall_key:first_greater_or_equal(Begin))),
+            redwall:wait(redwall:get_key(Tx, redwall_key:last_less_than(End)))
         },
         _ = Read =:= Expected orelse ets:insert(Tab, {{range_options_differ, N}, #{range => {Begin, End}, limit => Limit, expected => Expected, read => Read}}),
         ok
@@ -1587,7 +1608,7 @@ history(Tab, C, Fields) ->
 %% virtual clock, and leaves a transaction without a read version and
 %% without a mutation. The client does not run the transaction again.
 after_error(Tab, Tx = {redwall_transaction, Table}, Code) ->
-    ok = redwall:on_error(Tx, Code),
+    ok = redwall:wait(redwall:on_error(Tx, Code)),
     _ = ets:update_counter(Tab, on_errors, 1, {on_errors, 0}),
     case redwall:is_read_only(Tx) andalso ets:lookup(Table, read_version) =:= [] of
         true -> true;
@@ -1646,8 +1667,8 @@ own_writes(Tab, C, Tx, ReadVersion, Writes, Clears, {Kind, Keys, Bound}) ->
                     not_read
             end,
         Got0 = #{
-            sets => [redwall:get(Snapshot, Key) || Key <- Writes],
-            clears => [redwall:get(Snapshot, Key) || Key <- Clears],
+            sets => [redwall:wait(redwall:get(Snapshot, Key)) || Key <- Writes],
+            clears => [redwall:wait(redwall:get(Snapshot, Key)) || Key <- Clears],
             range => redwall:get_range(Snapshot, Begin, End),
             select => redwall:select(Snapshot, Begin, End, All),
             limit => redwall:select(Snapshot, Begin, End, All, [{limit, 2}])
@@ -1666,8 +1687,8 @@ own_writes(Tab, C, Tx, ReadVersion, Writes, Clears, {Kind, Keys, Bound}) ->
                 mixed ->
                     {
                         Got0#{
-                            other_sets => [redwall:get(Snapshot, other_form(Key)) || Key <- Writes],
-                            other_clears => [redwall:get(Snapshot, other_form(Key)) || Key <- Clears]
+                            other_sets => [redwall:wait(redwall:get(Snapshot, other_form(Key))) || Key <- Writes],
+                            other_clears => [redwall:wait(redwall:get(Snapshot, other_form(Key))) || Key <- Clears]
                         },
                         Want0#{other_sets => maps:get(sets, Want0), other_clears => maps:get(clears, Want0)}
                     }

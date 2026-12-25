@@ -4,7 +4,7 @@
   other transaction arrives. The time does not change with the load.
 - A batch has no limit in bytes.
 - The client has a part of the functions of erlfdb. `get_range/4` has
-  the options `limit`, `reverse` and `snapshot`, and no fold and no
+  the options `limit`, `reverse`, `snapshot` and `wait`, and no fold and no
   iterator. A database with the kind `any` has no key selectors. A key
   selector in a database with the kind `binary` does not find a key at
   or above `<<255>>`. The client has no atomic operations, no
@@ -18,6 +18,9 @@
   client does not learn that an application has dropped a future.
 - Only the process that receives the message of a watch can wait for
   its future with `wait/1,2`.
+- Only the process that started an operation can wait for its future. A
+  future makes no progress while the process calls no function for
+  futures. See [Futures](client.md#futures).
 - A StorageServer does not learn the stop of a client with a watch. It
   removes the request of the watch after `watch_timeout_ms`.
 - The simulation with watches and a check that every watch becomes

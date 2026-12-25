@@ -224,6 +224,9 @@ the complete interface.
 - **Reads without a message.** With the storage engine `ets`, a client
   on the node of a StorageServer reads the ETS tables of the
   StorageServer in its own process.
+- **Futures.** A read, a commit and `on_error/2` return a future, as in
+  erlfdb. A transaction can start several reads before it waits for the
+  first one.
 - **Range reads.** `redwall:get_range/4` has the options `limit` and
   `reverse` of erlfdb, and `redwall:get_key/2` resolves a key selector.
   The StorageServer reads only the keys of the result.
@@ -308,12 +311,12 @@ Each module also has its design in its module documentation.
 
 | Level | What it checks | Command | Time |
 |---|---|---|---|
-| Unit tests | Each module, and clusters on one node, on two Erlang nodes and on four Erlang nodes. 165 tests | `make test` | 40 seconds |
+| Unit tests | Each module, and clusters on one node, on two Erlang nodes and on four Erlang nodes. 170 tests | `make test` | 40 seconds |
 | Mutations | The 6 unit tests with random inputs that VERIFIED.md names can fail. Each of 8 changes of the source makes one of these tests fail | `make mutations` | about 80 seconds |
 | Unit tests of `redwall_peace`, `redwall_ra` and `redwall_postgres` | The coordinated state in a peace cluster, on one node and on two Erlang nodes, with 11 tests. The coordinated state in a ra cluster, on one node and on three Erlang nodes, with 8 tests. The coordinated state in PostgreSQL, on one node and on three Erlang nodes, with 12 tests | `make coordinators` | 40 seconds |
 | Unit tests of `redwall_erlfdb` | The coordinated state in FoundationDB, on one node and on three Erlang nodes. 9 tests | `make coordinators-erlfdb` | 30 seconds |
 | Simulation | The whole system under the scheduler and the simulated network of [eta](https://github.com/jessestimpson/eta), with kills, partitions, and lost and delayed messages. 100 tests with about 3,230 seeds and 40 planted defects | `make dst` | about 10 minutes |
-| Strict serializability | The client histories of 400 simulation runs, with [Porcupine](https://github.com/anishathalye/porcupine), a checker that shares no code with redwall. 18 tests with 9 planted defects | `make porcupine` | 2 to 3 minutes |
+| Strict serializability | The client histories of 400 simulation runs, with [Porcupine](https://github.com/anishathalye/porcupine), a checker that shares no code with redwall. 18 tests with 9 planted defects | `make porcupine` | 7 minutes |
 | Trace validation | 220 simulation runs are behaviours of the TLA+ model of the logging protocol, the recovery, the read versions and the StorageServer, and 280 simulation runs with sessions are behaviours of the TLA+ model of the sessions, checked with TLC. 26 tests with 12 planted defects | `make trace` | 9 minutes |
 | Model checking | Four TLA+ models with TLC: the logging protocol, the recovery, the read versions and the StorageServer; the Resolver; the watch; and the sessions. 19 planted bugs | `make tlc` | about 10 minutes |
 | Model checking | The recovery with 3 epochs | `make tlc-long` | about 4 hours |

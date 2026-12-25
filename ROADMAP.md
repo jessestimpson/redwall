@@ -236,8 +236,9 @@ functions. The remaining parts, in the planned order:
       after the answer. The source of FoundationDB names this change in
       a comment of `watchValue`. A StorageServer of redwall learns the
       Known Committed Version only with the next record.
-- [ ] Futures for the reads, so that `wait_for_any/1` waits for a read
-      and for a watch. A future of a read is the result itself today.
+- [x] Futures for the reads, the commit and `on_error/2`, so that a
+      transaction has several requests in progress, and `wait_for_any/1`
+      waits for a read and for a watch.
 - [ ] Tenants, and the functions for locality and statistics.
 - [ ] `get_last_error/0`. erlfdb keeps the last error in the process
       dictionary, and an error that causes a retry is hidden by a later

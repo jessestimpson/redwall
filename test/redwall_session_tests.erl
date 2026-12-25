@@ -257,13 +257,13 @@ set(Db, Id) ->
     redwall:transactional(Db, fun(Tx) -> redwall_session:set(Tx, Id, [name, a], 1) end).
 
 get(Db, Id) ->
-    redwall:transactional(Db, fun(Tx) -> redwall:get(Tx, redwall_session:key(Id, [name, a])) end).
+    redwall:transactional(Db, fun(Tx) -> redwall:wait(redwall:get(Tx, redwall_session:key(Id, [name, a]))) end).
 
 %% The values of the two keys of the session `Id' and of the key outside
 %% its key range.
 values(Db, Id) ->
     redwall:transactional(Db, fun(Tx) ->
-        [redwall:get(Tx, Key) || Key <- [redwall_session:key(Id, [name, a]), redwall_session:key(Id, [pid, b]), [other]]]
+        [redwall:wait(redwall:get(Tx, Key)) || Key <- [redwall_session:key(Id, [name, a]), redwall_session:key(Id, [pid, b]), [other]]]
     end).
 
 %% The rows of the session `Id' whose suffix starts with `Prefix', each

@@ -48,10 +48,58 @@
 %%   below.</li>
 %% <li>A read of a transaction adds a read conflict key or a read conflict
 %%   range. A read of a snapshot (`snapshot/1') adds none.</li>
-%% <li>`get/2' returns a future, as in erlfdb. The future of redwall is
-%%   the result itself, and `wait/1' returns its argument. `wait/1' of
-%%   erlfdb also returns an argument that is not a future. Only a watch
-%%   has a future that is not the result. See "Watches".</li>
+%% <li>A read that waits for a process returns a future. See "Futures"
+%%   below.</li>
+%% </ul>
+%%
+%% == Futures ==
+%%
+%% An operation that needs an answer of another process sends its request,
+%% and returns a future. `wait/1' returns the result of the future, or
+%% raises its error. An application starts several operations before it
+%% waits for the first one, so that their requests are in progress at the
+%% same time:
+%%
+%% ```
+%% Futures = [redwall:get(Tx, Key) || Key <- Keys],
+%% Values = redwall:wait_for_all(Futures)
+%% '''
+%%
+%% These functions can return a future: `get/2', `get_key/2',
+%% `get_read_version/1', `commit/1' and `on_error/2'. `get_range/4',
+%% `select/5', `get_mapped_range/5' and `get_range_startswith/3' wait for
+%% their result, as in erlfdb, and can return a future with the option
+%% `{wait, false}'. `watch/2,3' always returns a future. See "Watches".
+%%
+%% <ul>
+%% <li>An operation returns its result, and not a future, if it needs no
+%%   answer: a read of a key that the transaction has written, a read
+%%   from an ETS table on this node after the read version is known, and
+%%   a commit without a mutation. `wait/1' returns an argument that is not
+%%   a future. An application must therefore call `wait/1' for each
+%%   result.</li>
+%% <li>The first operation that needs the read version asks the Proxy for
+%%   it. The operations that start before the answer use the same request.
+%%   Their reads are sent together when the process receives the read
+%%   version.</li>
+%% <li>A read returns the state of the keys at its start. It does not
+%%   return a later write of the transaction.</li>
+%% <li>`get/2' adds its read conflict key at its start. Another read adds
+%%   its read conflicts when it has its result, because the conflicts
+%%   depend on the result. A read whose result the application does not
+%%   ask for can add no read conflict.</li>
+%% <li>Only the process that started an operation can wait for its future.
+%%   In another process, `wait/1' raises `{not_owner, Pid}' until the
+%%   future is ready.</li>
+%% <li>The process receives the answers in `wait/1,2', `is_ready/1',
+%%   `block_until_ready/1', `wait_for_any/1,2' and `wait_for_all/1,2'. No
+%%   other process works on the future. A read that needs a second
+%%   request, for example at the next StorageServer, sends it in one of
+%%   these functions.</li>
+%% <li>After `reset/1', `cancel/1' and the end of `transactional/2', the
+%%   futures of the transaction have the error 1025. An answer that
+%%   arrives later does not stay in the mailbox of the process that ended
+%%   the transaction.</li>
 %% </ul>
 %%
 %% == Watches ==
@@ -66,11 +114,15 @@
 %% In the transaction:
 %%
 %% <ul>
-%% <li>`watch/2' reads the key as `get/2' does. The value of the watch is
-%%   the result: the value at the read version, or the write of this
-%%   transaction. The read adds a read conflict key.</li>
+%% <li>`watch/2' reads the key as `get/2' does, and does not wait for the
+%%   value. The value of the watch is the result: the value at the read
+%%   version, or the write of this transaction. The read adds a read
+%%   conflict key. `commit/1' waits for the value before it sends the
+%%   commit, and raises the error of a read that failed.</li>
 %% <li>A later set or clear of the key in the same transaction with
-%%   another value makes the future ready at once.</li>
+%%   another value makes the future ready at once. The set or the clear
+%%   waits for the value of the watch, if the value is not known, and
+%%   raises the error of a read that failed.</li>
 %% <li>The watch starts when the transaction commits. Its version is the
 %%   commit version, or the read version for a transaction without a
 %%   mutation. `transactional/2' commits a transaction with a watch also
@@ -316,6 +368,15 @@
 %% == Limitations ==
 %%
 %% <ul>
+%% <li>A read, a commit or `on_error/2' sends no message `{Reference,
+%%   ready}'. In erlfdb, each future sends this message. Only a watch of
+%%   redwall sends it.</li>
+%% <li>After a commit without an answer, a transaction with an idempotency
+%%   id determines the result inside the function that receives the end of
+%%   the wait. `is_ready/1' can therefore wait in this case, and
+%%   `{timeout, Ms}' does not limit the time.</li>
+%% <li>`wait_for_any/1,2' with futures of watches and of other operations
+%%   examines the futures of the watches every 10 ms.</li>
 %% <li>`get_mapped_range/5' has a part of the options of erlfdb. See the
 %%   documentation of the function.</li>
 %% <li>`get_range/4' has the options `limit', `reverse' and `snapshot'
@@ -353,7 +414,7 @@
 -export([get/2, get_range/3, get_range/4, get_key/2, select/4, select/5]).
 -export([set/3, clear/2, clear_range/3]).
 -export([get_mapped_range/4, get_mapped_range/5]).
--export([get_range_startswith/2, clear_range_startswith/2]).
+-export([get_range_startswith/2, get_range_startswith/3, clear_range_startswith/2]).
 -export([commit/1, reset/1, cancel/1, cancel/2, on_error/2, wait/1, wait/2, set_option/2]).
 -export([watch/2, watch/3, get_and_watch/2, set_and_watch/3, clear_and_watch/2, has_watches/1]).
 -export([is_ready/1, get_error/1, get/1, block_until_ready/1]).
@@ -364,8 +425,9 @@
 -export_type([database/0, transaction/0, snapshot/0, key/0, value/0, profile/0]).
 -export_type([mapper/0, mapped_kv/0, future/0]).
 
-%% The future of a watch. See "Watches" in the module documentation.
--type future() :: redwall_watch:future().
+%% The future of an operation or of a watch. See "Futures" and "Watches" in
+%% the module documentation.
+-type future() :: redwall_future:future() | redwall_watch:future().
 
 -type key() :: term().
 -type value() :: term().
@@ -420,6 +482,11 @@
 -define(IS_TX, {redwall_transaction, _}).
 -define(IS_SS, {redwall_snapshot, _}).
 -define(IS_FUTURE, {redwall_future, _, _}).
+-define(IS_TX_FUTURE, {redwall_future, _, {redwall_tx, _, _}}).
+
+%% The time between two examinations of the futures of watches in
+%% `wait_for_any/2' with futures of other operations.
+-define(MIXED_WAIT_MS, 10).
 
 %% DEFAULT_BACKOFF and DEFAULT_MAX_BACKOFF of `fdbclient/ClientKnobs.cpp',
 %% in milliseconds.
@@ -615,20 +682,22 @@ snapshot(?IS_SS = Snapshot) ->
     Snapshot.
 
 %% @equiv wait(Future, [])
--spec wait(future() | Result) -> ok | Result.
+-spec wait(future() | Result) -> Result | term().
 wait(Future) ->
     wait(Future, []).
 
-%% @doc Returns the result of a future. The future of a watch gives `ok'
-%% when it is ready, and raises its error. Another future of redwall is
-%% the result itself.
+%% @doc Returns the result of a future, or raises its error. The function
+%% returns another argument as it is.
 %%
-%% For the future of a watch that is not ready, the function waits for
-%% the message `{Reference, ready}'. The process `To' of the watch
-%% receives that message, so only that process can wait. The option
-%% `{timeout, Ms}' limits the wait, and the function then raises
-%% `{timeout, Future}', as erlfdb does.
--spec wait(future() | Result, [{timeout, timeout()} | term()]) -> ok | Result.
+%% The process that started an operation can wait for its future. For the
+%% future of a watch, the process `To' of the watch can wait: the function
+%% waits for the message `{Reference, ready}', and the result is `ok'. The
+%% option `{timeout, Ms}' limits the wait, and the function then raises
+%% `{timeout, Future}', as erlfdb does. The caller can wait for the future
+%% again.
+-spec wait(future() | Result, [{timeout, timeout()} | term()]) -> Result | term().
+wait(?IS_TX_FUTURE = Future, Options) ->
+    redwall_future:wait(Future, proplists:get_value(timeout, Options, infinity));
 wait(?IS_FUTURE = Future, Options) ->
     {redwall_future, MsgRef, _Watch} = Future,
     case is_ready(Future) of
@@ -658,6 +727,8 @@ flush(MsgRef) ->
 %% @doc Whether the future is ready: it has a result or an error, or it
 %% is cancelled.
 -spec is_ready(future() | term()) -> boolean().
+is_ready(?IS_TX_FUTURE = Future) ->
+    redwall_future:is_ready(Future);
 is_ready({redwall_future, _MsgRef, {_Pid, _Status, _Count}} = Future) ->
     redwall_watch:is_ready(Future);
 is_ready(_Result) ->
@@ -667,14 +738,19 @@ is_ready(_Result) ->
 %% `{redwall_error, Code}' for a future with an error. A future that is not
 %% ready gives `{redwall_error, 2015}', `future_not_set'.
 -spec get_error(future() | term()) -> ok | {redwall_error, integer()}.
+get_error(?IS_TX_FUTURE = Future) ->
+    redwall_future:get_error(Future);
 get_error({redwall_future, _MsgRef, {_Pid, _Status, _Count}} = Future) ->
     redwall_watch:get_error(Future);
 get_error(_Result) ->
     ok.
 
 %% @doc Returns the result of a ready future: `ok' for the future of a
-%% watch. The function raises the error of the future.
--spec get(future() | Result) -> ok | Result.
+%% watch. The function raises the error of the future, and 2015 for a
+%% future that is not ready.
+-spec get(future() | Result) -> Result | term().
+get(?IS_TX_FUTURE = Future) ->
+    redwall_future:get(Future);
 get(?IS_FUTURE = Future) ->
     case get_error(Future) of
         ok ->
@@ -688,6 +764,14 @@ get(Result) ->
 %% @doc Waits until the future is ready. See `wait/2' for the process
 %% that can wait.
 -spec block_until_ready(future() | term()) -> ok.
+block_until_ready(?IS_TX_FUTURE = Future) ->
+    case is_ready(Future) of
+        true ->
+            ok;
+        false ->
+            _ = wait_for_any([Future]),
+            ok
+    end;
 block_until_ready(?IS_FUTURE = Future) ->
     {redwall_future, MsgRef, _Watch} = Future,
     case is_ready(Future) of
@@ -703,37 +787,52 @@ block_until_ready(_Result) ->
     ok.
 
 %% @equiv wait_for_any(Futures, [])
--spec wait_for_any([future()]) -> future().
+-spec wait_for_any([future() | term()]) -> future() | term().
 wait_for_any(Futures) ->
     wait_for_any(Futures, []).
 
 %% @doc Waits until one future of the list is ready, and returns that
-%% future. The option `{timeout, Ms}' limits the wait.
--spec wait_for_any([future()], [{timeout, timeout()} | term()]) -> future().
+%% future. An element that is not a future is ready. The option
+%% `{timeout, Ms}' limits the wait.
+-spec wait_for_any([future() | term()], [{timeout, timeout()} | term()]) -> future() | term().
 wait_for_any(Futures, Options) ->
+    Timeout = proplists:get_value(timeout, Options, infinity),
+    wait_for_any_until(Futures, redwall_future:deadline(Timeout)).
+
+wait_for_any_until(Futures, Deadline) ->
+    Operations = [Future || ?IS_TX_FUTURE = Future <- Futures],
+    Left = redwall_future:left(Deadline),
     case [Future || Future <- Futures, is_ready(Future)] of
         [Ready | _] ->
             Ready;
+        [] when Operations =:= [] ->
+            wait_for_any_message(Futures, Deadline);
+        [] when Left =:= 0 ->
+            error({timeout, Futures});
+        [] when length(Operations) =:= length(Futures) ->
+            ok = redwall_future:wait_any(Operations, Left),
+            wait_for_any_until(Futures, Deadline);
         [] ->
-            wait_for_any_message(Futures, Options)
+            ok = redwall_future:wait_any(Operations, min(Left, ?MIXED_WAIT_MS)),
+            wait_for_any_until(Futures, Deadline)
     end.
 
 %% A selective receive for the references of the futures.
-wait_for_any_message(Futures, Options) ->
+wait_for_any_message(Futures, Deadline) ->
     Refs = [MsgRef || {redwall_future, MsgRef, _Watch} <- Futures],
     receive
         {MsgRef, ready} when is_reference(MsgRef), Refs =/= [] ->
-            future_of_message(MsgRef, Futures, Options)
-    after proplists:get_value(timeout, Options, infinity) ->
+            future_of_message(MsgRef, Futures, Deadline)
+    after redwall_future:left(Deadline) ->
         error({timeout, Futures})
     end.
 
 %% The message of another future goes to the end of the mailbox.
-future_of_message(MsgRef, Futures, Options) ->
+future_of_message(MsgRef, Futures, Deadline) ->
     case lists:keyfind(MsgRef, 2, Futures) of
         false ->
             self() ! {MsgRef, ready},
-            wait_for_any(Futures, Options);
+            wait_for_any_until(Futures, Deadline);
         Future ->
             Future
     end.
@@ -743,7 +842,8 @@ future_of_message(MsgRef, Futures, Options) ->
 wait_for_all(Futures) ->
     wait_for_all(Futures, []).
 
-%% @doc Returns the result of each future, in the order of the list.
+%% @doc Returns the result of each future, in the order of the list. The
+%% option `{timeout, Ms}' limits the wait for each future, as in erlfdb.
 -spec wait_for_all([future() | term()], [{timeout, timeout()} | term()]) -> [term()].
 wait_for_all(Futures, Options) ->
     [wait(Future, Options) || Future <- Futures].
@@ -780,8 +880,9 @@ watch(?IS_TX = Tx, Key, Options) when is_list(Options) ->
 -spec get_and_watch(database(), key()) -> {value() | not_found, future()}.
 get_and_watch(?IS_DB = Db, Key) ->
     transactional(Db, fun(Tx) ->
-        Value = wait(get(Tx, Key)),
-        {Value, watch(Tx, Key)}
+        Value = get(Tx, Key),
+        Watch = watch(Tx, Key),
+        {wait(Value), Watch}
     end).
 
 %% @doc Sets `Key' and creates a watch on it, in one transaction. The
@@ -808,11 +909,14 @@ clear_and_watch(?IS_DB = Db, Key) ->
 has_watches(TxOrSnapshot) ->
     redwall_tx:has_watches(TxOrSnapshot).
 
-%% @doc Cancels the future of a watch. The watch ends, and `wait/1' of the
-%% future raises 1101, `operation_cancelled'. With `{flush, true}', the
+%% @doc Cancels a future. The watch or the wait of the operation ends, and
+%% `wait/1' of the future raises 1101, `operation_cancelled'. A commit
+%% whose future is cancelled can be applied. With `{flush, true}', the
 %% function removes the message of the future from the mailbox of the
 %% caller.
 -spec cancel(future(), [{flush, boolean()}]) -> ok.
+cancel(?IS_TX_FUTURE = Future, _Options) ->
+    redwall_future:cancel(Future);
 cancel({redwall_future, MsgRef, {_Pid, _Status, _Count}} = Future, Options) ->
     ok = redwall_watch:cancel(Future),
     case proplists:get_value(flush, Options, false) of
@@ -822,13 +926,14 @@ cancel({redwall_future, MsgRef, {_Pid, _Status, _Count}} = Future, Options) ->
             ok
     end.
 
-%% @doc Reads the value of `Key'. The result is the value or `not_found'.
--spec get(transaction() | snapshot(), key()) -> value() | not_found.
+%% @doc Reads the value of `Key'. The result is the value, `not_found', or
+%% a future with one of them. See "Futures" in the module documentation.
+-spec get(transaction() | snapshot(), key()) -> value() | not_found | future().
 get(TxOrSnapshot, Key) ->
     redwall_tx:get(TxOrSnapshot, Key).
 
 %% @equiv get_range(TxOrSnapshot, Begin, End, [])
--spec get_range(transaction() | snapshot(), key(), key()) -> [{key(), value()}].
+-spec get_range(transaction() | snapshot(), key(), key()) -> [{key(), value()}] | future().
 get_range(TxOrSnapshot, Begin, End) ->
     get_range(TxOrSnapshot, Begin, End, []).
 
@@ -844,6 +949,8 @@ get_range(TxOrSnapshot, Begin, End) ->
 %%   limit keeps the highest keys. An integer other than 0 has the same
 %%   meaning, as in erlfdb.</li>
 %% <li>`{snapshot, true}': the read adds no read conflict range.</li>
+%% <li>`{wait, false}': the result can be a future with the list. The
+%%   default is `true'.</li>
 %% <li>The function ignores the other options of erlfdb, for example
 %%   `target_bytes' and `streaming_mode'.</li>
 %% </ul>
@@ -866,25 +973,27 @@ get_range(TxOrSnapshot, Begin, End) ->
 %% </ul>
 %%
 %% Differences from erlfdb: the first argument is a transaction or a
-%% snapshot, and not a database. The result is the list. erlfdb can return
-%% a future with the option `wait'.
+%% snapshot, and not a database. With `{wait, false}', erlfdb returns a
+%% future for `erlfdb:fold_range_wait/4', and redwall returns a future for
+%% `wait/1'.
 -spec get_range(
     transaction() | snapshot(),
     key() | redwall_key:selector(),
     key() | redwall_key:selector(),
     [{atom(), term()}]
-) -> [{key(), value()}].
+) -> [{key(), value()}] | future().
 get_range(TxOrSnapshot, Begin, End, Options) when is_list(Options) ->
     redwall_tx:get_range(TxOrSnapshot, Begin, End, Options).
 
-%% @doc Returns the key of a key selector. The function is
+%% @doc Returns the key of a key selector, or a future with the key. The
+%% function is
 %% `erlfdb:get_key/2'. See "Key selectors" in {@link redwall_key} for the
 %% forms of a key selector.
 %%
 %% ```
 %% %% The last key of the keys with the prefix [users].
 %% {_Begin, End} = redwall_key:range([users]),
-%% Last = redwall:get_key(Tx, redwall_key:last_less_than(End))
+%% Last = redwall:wait(redwall:get_key(Tx, redwall_key:last_less_than(End)))
 %% '''
 %%
 %% <ul>
@@ -904,10 +1013,7 @@ get_range(TxOrSnapshot, Begin, End, Options) when is_list(Options) ->
 %%   result. The read does not depend on the number of keys of the
 %%   database.</li>
 %% </ul>
-%%
-%% Difference from erlfdb: the result is the key. erlfdb returns a
-%% future.
--spec get_key(transaction() | snapshot(), redwall_key:selector()) -> key().
+-spec get_key(transaction() | snapshot(), redwall_key:selector()) -> key() | future().
 get_key(TxOrSnapshot, Selector) ->
     redwall_tx:get_key(TxOrSnapshot, Selector).
 
@@ -917,10 +1023,18 @@ get_key(TxOrSnapshot, Selector) ->
 %% of `Prefix'. With a binary, the keys are the binaries that start with
 %% the bytes of `Prefix', as in `erlfdb:get_range_startswith/2'. See
 %% {@link redwall_key}.
--spec get_range_startswith(transaction() | snapshot(), list() | binary()) -> [{key(), value()}].
+-spec get_range_startswith(transaction() | snapshot(), list() | binary()) ->
+    [{key(), value()}] | future().
 get_range_startswith(TxOrSnapshot, Prefix) ->
+    get_range_startswith(TxOrSnapshot, Prefix, []).
+
+%% @doc Reads as `get_range_startswith/2' does, with the options of
+%% `get_range/4'.
+-spec get_range_startswith(transaction() | snapshot(), list() | binary(), [{atom(), term()}]) ->
+    [{key(), value()}] | future().
+get_range_startswith(TxOrSnapshot, Prefix, Options) ->
     {Begin, End} = redwall_key:range(Prefix),
-    get_range(TxOrSnapshot, Begin, End).
+    get_range(TxOrSnapshot, Begin, End, Options).
 
 %% @doc Clears the keys with the prefix `Prefix', which is a list or a
 %% binary.
@@ -930,7 +1044,7 @@ clear_range_startswith(Tx, Prefix) ->
     clear_range(Tx, Begin, End).
 
 %% @equiv select(TxOrSnapshot, Begin, End, MatchSpec, [])
--spec select(transaction() | snapshot(), key(), key(), ets:match_spec()) -> [term()].
+-spec select(transaction() | snapshot(), key(), key(), ets:match_spec()) -> [term()] | future().
 select(TxOrSnapshot, Begin, End, MatchSpec) ->
     select(TxOrSnapshot, Begin, End, MatchSpec, []).
 
@@ -950,7 +1064,8 @@ select(TxOrSnapshot, Begin, End, MatchSpec) ->
 %% <li>The function sees the sets and the clears of this transaction.</li>
 %% <li>`Options' is a list. `{limit, N}' returns the first `N' results. To
 %%   continue, a caller starts the next call at the last key, and
-%%   excludes that key with a guard of the match spec.</li>
+%%   excludes that key with a guard of the match spec. With `{wait,
+%%   false}', the result can be a future with the list.</li>
 %% <li>A match spec that ETS does not accept raises `badarg'.</li>
 %% </ul>
 %%
@@ -958,13 +1073,15 @@ select(TxOrSnapshot, Begin, End, MatchSpec) ->
 %% whose handle has the feature `select' supports it. This part is not in
 %% the paper.
 -spec select(
-    transaction() | snapshot(), key(), key(), ets:match_spec(), [{limit, pos_integer()}]
-) -> [term()].
+    transaction() | snapshot(), key(), key(), ets:match_spec(), [
+        {limit, pos_integer()} | {wait, boolean()}
+    ]
+) -> [term()] | future().
 select(TxOrSnapshot, Begin, End, MatchSpec, Options) when is_list(Options) ->
     redwall_tx:select(TxOrSnapshot, Begin, End, MatchSpec, Options).
 
 %% @equiv get_mapped_range(Tx, Begin, End, Mapper, [])
--spec get_mapped_range(transaction(), key(), key(), mapper()) -> [mapped_kv()].
+-spec get_mapped_range(transaction(), key(), key(), mapper()) -> [mapped_kv()] | future().
 get_mapped_range(Tx, Begin, End, Mapper) ->
     get_mapped_range(Tx, Begin, End, Mapper, []).
 
@@ -1005,7 +1122,8 @@ get_mapped_range(Tx, Begin, End, Mapper) ->
 %% <li>`Options' is a list. `{limit, N}' returns the first `N' keys of the
 %%   range, and 0 is no limit. To continue, a caller starts the next call
 %%   after the key of the last element. `{snapshot, true}' raises 2108,
-%%   and `{reverse, true}' raises `{unsupported, reverse}'. The function
+%%   and `{reverse, true}' raises `{unsupported, reverse}'. With `{wait,
+%%   false}', the result can be a future with the list. The function
 %%   ignores the other options of erlfdb.</li>
 %% <li>The transaction gets a read conflict range for the range, and one
 %%   for each second read. With a limit that the result reaches, the
@@ -1035,12 +1153,13 @@ get_mapped_range(Tx, Begin, End, Mapper) ->
 %% <li>`Begin' and `End' are keys. erlfdb also takes key selectors.</li>
 %% <li>The first argument is a transaction. erlfdb also takes a
 %%   database.</li>
-%% <li>The result is the list. erlfdb can return a future or an iterator
-%%   with the option `wait'.</li>
+%% <li>With `{wait, false}', erlfdb returns a future for
+%%   `erlfdb:fold_range_wait/4', and redwall returns a future for
+%%   `wait/1'.</li>
 %% </ul>
 -spec get_mapped_range(transaction(), key(), key(), mapper(), [
     {limit, non_neg_integer()} | {atom(), term()}
-]) -> [mapped_kv()].
+]) -> [mapped_kv()] | future().
 get_mapped_range(?IS_SS, _Begin, _End, _Mapper, _Options) ->
     error({redwall_error, ?UNSUPPORTED_OPERATION});
 get_mapped_range(?IS_TX = Tx, Begin, End, Mapper, Options) when is_list(Options) ->
@@ -1060,13 +1179,16 @@ clear_range(?IS_TX = Tx, Begin, End) ->
     redwall_tx:clear_range(Tx, Begin, End).
 
 %% @doc Commits the transaction. A transaction without a mutation sends no
-%% message, and its committed version is -1, as in FoundationDB.
+%% message, and its committed version is -1, as in FoundationDB. The
+%% function sends the commit, and returns a future with the result `ok'.
+%% The transaction has no commit version before `wait/1' of that future
+%% returns.
 %%
 %% After the commit, the watches of the transaction start with the commit
 %% version, or with the read version for a transaction without a
 %% mutation. After a failed commit, the future of each watch has the error
 %% of the commit.
--spec commit(transaction()) -> ok.
+-spec commit(transaction()) -> ok | future().
 commit(?IS_TX = Tx) ->
     redwall_tx:commit(Tx).
 
@@ -1086,12 +1208,13 @@ cancel(?IS_TX = Tx) ->
     redwall_tx:cancel(Tx).
 
 %% @doc Handles the error of an operation of the transaction. See "Errors"
-%% in the module documentation.
--spec on_error(transaction(), integer() | {redwall_error, integer()}) -> ok.
+%% in the module documentation. The function resets the transaction, and
+%% returns a future that is ready after the backoff.
+-spec on_error(transaction(), integer() | {redwall_error, integer()}) -> ok | future().
 on_error(Tx, Error) ->
     redwall_tx:on_error(Tx, Error).
 
--spec get_read_version(transaction() | snapshot()) -> version().
+-spec get_read_version(transaction() | snapshot()) -> version() | future().
 get_read_version(TxOrSnapshot) ->
     redwall_tx:get_read_version(TxOrSnapshot).
 

@@ -268,7 +268,7 @@ three_nodes() ->
         {ok, _, {_, NewLeaderNode}} = ra:members([{redwall_ra_c, Node} || {Node, _} <- Rest]),
         ?assert(lists:keymember(NewLeaderNode, 1, Rest)),
         ok = await(fun() -> set(Peer2, b, 2) =:= ok end, 100),
-        ?assertEqual({1, 2}, peer:call(Peer1, redwall, transactional, [peer:call(Peer1, redwall, open, []), fun(Tx) -> {redwall:get(Tx, a), redwall:get(Tx, b)} end])),
+        ?assertEqual({1, 2}, peer:call(Peer1, redwall, transactional, [peer:call(Peer1, redwall, open, []), fun(Tx) -> {redwall:wait(redwall:get(Tx, a)), redwall:wait(redwall:get(Tx, b))} end])),
         %% The stop of a node with a LogServer ends the epoch, so the
         %% coordinated state has changed on the two nodes.
         {ok, #{count := After}} = redwall_cstate:read(C),

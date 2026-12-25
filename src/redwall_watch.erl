@@ -1,7 +1,7 @@
 %% @private
 %% @doc The watch of a key, and the future of the watch.
 %%
-%% `create/5' counts the watch in the counter of the watches of the
+%% `create/4' counts the watch in the counter of the watches of the
 %% database, and starts one process for the watch. The process waits for
 %% the commit of the transaction that created the watch. After the commit,
 %% the process follows the watch at the StorageServers until the value of
@@ -16,7 +16,7 @@
 
 -include("redwall_eta.hrl").
 
--export([create/5, fire/2, fail/3, follow/3]).
+-export([create/4, fire/2, fail/3, follow/4]).
 -export([is_ready/1, get_error/1, cancel/1]).
 
 -export_type([future/0, read_result/0]).
@@ -44,8 +44,8 @@
     %% The options of the database.
     servers :: map(),
     key :: redwall:key(),
-    %% The value that the transaction read.
-    value :: read_result()
+    %% The value that the transaction read. `follow/4' gives the value.
+    value :: read_result() | undefined
 }).
 
 -define(NOT_READY, 0).
@@ -68,12 +68,11 @@
 -define(OPERATION_CANCELLED, 1101).
 -define(FUTURE_NOT_SET, 2015).
 
-%% @doc Creates a watch on `Key' with the value `Value', and returns its
-%% future. `Receiver' receives the message of the future. `Owner' is the
+%% @doc Creates a watch on `Key', and returns its future. `Receiver' receives the message of the future. `Owner' is the
 %% process that created the transaction of the watch. The function raises
 %% 1032, `too_many_watches', above the limit of the database.
--spec create(pid(), pid(), map(), redwall:key(), read_result()) -> future().
-create(Receiver, Owner, Servers, Key, Value) ->
+-spec create(pid(), pid(), map(), redwall:key()) -> future().
+create(Receiver, Owner, Servers, Key) ->
     Count = maps:get(watch_count, Servers, undefined),
     ok = count_watch(Count, maps:get(max_watches, Servers, ?MAX_WATCHES)),
     MsgRef = make_ref(),
@@ -84,8 +83,7 @@ create(Receiver, Owner, Servers, Key, Value) ->
         status = Status,
         count = Count,
         servers = Servers,
-        key = Key,
-        value = Value
+        key = Key
     },
     Pid = spawn(fun() -> run(Watch, Owner) end),
     {redwall_future, MsgRef, {Pid, Status, Count}}.
@@ -114,11 +112,12 @@ fail(Pid, MsgRef, Code) ->
     Pid ! {redwall_watch, MsgRef, {error, Code}},
     ok.
 
-%% @doc Starts the watch at the StorageServers with the version `Version'.
+%% @doc Starts the watch at the StorageServers with the value `Value' and
+%% the version `Version'.
 %% The transaction of the watch is committed.
--spec follow(pid(), reference(), redwall_cstate:version()) -> ok.
-follow(Pid, MsgRef, Version) ->
-    Pid ! {redwall_watch, MsgRef, {start, Version}},
+-spec follow(pid(), reference(), read_result(), redwall_cstate:version()) -> ok.
+follow(Pid, MsgRef, Value, Version) ->
+    Pid ! {redwall_watch, MsgRef, {start, Value, Version}},
     ok.
 
 -spec is_ready(future()) -> boolean().
@@ -171,9 +170,9 @@ wait_for_commit(Watch = #watch{ref = MsgRef, receiver_monitor = ReceiverMonitor}
             finish(Watch, ?READY);
         {redwall_watch, MsgRef, {error, Code}} ->
             finish(Watch, Code);
-        {redwall_watch, MsgRef, {start, Version}} ->
+        {redwall_watch, MsgRef, {start, Value, Version}} ->
             true = demonitor(OwnerMonitor, [flush]),
-            send_to_storage(Watch, Version, erlang:phash2(Version));
+            send_to_storage(Watch#watch{value = Value}, Version, erlang:phash2(Version));
         {'DOWN', ReceiverMonitor, process, _Pid, _Reason} ->
             finish(Watch, ?CANCELLED);
         {'DOWN', OwnerMonitor, process, _Pid, _Reason} ->

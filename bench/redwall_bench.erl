@@ -477,20 +477,20 @@ client(Parent, Op, {Db, Histogram}, Measure, End) ->
             read ->
                 %% One read version for every read of the client.
                 Tx = redwall:create_transaction(Db),
-                _ = redwall:get_read_version(Tx),
+                _ = redwall:wait(redwall:get_read_version(Tx)),
                 Tx;
             Scan when Scan =:= select; Scan =:= filter ->
                 %% One read version for every scan of the client. A
                 %% snapshot keeps no read conflict range.
                 Tx = redwall:create_transaction(Db),
-                _ = redwall:get_read_version(Tx),
+                _ = redwall:wait(redwall:get_read_version(Tx)),
                 redwall:snapshot(Tx);
             Join when Join =:= mapped; Join =:= join ->
                 %% One read version for every read of the client. Each
                 %% operation has a transaction of its own, because a
                 %% mapped range read is not allowed in a snapshot, and
                 %% adds read conflict ranges to its transaction.
-                {Db, redwall:transactional(Db, fun(Tx) -> redwall:get_read_version(Tx) end)};
+                {Db, redwall:transactional(Db, fun(Tx) -> redwall:wait(redwall:get_read_version(Tx)) end)};
             _ ->
                 Db
         end,

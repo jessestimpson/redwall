@@ -34,7 +34,12 @@ client_test_() ->
         fun(Db) -> {timeout, 30, fun() -> equal_keys(Db) end} end,
         fun(Db) -> {timeout, 60, fun() -> watches(Db) end} end,
         fun(Db) -> {timeout, 60, fun() -> watch_in_transaction(Db) end} end,
-        fun(Db) -> {timeout, 60, fun() -> watch_futures(Db) end} end
+        fun(Db) -> {timeout, 60, fun() -> watch_futures(Db) end} end,
+        fun(Db) -> {timeout, 30, fun() -> futures(Db) end} end,
+        fun(Db) -> {timeout, 30, fun() -> futures_after_the_end(Db) end} end,
+        fun(Db) -> {timeout, 30, fun() -> futures_next_storage(Db) end} end,
+        fun(Db) -> {timeout, 30, fun() -> futures_of_a_watch(Db) end} end,
+        fun(Db) -> {timeout, 60, fun() -> futures_random(Db) end} end
     ]}.
 
 setup() ->
@@ -169,7 +174,7 @@ select_random(Db = {redwall_database, Servers}) ->
                     _ -> redwall:set(Tx, K1, Value)
                 end
             end),
-            Newest = redwall:transactional(Db, fun(Tx) -> redwall:get_read_version(Tx) end),
+            Newest = redwall:transactional(Db, fun(Tx) -> redwall:wait(redwall:get_read_version(Tx)) end),
             Results = [Check(D, V) || D <- [Db, Message], V <- [newest, max(1, Newest - Back)]],
             {Rand2, Count + length([ok || ok <- Results])}
         end,
@@ -202,7 +207,7 @@ basics(Db) ->
     %% the LSN 1, and the two commits above have the LSNs 2 and 3.
     Tx = redwall:create_transaction(Db),
     ?assert(redwall:is_read_only(Tx)),
-    ?assertEqual(3, redwall:get_read_version(Tx)),
+    ?assertEqual(3, redwall:wait(redwall:get_read_version(Tx))),
     ok = redwall:set(Tx, d, 4),
     ?assertNot(redwall:is_read_only(Tx)),
     ok = redwall:wait(redwall:commit(Tx)),
@@ -211,7 +216,7 @@ basics(Db) ->
     %% A transaction without a mutation sends no commit.
     Tx2 = redwall:create_transaction(Db),
     ?assertEqual(4, redwall:wait(redwall:get(Tx2, d))),
-    ok = redwall:commit(Tx2),
+    ok = redwall:wait(redwall:commit(Tx2)),
     ?assertEqual(-1, redwall:get_committed_version(Tx2)).
 
 %% A read returns the writes of the same transaction, and a range read
@@ -222,16 +227,16 @@ own_writes(Db) ->
         ok = redwall:set(Tx, b, mine),
         ok = redwall:clear(Tx, c),
         ok = redwall:set(Tx, bb, new),
-        ?assertEqual(mine, redwall:get(Tx, b)),
-        ?assertEqual(not_found, redwall:get(Tx, c)),
-        ?assertEqual(new, redwall:get(Tx, bb)),
+        ?assertEqual(mine, redwall:wait(redwall:get(Tx, b))),
+        ?assertEqual(not_found, redwall:wait(redwall:get(Tx, c))),
+        ?assertEqual(new, redwall:wait(redwall:get(Tx, bb))),
         ?assertEqual([{a, stored}, {b, mine}, {bb, new}, {d, stored}, {e, stored}], redwall:get_range(Tx, a, z)),
         %% A clear of a range, and a set of a key of the range after it.
         ok = redwall:clear_range(Tx, b, e),
-        ?assertEqual(not_found, redwall:get(Tx, b)),
-        ?assertEqual(not_found, redwall:get(Tx, d)),
+        ?assertEqual(not_found, redwall:wait(redwall:get(Tx, b))),
+        ?assertEqual(not_found, redwall:wait(redwall:get(Tx, d))),
         ok = redwall:set(Tx, d, again),
-        ?assertEqual(again, redwall:get(Tx, d)),
+        ?assertEqual(again, redwall:wait(redwall:get(Tx, d))),
         ?assertEqual([{a, stored}, {d, again}, {e, stored}], redwall:get_range(Tx, a, z))
     end),
     ?assertEqual(
@@ -245,20 +250,20 @@ conflict(Db) ->
     ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, x, 0) end),
     Tx1 = redwall:create_transaction(Db),
     Tx2 = redwall:create_transaction(Db),
-    0 = redwall:get(Tx1, x),
-    0 = redwall:get(Tx2, x),
+    0 = redwall:wait(redwall:get(Tx1, x)),
+    0 = redwall:wait(redwall:get(Tx2, x)),
     ok = redwall:set(Tx1, x, 1),
     ok = redwall:set(Tx2, x, 2),
-    ok = redwall:commit(Tx1),
-    ?assertError({redwall_error, 1020}, redwall:commit(Tx2)),
+    ok = redwall:wait(redwall:commit(Tx1)),
+    ?assertError({redwall_error, 1020}, redwall:wait(redwall:commit(Tx2))),
     %% A transaction that wrote without a read has no conflict.
     Tx3 = redwall:create_transaction(Db),
     Tx4 = redwall:create_transaction(Db),
     ok = redwall:set(Tx3, x, 3),
     ok = redwall:set(Tx4, x, 4),
-    ok = redwall:commit(Tx3),
-    ok = redwall:commit(Tx4),
-    ?assertEqual(4, redwall:transactional(Db, fun(Tx) -> redwall:get(Tx, x) end)).
+    ok = redwall:wait(redwall:commit(Tx3)),
+    ok = redwall:wait(redwall:commit(Tx4)),
+    ?assertEqual(4, redwall:transactional(Db, fun(Tx) -> redwall:wait(redwall:get(Tx, x)) end)).
 
 %% A transaction reads a range without the key `m'. Another transaction
 %% writes `m'. The first transaction has a conflict.
@@ -267,35 +272,35 @@ range_conflict(Db) ->
     ?assertEqual([], redwall:get_range(Tx1, a, z)),
     ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, m, 1) end),
     ok = redwall:set(Tx1, other, 1),
-    ?assertError({redwall_error, 1020}, redwall:commit(Tx1)),
+    ?assertError({redwall_error, 1020}, redwall:wait(redwall:commit(Tx1))),
     %% A clear of a range is a conflict for a reader of a key of the range.
     Tx2 = redwall:create_transaction(Db),
-    1 = redwall:get(Tx2, m),
+    1 = redwall:wait(redwall:get(Tx2, m)),
     ok = redwall:transactional(Db, fun(Tx) -> redwall:clear_range(Tx, a, z) end),
     ok = redwall:set(Tx2, other, 2),
-    ?assertError({redwall_error, 1020}, redwall:commit(Tx2)),
+    ?assertError({redwall_error, 1020}, redwall:wait(redwall:commit(Tx2))),
     %% A read conflict key that the transaction adds without a read.
     Tx3 = redwall:create_transaction(Db),
-    _ = redwall:get_read_version(Tx3),
+    _ = redwall:wait(redwall:get_read_version(Tx3)),
     ok = redwall:add_read_conflict_key(Tx3, k),
     ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, k, 1) end),
     ok = redwall:set(Tx3, other, 3),
-    ?assertError({redwall_error, 1020}, redwall:commit(Tx3)).
+    ?assertError({redwall_error, 1020}, redwall:wait(redwall:commit(Tx3))).
 
 %% A read of a snapshot adds no read conflict key.
 snapshot(Db) ->
     ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, x, 0) end),
     Tx1 = redwall:create_transaction(Db),
     Snapshot = redwall:snapshot(Tx1),
-    ?assertEqual(0, redwall:get(Snapshot, x)),
+    ?assertEqual(0, redwall:wait(redwall:get(Snapshot, x))),
     ?assertEqual([{x, 0}], redwall:get_range(Snapshot, a, z)),
     ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, x, 1) end),
     ok = redwall:set(Tx1, y, 1),
-    ok = redwall:commit(Tx1),
+    ok = redwall:wait(redwall:commit(Tx1)),
     %% The snapshot has the writes of its transaction.
     Tx2 = redwall:create_transaction(Db),
     ok = redwall:set(Tx2, x, mine),
-    ?assertEqual(mine, redwall:get(redwall:snapshot(Tx2), x)).
+    ?assertEqual(mine, redwall:wait(redwall:get(redwall:snapshot(Tx2), x))).
 
 %% `transactional/2' runs the function again after an error with the tag
 %% `redwall_error' and a code that `on_error/2' accepts. An error with the
@@ -337,7 +342,7 @@ retry(Db) ->
                     Count = counters:new(1, []),
                     ok = redwall:transactional(Db, fun(Tx) ->
                         counters:add(Count, 1, 1),
-                        redwall:set(Tx, counter, redwall:get(Tx, counter) + 1)
+                        redwall:set(Tx, counter, redwall:wait(redwall:get(Tx, counter)) + 1)
                     end),
                     counters:get(Count, 1)
                 end
@@ -354,7 +359,7 @@ retry(Db) ->
         end
      || Pid <- Pids
     ]),
-    ?assertEqual(200, redwall:transactional(Db, fun(Tx) -> redwall:get(Tx, counter) end)),
+    ?assertEqual(200, redwall:transactional(Db, fun(Tx) -> redwall:wait(redwall:get(Tx, counter)) end)),
     %% At least one transaction had a conflict and ran again.
     ?assert(Attempts > 200, Attempts).
 
@@ -365,14 +370,14 @@ two_processes(Db) ->
     Self = self(),
     Pid = spawn_link(fun() ->
         ok = redwall:set(Tx, b, 2),
-        Self ! {self(), redwall:get(Tx, a)}
+        Self ! {self(), redwall:wait(redwall:get(Tx, a))}
     end),
     receive
         {Pid, Value} -> ?assertEqual(1, Value)
     after 5000 -> error(no_answer)
     end,
-    ?assertEqual(2, redwall:get(Tx, b)),
-    ok = redwall:commit(Tx),
+    ?assertEqual(2, redwall:wait(redwall:get(Tx, b))),
+    ok = redwall:wait(redwall:commit(Tx)),
     ?assertEqual([{a, 1}, {b, 2}], redwall:transactional(Db, fun(T) -> redwall:get_range(T, a, z) end)).
 
 %% The future is not ready after 100 ms.
@@ -404,7 +409,7 @@ watches(Db = {redwall_database, Servers}) ->
             [ok = pending(Future) || Future <- Futures],
             ok = redwall:transactional(Database, fun(Tx) -> redwall:set(Tx, a, 2) end),
             ?assertEqual([ok, ok, ok, ok], redwall:wait_for_all([Set, Read, Snapshot, OnDb], [{timeout, 5000}])),
-            ?assertEqual(2, redwall:transactional(Database, fun(Tx) -> redwall:get(Tx, a) end)),
+            ?assertEqual(2, redwall:transactional(Database, fun(Tx) -> redwall:wait(redwall:get(Tx, a)) end)),
             ok = pending(Missing),
             ok = redwall:transactional(Database, fun(Tx) -> redwall:set(Tx, b, 1) end),
             ?assertEqual(ok, redwall:wait(Missing, [{timeout, 5000}])),
@@ -426,7 +431,7 @@ watches(Db = {redwall_database, Servers}) ->
             Tx1 = redwall:create_transaction(Database),
             Late = redwall:watch(Tx1, a),
             ok = redwall:transactional(Database, fun(Tx) -> redwall:set(Tx, a, 4) end),
-            ok = redwall:commit(Tx1),
+            ok = redwall:wait(redwall:commit(Tx1)),
             ?assertEqual(ok, redwall:wait(Late, [{timeout, 5000}]))
         end,
         [Db, {redwall_database, Servers#{direct => false}}]
@@ -475,7 +480,7 @@ watch_in_transaction(Db = {redwall_database, Servers}) ->
     Failed = redwall:watch(Conflict, a),
     ok = redwall:set(Conflict, b, 1),
     ok = redwall:transactional(Db, fun(T) -> redwall:set(T, a, 6) end),
-    ?assertError({redwall_error, 1020}, redwall:commit(Conflict)),
+    ?assertError({redwall_error, 1020}, redwall:wait(redwall:commit(Conflict))),
     ?assertError({redwall_error, 1020}, redwall:wait(Failed, [{timeout, 5000}])),
     Counter = counters:new(1, []),
     Again = redwall:transactional(Db, fun(T) ->
@@ -622,17 +627,17 @@ lifecycle(Db) ->
     ok = redwall:set(Tx, a, 1),
     ok = redwall:reset(Tx),
     ?assert(redwall:is_read_only(Tx)),
-    ?assertEqual(not_found, redwall:get(Tx, a)),
+    ?assertEqual(not_found, redwall:wait(redwall:get(Tx, a))),
     ok = redwall:cancel(Tx),
-    ?assertError({redwall_error, 1025}, redwall:get(Tx, a)),
+    ?assertError({redwall_error, 1025}, redwall:wait(redwall:get(Tx, a))),
     ?assertError({redwall_error, 1025}, redwall:set(Tx, a, 1)),
     %% `on_error/2' raises a code that is not a reason to run again.
-    ?assertError({redwall_error, 1025}, redwall:on_error(Tx, 1025)),
-    ?assertError({redwall_error, 2004}, redwall:on_error(Tx, {redwall_error, 2004})),
+    ?assertError({redwall_error, 1025}, redwall:wait(redwall:on_error(Tx, 1025))),
+    ?assertError({redwall_error, 2004}, redwall:wait(redwall:on_error(Tx, {redwall_error, 2004}))),
     %% `on_error/2' resets the transaction for a conflict.
     Tx2 = redwall:create_transaction(Db),
     ok = redwall:set(Tx2, a, 1),
-    ok = redwall:on_error(Tx2, 1020),
+    ok = redwall:wait(redwall:on_error(Tx2, 1020)),
     ?assert(redwall:is_read_only(Tx2)),
     %% An exception of the function that is not an error of redwall leaves
     %% `transactional/2', and the transaction is not committed.
@@ -643,19 +648,19 @@ lifecycle(Db) ->
             error(my_error)
         end)
     ),
-    ?assertEqual(not_found, redwall:transactional(Db, fun(T) -> redwall:get(T, a) end)).
+    ?assertEqual(not_found, redwall:transactional(Db, fun(T) -> redwall:wait(redwall:get(T, a)) end)).
 
 %% The StorageServer has an MVCC window of 20 versions. A transaction with
 %% an old read version has the error 1007 for a read, and `transactional/2'
 %% runs the function again with a new read version.
 too_old(Db) ->
     Tx = redwall:create_transaction(Db),
-    Old = redwall:get_read_version(Tx),
+    Old = redwall:wait(redwall:get_read_version(Tx)),
     [ok = redwall:transactional(Db, fun(T) -> redwall:set(T, x, N) end) || N <- lists:seq(1, 40)],
     %% A read at a new read version returns when the StorageServer has
     %% applied the 40 records.
-    ?assertEqual(40, redwall:transactional(Db, fun(T) -> redwall:get(T, x) end)),
-    ?assertError({redwall_error, 1007}, redwall:get(Tx, x)),
+    ?assertEqual(40, redwall:transactional(Db, fun(T) -> redwall:wait(redwall:get(T, x)) end)),
+    ?assertError({redwall_error, 1007}, redwall:wait(redwall:get(Tx, x))),
     ?assertError({redwall_error, 1007}, redwall:get_range(Tx, a, z)),
     Count = counters:new(1, []),
     ?assertEqual(
@@ -663,7 +668,7 @@ too_old(Db) ->
         redwall:transactional(Db, fun(T) ->
             counters:add(Count, 1, 1),
             _ = counters:get(Count, 1) =:= 1 andalso redwall:set_read_version(T, Old),
-            redwall:get(T, x)
+            redwall:wait(redwall:get(T, x))
         end)
     ),
     ?assertEqual(2, counters:get(Count, 1)).
@@ -677,7 +682,7 @@ replicas({redwall_database, Servers = #{storage := First}}) ->
     {ok, Third} = redwall_storage:start(Options),
     Direct = redwall:open(Servers#{storage := [First, Second, Third]}),
     Message = redwall:open(Servers#{storage := fun() -> [First, Second, Third] end, direct => false}),
-    Read = fun(Db) -> redwall:transactional(Db, fun(Tx) -> {redwall:get(Tx, a), redwall:get_range(Tx, a, z)} end) end,
+    Read = fun(Db) -> redwall:transactional(Db, fun(Tx) -> {redwall:wait(redwall:get(Tx, a)), redwall:get_range(Tx, a, z)} end) end,
     %% Several transactions, so that the reads start at each of the three.
     lists:foreach(
         fun(N) ->
@@ -699,11 +704,11 @@ replicas({redwall_database, Servers = #{storage := First}}) ->
     ),
     ok = redwall_storage:stop(Second),
     Tx = redwall:create_transaction(Direct),
-    ?assertError({redwall_error, 1037}, redwall:get(Tx, a)),
-    ?assertError({redwall_error, 1037}, redwall:get(redwall:create_transaction(Message), a)),
+    ?assertError({redwall_error, 1037}, redwall:wait(redwall:get(Tx, a))),
+    ?assertError({redwall_error, 1037}, redwall:wait(redwall:get(redwall:create_transaction(Message), a))),
     %% A database without a StorageServer.
     None = redwall:open(Servers#{storage := fun() -> [] end}),
-    ?assertError({redwall_error, 1037}, redwall:get(redwall:create_transaction(None), a)).
+    ?assertError({redwall_error, 1037}, redwall:wait(redwall:get(redwall:create_transaction(None), a))).
 
 %% A second StorageServer that does not apply records: its coordinated
 %% state has no epoch. A read does not wait for it when the first
@@ -717,18 +722,18 @@ replica_behind({redwall_database, Servers = #{storage := First}}) ->
     lists:foreach(
         fun(N) ->
             ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, a, N) end),
-            ?assertEqual(N, redwall:transactional(Db, fun(Tx) -> redwall:get(Tx, a) end))
+            ?assertEqual(N, redwall:transactional(Db, fun(Tx) -> redwall:wait(redwall:get(Tx, a)) end))
         end,
         lists:seq(1, 4)
     ),
     %% By message, the read waits for one half of 5 seconds at the
     %% StorageServer that is behind, when that one is the first of the
     %% order.
-    ?assertEqual(4, redwall:transactional(Message, fun(Tx) -> redwall:get(Tx, a) end)),
+    ?assertEqual(4, redwall:transactional(Message, fun(Tx) -> redwall:wait(redwall:get(Tx, a)) end)),
     Alone = redwall:open(Servers#{storage := Behind}),
     Tx = redwall:create_transaction(Alone),
-    ok = redwall:set_read_version(Tx, redwall:transactional(Db, fun(T) -> redwall:get_read_version(T) end)),
-    ?assertError({redwall_error, 1009}, redwall:get(Tx, a)).
+    ok = redwall:set_read_version(Tx, redwall:transactional(Db, fun(T) -> redwall:wait(redwall:get_read_version(T)) end)),
+    ?assertError({redwall_error, 1009}, redwall:wait(redwall:get(Tx, a))).
 
 %% The coordinators of a StorageServer.
 coordinators(Storage) ->
@@ -742,7 +747,7 @@ retry_delay_test() ->
         Db = redwall:open(Options#{proxy => self(), storage => self()}),
         Tx = redwall:create_transaction(Db),
         Start = erlang:monotonic_time(millisecond),
-        [ok = redwall:on_error(Tx, 1020) || _ <- lists:seq(1, Errors)],
+        [ok = redwall:wait(redwall:on_error(Tx, 1020)) || _ <- lists:seq(1, Errors)],
         erlang:monotonic_time(millisecond) - Start
     end,
     %% Without a backoff, 50 errors take no wait.
@@ -776,7 +781,7 @@ profile_test() ->
     %% for a random part of it.
     Tx = redwall:create_transaction(redwall:open(Servers#{profile => ets})),
     Start = erlang:monotonic_time(millisecond),
-    [ok = redwall:on_error(Tx, 1020) || _ <- lists:seq(1, 30)],
+    [ok = redwall:wait(redwall:on_error(Tx, 1020)) || _ <- lists:seq(1, 30)],
     ?assert(erlang:monotonic_time(millisecond) - Start < 3100).
 
 pack(Tuple) -> redwall_tuple:pack(Tuple).
@@ -865,7 +870,7 @@ mapped_range(Db = {redwall_database, Servers}) ->
                     Rows -> {ok, Rows}
                 catch
                     error:{redwall_error, Code} ->
-                        ?assertError({redwall_error, Code}, redwall:on_error(Tx, Code)),
+                        ?assertError({redwall_error, Code}, redwall:wait(redwall:on_error(Tx, Code))),
                         Code
                 end
             end,
@@ -961,7 +966,7 @@ mapped_range_random(Db = {redwall_database, Servers}) ->
         try
             Version =
                 case ReadVersion of
-                    newest -> redwall:get_read_version(Plain);
+                    newest -> redwall:wait(redwall:get_read_version(Plain));
                     _ -> ReadVersion
                 end,
             ok = redwall:set_read_version(Mapped, Version),
@@ -983,7 +988,7 @@ mapped_range_random(Db = {redwall_database, Servers}) ->
                     begin
                         {_, _, _, I} = redwall_tuple:unpack(Key),
                         Second = record_key(I, 1),
-                        {{Key, Value}, {Second, <<Second/binary, 0>>}, [{Second, Found} || Found <- [redwall:get(Plain, Second)], Found =/= not_found]}
+                        {{Key, Value}, {Second, <<Second/binary, 0>>}, [{Second, Found} || Found <- [redwall:wait(redwall:get(Plain, Second))], Found =/= not_found]}
                     end
                  || {Key, Value} <- Rows
                 ],
@@ -1008,7 +1013,7 @@ mapped_range_random(Db = {redwall_database, Servers}) ->
                     _ -> redwall:set(Tx, record_key(I, (R bsr 12) rem 3), pack({N}))
                 end
             end),
-            Version = redwall:transactional(Db, fun(Tx) -> redwall:get_read_version(Tx) end),
+            Version = redwall:transactional(Db, fun(Tx) -> redwall:wait(redwall:get_read_version(Tx)) end),
             Results = [Check(D, V, Limit) || D <- [Db, Message], V <- [newest, Version - (R bsr 16) rem 15], Limit <- [(R bsr 20) rem 4 + 1, 100]],
             {Rand1, Results ++ Acc}
         end,
@@ -1090,7 +1095,7 @@ idempotency(Db = {redwall_database, #{proxy := Real}}) ->
     Increment = fun(D, Key) ->
         redwall:transactional(D, fun(Tx) ->
             Value =
-                case redwall:get(Tx, Key) of
+                case redwall:wait(redwall:get(Tx, Key)) of
                     not_found -> 0;
                     Found -> Found
                 end,
@@ -1098,7 +1103,7 @@ idempotency(Db = {redwall_database, #{proxy := Real}}) ->
             Value + 1
         end)
     end,
-    Read = fun(Key) -> redwall:transactional(Db, fun(Tx) -> redwall:get(Tx, Key) end) end,
+    Read = fun(Key) -> redwall:transactional(Db, fun(Tx) -> redwall:wait(redwall:get(Tx, Key)) end) end,
     %% Without an id, a committed transaction runs again.
     Plain = relayed(Db, Counter, Plan, #{}),
     _ = [Increment(Plain, plain) || _ <- lists:seq(1, 100)],
@@ -1116,15 +1121,15 @@ idempotency(Db = {redwall_database, #{proxy := Real}}) ->
             Retry = fun Attempt() ->
                 try
                     Value =
-                        case redwall:get(Tx, option) of
+                        case redwall:wait(redwall:get(Tx, option)) of
                             not_found -> 0;
                             Found -> Found
                         end,
                     ok = redwall:set(Tx, option, Value + 1),
-                    ok = redwall:commit(Tx)
+                    ok = redwall:wait(redwall:commit(Tx))
                 catch
                     error:{redwall_error, Code} ->
-                        ok = redwall:on_error(Tx, Code),
+                        ok = redwall:wait(redwall:on_error(Tx, Code)),
                         Attempt()
                 end
             end,
@@ -1238,7 +1243,7 @@ keys(Db = {redwall_database, Servers}) ->
     [
         begin
             ?assertError(badarg, redwall:set(Tx, Bad, 1)),
-            ?assertError(badarg, redwall:get(Tx, Bad)),
+            ?assertError(badarg, redwall:wait(redwall:get(Tx, Bad))),
             ?assertError(badarg, redwall:clear(Tx, Bad)),
             ?assertError(badarg, redwall:get_range(Tx, Bad, Good)),
             ?assertError(badarg, redwall:get_range(Tx, Good, Bad)),
@@ -1260,11 +1265,11 @@ equal_keys(Db) ->
     lists:foreach(
         fun({Int, Float}) ->
             ok = Run(fun(Tx) -> redwall:set(Tx, Int, int) end),
-            ?assertEqual(int, Run(fun(Tx) -> redwall:get(Tx, Float) end)),
+            ?assertEqual(int, Run(fun(Tx) -> redwall:wait(redwall:get(Tx, Float)) end)),
             %% A write of the one replaces the other, and a read returns
             %% the key of the last write.
             ok = Run(fun(Tx) -> redwall:set(Tx, Float, float) end),
-            ?assertEqual(float, Run(fun(Tx) -> redwall:get(Tx, Int) end)),
+            ?assertEqual(float, Run(fun(Tx) -> redwall:wait(redwall:get(Tx, Int)) end)),
             ?assertEqual([{Float, float}], Run(fun(Tx) -> redwall:get_range(Tx, Int, [Int, after_it]) end)),
             ?assert(element(1, hd(Run(fun(Tx) -> redwall:get_range(Tx, Int, [Int, after_it]) end))) =:= Float),
             %% In one transaction.
@@ -1272,40 +1277,40 @@ equal_keys(Db) ->
                 {int, [{Int, int}]},
                 Run(fun(Tx) ->
                     ok = redwall:set(Tx, Int, int),
-                    {redwall:get(Tx, Float), redwall:get_range(Tx, Float, [Float, after_it])}
+                    {redwall:wait(redwall:get(Tx, Float)), redwall:get_range(Tx, Float, [Float, after_it])}
                 end)
             ),
             %% A read of the one conflicts with a write of the other.
             Tx1 = redwall:create_transaction(Db),
-            ?assertEqual(int, redwall:get(Tx1, Int)),
+            ?assertEqual(int, redwall:wait(redwall:get(Tx1, Int))),
             ok = redwall:set(Tx1, other, 1),
             ok = Run(fun(Tx) -> redwall:set(Tx, Float, float) end),
-            ?assertError({redwall_error, 1020}, redwall:commit(Tx1)),
+            ?assertError({redwall_error, 1020}, redwall:wait(redwall:commit(Tx1))),
             %% A read of the one conflicts with a clear of the other, and
             %% a clear of the one clears the other.
             Tx2 = redwall:create_transaction(Db),
-            ?assertEqual(float, redwall:get(Tx2, Float)),
+            ?assertEqual(float, redwall:wait(redwall:get(Tx2, Float))),
             ok = redwall:set(Tx2, other, 2),
             ok = Run(fun(Tx) -> redwall:clear(Tx, Int) end),
-            ?assertError({redwall_error, 1020}, redwall:commit(Tx2)),
-            ?assertEqual(not_found, Run(fun(Tx) -> redwall:get(Tx, Float) end)),
+            ?assertError({redwall_error, 1020}, redwall:wait(redwall:commit(Tx2))),
+            ?assertEqual(not_found, Run(fun(Tx) -> redwall:wait(redwall:get(Tx, Float)) end)),
             %% Several versions of the key in the MVCC window, with both
             %% terms.
             lists:foreach(
                 fun(N) ->
                     Key = lists:nth(N rem 2 + 1, [Int, Float]),
                     ok = Run(fun(Tx) -> redwall:set(Tx, Key, N) end),
-                    ?assertEqual(N, Run(fun(Tx) -> redwall:get(Tx, Int) end))
+                    ?assertEqual(N, Run(fun(Tx) -> redwall:wait(redwall:get(Tx, Int)) end))
                 end,
                 lists:seq(1, 40)
             ),
             ok = Run(fun(Tx) -> redwall:clear_range(Tx, Float, [Float, after_it]) end),
-            ?assertEqual(not_found, Run(fun(Tx) -> redwall:get(Tx, Int) end))
+            ?assertEqual(not_found, Run(fun(Tx) -> redwall:wait(redwall:get(Tx, Int)) end))
         end,
         [{[n, 1], [n, 1.0]}, {[n, {t, 2}], [n, {t, 2.0}]}, {[n, [3, x]], [n, [3.0, x]]}]
     ),
     %% The process of the epoch has not stopped.
-    ?assertEqual(not_found, Run(fun(Tx) -> redwall:get(Tx, [n, 1]) end)).
+    ?assertEqual(not_found, Run(fun(Tx) -> redwall:wait(redwall:get(Tx, [n, 1])) end)).
 
 %% `get_range/4' with the options `limit' and `reverse', for a read from
 %% the ETS tables and for a read by message.
@@ -1435,7 +1440,7 @@ range_options_random({redwall_database, Servers}) ->
                                 Index when Index > length(Keys) -> <<>>;
                                 Index -> lists:nth(Index, Keys)
                             end,
-                        ?assertEqual(Found, redwall:get_key(Tx, {Selected, OrEqual, Offset}), {Round, Selected, OrEqual, Offset, Keys})
+                        ?assertEqual(Found, redwall:wait(redwall:get_key(Tx, {Selected, OrEqual, Offset})), {Round, Selected, OrEqual, Offset, Keys})
                     end,
                     lists:seq(1, 20)
                 ),
@@ -1452,7 +1457,7 @@ key_selectors({redwall_database, Servers}) ->
     Any = redwall:open(Servers),
     ok = redwall:transactional(Lists, fun(Tx) -> [redwall:set(Tx, [users, I], I) || I <- [10, 20, 30]], ok end),
     ok = redwall:transactional(Binaries, fun(Tx) -> [redwall:set(Tx, <<"b", I>>, I) || I <- [1, 2, 3]], ok end),
-    Get = fun(D, Selector) -> redwall:transactional(D, fun(Tx) -> redwall:get_key(Tx, Selector) end) end,
+    Get = fun(D, Selector) -> redwall:transactional(D, fun(Tx) -> redwall:wait(redwall:get_key(Tx, Selector)) end) end,
     %% The four selectors of erlfdb.
     ?assertEqual([users, 10], Get(Lists, redwall_key:last_less_than([users, 20]))),
     ?assertEqual([users, 20], Get(Lists, redwall_key:last_less_or_equal([users, 20]))),
@@ -1483,13 +1488,13 @@ key_selectors({redwall_database, Servers}) ->
         redwall:transactional(Lists, fun(Tx) ->
             ok = redwall:set(Tx, [users, 25], own),
             ok = redwall:clear(Tx, [users, 20]),
-            Result = {redwall:get_key(Tx, redwall_key:first_greater_than([users, 10])), redwall:get_key(Tx, redwall_key:last_less_than([users, 25]))},
+            Result = {redwall:wait(redwall:get_key(Tx, redwall_key:first_greater_than([users, 10]))), redwall:wait(redwall:get_key(Tx, redwall_key:last_less_than([users, 25])))},
             ok = redwall:reset(Tx),
             Result
         end)
     ),
     %% A snapshot.
-    ?assertEqual([users, 30], redwall:transactional(Lists, fun(Tx) -> redwall:get_key(redwall:snapshot(Tx), {[users, 20], gt}) end)),
+    ?assertEqual([users, 30], redwall:transactional(Lists, fun(Tx) -> redwall:wait(redwall:get_key(redwall:snapshot(Tx), {[users, 20], gt})) end)),
     %% Key selectors as the bounds of a range.
     Range = fun(D, Begin, Finish, Options) -> redwall:transactional(D, fun(Tx) -> redwall:get_range(Tx, Begin, Finish, Options) end) end,
     ?assertEqual([{[users, 20], 20}, {[users, 30], 30}], Range(Lists, {[users, 10], gt}, {[users, 30], gt}, [])),
@@ -1518,7 +1523,7 @@ range_option_conflicts({redwall_database, Servers}) ->
         ok = Set(Key),
         ok = redwall:set(Tx, [a], 1),
         Result =
-            try redwall:commit(Tx) of
+            try redwall:wait(redwall:commit(Tx)) of
                 ok -> committed
             catch
                 error:{redwall_error, 1020} -> conflict
@@ -1549,18 +1554,266 @@ range_option_conflicts({redwall_database, Servers}) ->
     ?assertEqual(committed, Outcome(Snapshot, [k, 61])),
     %% A key selector: the keys between the key of the selector and the
     %% result, with both.
-    After = fun(Tx) -> [k, 30] = redwall:get_key(Tx, {[k, 20], gt}) end,
+    After = fun(Tx) -> [k, 30] = redwall:wait(redwall:get_key(Tx, {[k, 20], gt})) end,
     ?assertEqual(conflict, Outcome(After, [k, 22])),
     ?assertEqual(conflict, Outcome(After, [k, 30])),
     ?assertEqual(committed, Outcome(After, [k, 35])),
     ?assertEqual(committed, Outcome(After, [k, 12])),
-    Before = fun(Tx) -> [k, 10] = redwall:get_key(Tx, {[k, 15], lt}) end,
+    Before = fun(Tx) -> [k, 10] = redwall:wait(redwall:get_key(Tx, {[k, 15], lt})) end,
     ?assertEqual(conflict, Outcome(Before, [k, 13])),
     ?assertEqual(conflict, Outcome(Before, [k, 10])),
     ?assertEqual(committed, Outcome(Before, [k, 16])),
     %% A selector after the last key: the keys up to the bound of the kind.
-    Beyond = fun(Tx) -> <<>> = redwall:get_key(Tx, {[k, 99], gt}) end,
+    Beyond = fun(Tx) -> <<>> = redwall:wait(redwall:get_key(Tx, {[k, 99], gt})) end,
     ?assertEqual(conflict, Outcome(Beyond, [z])),
     %% A snapshot has no read conflict range.
-    Quiet = fun(Tx) -> _ = redwall:get_key(redwall:snapshot(Tx), {[k, 0], gt}) end,
+    Quiet = fun(Tx) -> _ = redwall:wait(redwall:get_key(redwall:snapshot(Tx), {[k, 0], gt})) end,
     ?assertEqual(committed, Outcome(Quiet, [k, 1])).
+
+%% Several operations wait at the same time.
+futures(Db = {redwall_database, Servers = #{storage := Storage, proxy := Proxy}}) ->
+    Message = {redwall_database, Servers#{direct => false}},
+    ok = redwall:transactional(Db, fun(Tx) -> lists:foreach(fun(N) -> redwall:set(Tx, N, {value, N}) end, lists:seq(1, 5)) end),
+    Tx = redwall:create_transaction(Message),
+    %% The operations before the read version use one request to the Proxy.
+    ok = sys:suspend(Proxy),
+    Version = redwall:get_read_version(Tx),
+    First = [redwall:get(Tx, N) || N <- [1, 2, 9]],
+    Range = redwall:get_range(Tx, 1, 4, [{wait, false}]),
+    ?assertEqual({message_queue_len, 1}, process_info(Proxy, message_queue_len)),
+    ?assertEqual([false, false, false, false, false], [redwall:is_ready(F) || F <- [Version, Range | First]]),
+    ?assertEqual({redwall_error, 2015}, redwall:get_error(hd(First))),
+    ?assertError({redwall_error, 2015}, redwall:get(hd(First))),
+    ?assertError({timeout, _}, redwall:wait(hd(First), [{timeout, 10}])),
+    ?assertError({timeout, _}, redwall:wait_for_any(First, [{timeout, 10}])),
+    %% Another process cannot wait for the future.
+    Self = self(),
+    Other = spawn_link(fun() -> Self ! {self(), catch redwall:wait(hd(First))} end),
+    receive
+        {Other, Result} -> ?assertMatch({'EXIT', {{not_owner, Self}, _}}, Result)
+    end,
+    %% The reads are sent together after the read version arrives.
+    ok = sys:suspend(Storage),
+    ok = sys:resume(Proxy),
+    ?assert(is_integer(redwall:wait(Version))),
+    ?assertEqual({message_queue_len, 4}, process_info(Storage, message_queue_len)),
+    Second = redwall:get(Tx, 5),
+    ok = redwall:set(Tx, 5, mine),
+    ?assertEqual(mine, redwall:get(Tx, 5)),
+    ok = sys:resume(Storage),
+    ?assertEqual({value, 5}, redwall:wait(Second)),
+    Ready = redwall:wait_for_any(First),
+    ?assert(lists:member(Ready, First)),
+    ok = redwall:block_until_ready(Range),
+    ?assertEqual([{N, {value, N}} || N <- [1, 2, 3]], redwall:get(Range)),
+    ?assertEqual([{value, 1}, {value, 2}, not_found], redwall:wait_for_all(First)),
+    %% A future gives its result again.
+    ?assertEqual({value, 1}, redwall:wait(hd(First))),
+    ?assertEqual(ok, redwall:get_error(hd(First))),
+    %% `commit/1' and `on_error/2'.
+    ok = sys:suspend(Proxy),
+    Commit = redwall:commit(Tx),
+    ?assertNot(redwall:is_ready(Commit)),
+    ok = sys:resume(Proxy),
+    ok = redwall:wait(Commit),
+    ?assertEqual(mine, redwall:transactional(Db, fun(T) -> redwall:wait(redwall:get(T, 5)) end)),
+    BackOff = redwall:on_error(Tx, 1007),
+    ?assertNot(redwall:is_ready(BackOff)),
+    ?assertEqual(ok, redwall:wait(BackOff)),
+    %% The commit has the read conflict of a read that did not wait.
+    Tx2 = redwall:create_transaction(Message),
+    ok = redwall:set(Tx2, other, 1),
+    _ = redwall:get(Tx2, 1),
+    _ = redwall:wait(redwall:get_read_version(Tx2)),
+    ok = redwall:transactional(Db, fun(T) -> redwall:set(T, 1, changed) end),
+    ?assertError({redwall_error, 1020}, redwall:wait(redwall:commit(Tx2))),
+    ok = redwall:reset(Tx2).
+
+%% A future after the end of its transaction, and a cancelled future. No
+%% answer stays in the mailbox.
+futures_after_the_end({redwall_database, Servers = #{storage := Storage, proxy := Proxy}}) ->
+    Db = {redwall_database, Servers#{direct => false}},
+    ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, a, 1) end),
+    {message_queue_len, Before} = process_info(self(), message_queue_len),
+    Ends = [fun redwall:reset/1, fun redwall:cancel/1, fun redwall_tx:delete/1],
+    lists:foreach(
+        fun({Slow, End}) ->
+            Tx = redwall:create_transaction(Db),
+            _ = Slow =:= Storage andalso redwall:wait(redwall:get_read_version(Tx)),
+            ok = sys:suspend(Slow),
+            Futures = [redwall:get(Tx, a), redwall:get_range(Tx, a, z, [{wait, false}])],
+            _ = End(Tx),
+            ok = sys:resume(Slow),
+            %% The process has answered when it answers this call.
+            _ = sys:get_state(Slow),
+            ?assertEqual({message_queue_len, Before}, process_info(self(), message_queue_len)),
+            [?assertError({redwall_error, 1025}, redwall:wait(F)) || F <- Futures],
+            [?assertEqual({redwall_error, 1025}, redwall:get_error(F)) || F <- Futures],
+            [?assert(redwall:is_ready(F)) || F <- Futures]
+        end,
+        [{Slow, End} || Slow <- [Proxy, Storage], End <- Ends]
+    ),
+    ?assertError({redwall_error, 1025}, redwall:wait(redwall:transactional(Db, fun(Tx) -> redwall:get(Tx, a) end))),
+    Tx1 = redwall:create_transaction(Db),
+    _ = redwall:wait(redwall:get_read_version(Tx1)),
+    ok = sys:suspend(Storage),
+    Cancelled = redwall:get(Tx1, a),
+    ok = redwall:cancel(Cancelled),
+    ok = sys:resume(Storage),
+    ?assertError({redwall_error, 1101}, redwall:wait(Cancelled)),
+    ?assertEqual(1, redwall:wait(redwall:get(Tx1, a))),
+    ?assertEqual({message_queue_len, Before}, process_info(self(), message_queue_len)).
+
+%% A StorageServer stops after the client has sent a read to it.
+futures_next_storage({redwall_database, Servers = #{storage := First}}) ->
+    Coordinators = {local, whereis(redwall_tests_cstate)},
+    {ok, Second} = redwall_storage:start(#{coordinators => Coordinators, poll_ms => 5}),
+    ok = redwall:transactional({redwall_database, Servers}, fun(Tx) -> redwall:set(Tx, a, 1) end),
+    Storages = fun() ->
+        case is_process_alive(First) of
+            true -> [First, Second];
+            false -> [Second]
+        end
+    end,
+    Tx = redwall:create_transaction({redwall_database, Servers#{storage => Storages, direct => false}}),
+    _ = redwall:wait(redwall:get_read_version(Tx)),
+    %% One of the two StorageServers receives the reads.
+    ok = sys:suspend(First),
+    ok = sys:suspend(Second),
+    Futures = [redwall:get(Tx, a), redwall:get(Tx, b), redwall:get_range(Tx, a, z, [{wait, false}])],
+    Length = fun(Pid) -> element(2, process_info(Pid, message_queue_len)) end,
+    {Asked, Next} =
+        case Length(First) >= 3 of
+            true -> {First, Second};
+            false -> {Second, First}
+        end,
+    true = exit(Asked, kill),
+    ok = sys:resume(Next),
+    ?assertEqual([1, not_found, [{a, 1}]], redwall:wait_for_all(Futures)).
+
+%% `watch/2' does not wait for the value of the key.
+futures_of_a_watch(Db = {redwall_database, Servers = #{storage := Storage}}) ->
+    Message = {redwall_database, Servers#{direct => false}},
+    ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, a, 1) end),
+    Tx = redwall:create_transaction(Message),
+    _ = redwall:wait(redwall:get_read_version(Tx)),
+    ok = sys:suspend(Storage),
+    [Same, Changed, Kept] = [redwall:watch(Tx, Key) || Key <- [a, b, c]],
+    Read = redwall:get(Tx, a),
+    ok = sys:resume(Storage),
+    %% The list has a future of a read and a future of a watch.
+    ?assertEqual(Read, redwall:wait_for_any([Same, Read])),
+    ok = redwall:set(Tx, a, 1),
+    ok = redwall:set(Tx, b, 1),
+    ok = redwall:wait(Changed, [{timeout, 5000}]),
+    ?assertNot(redwall:is_ready(Same)),
+    ok = redwall:wait(redwall:commit(Tx)),
+    ?assertNot(redwall:is_ready(Same)),
+    ok = redwall:transactional(Db, fun(T) -> redwall:set(T, c, 1) end),
+    ?assertEqual(Kept, redwall:wait_for_any([Same, Kept], [{timeout, 5000}])),
+    ok = redwall:cancel(Same, [{flush, true}]).
+
+%% Random transactions that start reads, and write between the starts of the
+%% reads. The transaction then waits for the reads in a random order. Each
+%% result must be the result of the read on a model of the keys at the start
+%% of the read. The transactions use reads from the ETS tables and reads by
+%% message.
+futures_random({redwall_database, Servers}) ->
+    Db = {redwall_database, Servers#{keys => list}},
+    Message = {redwall_database, Servers#{keys => list, direct => false}},
+    _ = rand:seed(exsss, {7, 8, 9}),
+    lists:foreach(
+        fun(Round) ->
+            Stored = maps:from_list([{[k, rand:uniform(20)], {stored, Round, N}} || N <- lists:seq(1, 12)]),
+            ok = redwall:transactional(Db, fun(Tx) ->
+                ok = redwall:clear_range(Tx, [], <<>>),
+                maps:foreach(fun(Key, Value) -> redwall:set(Tx, Key, Value) end, Stored)
+            end),
+            Database = lists:nth(Round rem 3 + 1, [Db, Message, Message]),
+            Tx = redwall:create_transaction(Database),
+            {Reads, _Model} = lists:foldl(
+                fun(_, {Reads, Model}) ->
+                    case rand:uniform(3) of
+                        1 -> {Reads, random_change(Tx, Model)};
+                        _ -> {[random_read(Tx, Model) | Reads], Model}
+                    end
+                end,
+                {[], Stored},
+                lists:seq(1, 12)
+            ),
+            ok = wait_in_random_order(Reads, Round),
+            %% The first wait has stored each result.
+            [?assertEqual(Expected, redwall:wait(Future), {Round, Read}) || {Read, Expected, Future} <- Reads],
+            true = redwall_tx:delete(Tx)
+        end,
+        lists:seq(1, 600)
+    ).
+
+random_change(Tx, Model) ->
+    Key = [k, rand:uniform(20)],
+    case rand:uniform(3) of
+        1 ->
+            Value = {own, rand:uniform(1000)},
+            ok = redwall:set(Tx, Key, Value),
+            Model#{Key => Value};
+        2 ->
+            ok = redwall:clear(Tx, Key),
+            maps:remove(Key, Model);
+        3 ->
+            End = [k, rand:uniform(21)],
+            ok = redwall:clear_range(Tx, Key, End),
+            maps:filter(fun(K, _) -> K < Key orelse K >= End end, Model)
+    end.
+
+%% Starts a read, and returns the read, the expected result and the result
+%% or the future.
+random_read(Tx, Model) ->
+    [First, Second] = lists:sort([[k, rand:uniform(21)], [k, rand:uniform(21)]]),
+    Limit = rand:uniform(6),
+    Reverse = rand:uniform(2) =:= 1,
+    Rows = lists:sort(maps:to_list(Model)),
+    InRange = fun(Begin, End) ->
+        Found = [Row || Row = {Key, _} <- Rows, Begin =< Key, Key < End],
+        case Reverse of
+            true -> lists:reverse(Found);
+            false -> Found
+        end
+    end,
+    Above = fun(Key) -> hd([K || {K, _} <- Rows, K > Key] ++ [<<>>]) end,
+    Options = [{wait, false}, {reverse, Reverse}],
+    case rand:uniform(6) of
+        1 ->
+            {{get, First}, maps:get(First, Model, not_found), redwall:get(Tx, First)};
+        2 ->
+            {{get_range, First, Second, Reverse}, InRange(First, Second), redwall:get_range(Tx, First, Second, Options)};
+        3 ->
+            Expected = lists:sublist(InRange(First, Second), Limit),
+            {{get_range, First, Second, Reverse, Limit}, Expected, redwall:get_range(Tx, First, Second, [{limit, Limit} | Options])};
+        4 ->
+            {{get_key, First}, Above(First), redwall:get_key(Tx, redwall_key:first_greater_than(First))};
+        5 ->
+            Selector = redwall_key:first_greater_than(First),
+            {{get_range, Selector, <<>>, Reverse}, InRange(Above(First), <<>>), redwall:get_range(Tx, Selector, <<>>, Options)};
+        6 ->
+            Spec = [{{'$1', {own, '$2'}}, [], ['$1']}],
+            Expected = lists:sublist([Key || {Key, {own, _}} <- Rows, First =< Key, Key < Second], Limit),
+            {{select, First, Second, Limit}, Expected, redwall:select(Tx, First, Second, Spec, [{limit, Limit}, {wait, false}])}
+    end.
+
+wait_in_random_order([], _Round) ->
+    ok;
+wait_in_random_order(Reads, Round) ->
+    {Read, Expected, Future} =
+        case rand:uniform(3) of
+            1 ->
+                Ready = redwall:wait_for_any([F || {_, _, F} <- Reads]),
+                lists:keyfind(Ready, 3, Reads);
+            2 ->
+                Any = lists:nth(rand:uniform(length(Reads)), Reads),
+                _ = redwall:is_ready(element(3, Any)),
+                Any;
+            3 ->
+                lists:nth(rand:uniform(length(Reads)), Reads)
+        end,
+    ?assertEqual(Expected, redwall:wait(Future), {Round, Read}),
+    wait_in_random_order(lists:delete({Read, Expected, Future}, Reads), Round).

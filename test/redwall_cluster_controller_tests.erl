@@ -38,13 +38,13 @@ controller() ->
         %% The client finds the Proxy in the information about the database.
         Db = redwall:open(#{proxy => fun() -> hd(maps:get(proxies, redwall_worker:db_info(?WORKER))) end, storage => Storage}),
         ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, a, 1) end),
-        ?assertEqual(1, redwall:transactional(Db, fun(Tx) -> redwall:get(Tx, a) end)),
+        ?assertEqual(1, redwall:transactional(Db, fun(Tx) -> redwall:wait(redwall:get(Tx, a)) end)),
         %% A LogServer stops. The leader recruits the epoch 2.
         exit(lists:nth(2, log_pids(Coordinators)), kill),
         #{term := 1, epoch := 2, proxies := [Proxy2]} = await_epoch(2),
         ?assertNotEqual(Proxy1, Proxy2),
         ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, a, 2) end),
-        ?assertEqual(2, redwall:transactional(Db, fun(Tx) -> redwall:get(Tx, a) end)),
+        ?assertEqual(2, redwall:transactional(Db, fun(Tx) -> redwall:wait(redwall:get(Tx, a)) end)),
         %% The process of the epoch stops, three times. The leader recruits
         %% the epochs 3, 4 and 5.
         lists:foreach(
@@ -66,7 +66,7 @@ controller() ->
         #{term := 2, epoch := 7} = await_epoch(7),
         ?assertMatch(#{role := leader, term := 2, workers := [_]}, redwall_cluster_controller:info(B)),
         ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, b, 3) end),
-        ?assertEqual({2, 3}, redwall:transactional(Db, fun(Tx) -> {redwall:get(Tx, a), redwall:get(Tx, b)} end)),
+        ?assertEqual({2, 3}, redwall:transactional(Db, fun(Tx) -> {redwall:wait(redwall:get(Tx, a)), redwall:wait(redwall:get(Tx, b))} end)),
         %% A third candidate takes the term 3 from the leader. The leader
         %% reads the coordinated state and is a candidate again. It has
         %% no workers and no information about the database.
@@ -586,14 +586,14 @@ start_time_test_() ->
             }),
             #{epoch := 1, proxies := [First]} = await_epoch(1),
             ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, a, 1) end),
-            ?assertEqual(1, redwall:transactional(Db, fun(Tx) -> redwall:get(Tx, a) end)),
+            ?assertEqual(1, redwall:transactional(Db, fun(Tx) -> redwall:wait(redwall:get(Tx, a)) end)),
             Started = erlang:monotonic_time(millisecond) - Start,
             ?assert(Started < 1000, Started),
             Kill = erlang:monotonic_time(millisecond),
             exit(First, kill),
             #{epoch := 2} = await_epoch(2),
             ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, a, 2) end),
-            ?assertEqual(2, redwall:transactional(Db, fun(Tx) -> redwall:get(Tx, a) end)),
+            ?assertEqual(2, redwall:transactional(Db, fun(Tx) -> redwall:wait(redwall:get(Tx, a)) end)),
             Recovered = erlang:monotonic_time(millisecond) - Kill,
             ?assert(Recovered < 1000, Recovered)
         after
@@ -647,13 +647,13 @@ application_test_() ->
             ?assertMatch(#{storages := [StoragePid]}, redwall_cluster_controller:info(Leader)),
             Db = redwall:open(),
             ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, a, 1) end),
-            ?assertEqual(1, redwall:transactional(Db, fun(Tx) -> redwall:get(Tx, a) end)),
+            ?assertEqual(1, redwall:transactional(Db, fun(Tx) -> redwall:wait(redwall:get(Tx, a)) end)),
             %% The process of the epoch stops. The database finds the
             %% process of the next epoch.
             exit(hd(maps:get(proxies, redwall_worker:db_info(Worker))), kill),
             #{epoch := 2} = await_epoch(Worker, 2),
             ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, a, 2) end),
-            ?assertEqual(2, redwall:transactional(Db, fun(Tx) -> redwall:get(Tx, a) end)),
+            ?assertEqual(2, redwall:transactional(Db, fun(Tx) -> redwall:wait(redwall:get(Tx, a)) end)),
             %% An option of `open/1' replaces a default.
             ?assertMatch({redwall_database, #{direct := false, retry_delay_ms := 1}}, redwall:open(#{direct => false, profile => ets})),
             %% `stop_cluster/1' stops the worker, the candidate and the
@@ -741,7 +741,7 @@ backend_cluster_test_() ->
             #{epoch := 1} = await_epoch(Worker, 1),
             Db = redwall:open(),
             ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, a, 1) end),
-            ?assertEqual(1, redwall:transactional(Db, fun(Tx) -> redwall:get(Tx, a) end)),
+            ?assertEqual(1, redwall:transactional(Db, fun(Tx) -> redwall:wait(redwall:get(Tx, a)) end)),
             %% The backend has the ClusterController and the log system.
             #{candidate := Leader} = redwall_worker:info(Worker),
             ?assertMatch({ok, #{controller := {1, Leader}, current := #{epoch := 1}}}, redwall_cstate_test_backend:read(Tab, 1000)),
@@ -750,7 +750,7 @@ backend_cluster_test_() ->
             exit(hd(maps:get(proxies, redwall_worker:db_info(Worker))), kill),
             #{epoch := 2} = await_epoch(Worker, 2),
             ?assertMatch({ok, #{count := 2, current := #{epoch := 2}}}, redwall_cstate_test_backend:read(Tab, 1000)),
-            ?assertEqual(1, redwall:transactional(Db, fun(Tx) -> redwall:get(Tx, a) end)),
+            ?assertEqual(1, redwall:transactional(Db, fun(Tx) -> redwall:wait(redwall:get(Tx, a)) end)),
             %% The status has no coordinators for a backend.
             Healthy = fun() -> maps:get(healthy, redwall_status:status(#{cluster => main})) end,
             ok = await(Healthy, 200),
@@ -794,9 +794,9 @@ two_clusters_test_() ->
             ok = redwall:transactional(DbA, fun(Tx) -> redwall:set(Tx, k, in_a) end),
             ok = redwall:transactional(DbB, fun(Tx) -> redwall:set(Tx, k, in_b) end),
             ok = redwall:transactional(DbB, fun(Tx) -> redwall:set(Tx, only_b, 1) end),
-            ?assertEqual(in_a, redwall:transactional(DbA, fun(Tx) -> redwall:get(Tx, k) end)),
-            ?assertEqual(in_b, redwall:transactional(DbB, fun(Tx) -> redwall:get(Tx, k) end)),
-            ?assertEqual(not_found, redwall:transactional(DbA, fun(Tx) -> redwall:get(Tx, only_b) end)),
+            ?assertEqual(in_a, redwall:transactional(DbA, fun(Tx) -> redwall:wait(redwall:get(Tx, k)) end)),
+            ?assertEqual(in_b, redwall:transactional(DbB, fun(Tx) -> redwall:wait(redwall:get(Tx, k)) end)),
+            ?assertEqual(not_found, redwall:transactional(DbA, fun(Tx) -> redwall:wait(redwall:get(Tx, only_b)) end)),
             %% Each cluster has its own storage engine.
             ?assertMatch(#{storage_engine := ets, storage_durability := memory}, redwall_status:status(#{cluster => a})),
             ?assertMatch(#{storage_engine := redwall_storage_test_engine, storage_durability := disk}, redwall_status:status(#{cluster => b})),
@@ -804,15 +804,15 @@ two_clusters_test_() ->
             exit(hd(maps:get(proxies, redwall_worker:db_info(WorkerA))), kill),
             #{epoch := 2} = await_epoch(WorkerA, 2),
             ?assertMatch(#{epoch := 1}, redwall_worker:db_info(WorkerB)),
-            ?assertEqual(in_a, redwall:transactional(DbA, fun(Tx) -> redwall:get(Tx, k) end)),
-            ?assertEqual(in_b, redwall:transactional(DbB, fun(Tx) -> redwall:get(Tx, k) end)),
+            ?assertEqual(in_a, redwall:transactional(DbA, fun(Tx) -> redwall:wait(redwall:get(Tx, k)) end)),
+            ?assertEqual(in_b, redwall:transactional(DbB, fun(Tx) -> redwall:wait(redwall:get(Tx, k)) end)),
             %% Cluster a stops. Cluster b runs, and `open/0' opens it.
             ok = redwall:stop_cluster(a),
             ?assertEqual([b], redwall_cluster:names()),
             ?assertEqual(undefined, whereis(WorkerA)),
             ?assertMatch(#{epoch := 1}, redwall_worker:db_info(WorkerB)),
-            ?assertEqual(in_b, redwall:transactional(DbB, fun(Tx) -> redwall:get(Tx, k) end)),
-            ?assertEqual(in_b, redwall:transactional(redwall:open(), fun(Tx) -> redwall:get(Tx, k) end))
+            ?assertEqual(in_b, redwall:transactional(DbB, fun(Tx) -> redwall:wait(redwall:get(Tx, k)) end)),
+            ?assertEqual(in_b, redwall:transactional(redwall:open(), fun(Tx) -> redwall:wait(redwall:get(Tx, k)) end))
         after
             _ = application:stop(redwall),
             exit(StateA, kill),
@@ -851,7 +851,7 @@ pop() ->
             ok = await(fun() -> lists:all(fun(Count) -> Count =< 1 end, Records()) end, 300),
             [First | _] = Popped(),
             ?assert(First > 0, First),
-            ?assertEqual({k, 3}, redwall:transactional(Db, fun(Tx) -> {k, redwall:get(Tx, {k, 3})} end)),
+            ?assertEqual({k, 3}, redwall:transactional(Db, fun(Tx) -> {k, redwall:wait(redwall:get(Tx, {k, 3}))} end)),
             %% A StorageServer of the list does not run: no pop.
             exit(S2, kill),
             lists:foreach(Commit, lists:seq(6, 10)),
@@ -868,7 +868,7 @@ pop() ->
             ok = redwall_cstate:storage(Coordinators, node_b, S3, 1000),
             ok = await(fun() -> lists:all(fun(Count) -> Count =< 1 end, Records()) end, 300),
             Db3 = redwall:open(#{proxy => fun() -> hd(maps:get(proxies, redwall_worker:db_info(?WORKER))) end, storage => S3}),
-            ?assertEqual([3, 8], redwall:transactional(Db3, fun(Tx) -> [redwall:get(Tx, {k, 3}), redwall:get(Tx, {k, 8})] end)),
+            ?assertEqual([3, 8], redwall:transactional(Db3, fun(Tx) -> [redwall:wait(redwall:get(Tx, {k, 3})), redwall:wait(redwall:get(Tx, {k, 8}))] end)),
             exit(S3, kill)
         after
             exit(S1, kill),

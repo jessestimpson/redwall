@@ -420,7 +420,7 @@ controller() ->
         %% The leader stops. The other candidate recruits the epoch 2.
         exit(Leader, kill),
         #{term := 2, epoch := 2} = await_epoch(redwall_worker_test, 2),
-        ?assertEqual(1, redwall:transactional(Db, fun(Tx) -> redwall:get(Tx, a) end)),
+        ?assertEqual(1, redwall:transactional(Db, fun(Tx) -> redwall:wait(redwall:get(Tx, a)) end)),
         ok = redwall_storage:stop(Storage)
     after
         [unlink(Pid) || Pid <- [A, B, Worker]],
