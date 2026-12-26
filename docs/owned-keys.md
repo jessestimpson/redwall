@@ -158,25 +158,26 @@ One transaction of the cleanup of the session `Id` performs these steps:
 3. Clear the ownership rows of step 1.
 4. If step 1 returned fewer than `batch` rows, clear the end record.
 
-The ClusterController runs the cleanup in this way:
+The ClusterController runs the cleanup.
 
-- The leader learns the end records from each transaction of `manage/3`, which
-  reads them with a range read. A new leader therefore finds the end records of
-  an earlier leader with its first transaction.
-- A temporary process performs each transaction of the cleanup, and one
-  transaction runs at a time. The process is not the process of the transactions
-  for the sessions (`session_job`), so a long cleanup does not delay the start or
-  the end of another session.
-- The leader takes the sessions with an end record in turn, so that a session
-  whose cleanup fails does not stop the cleanup of another session.
-- If the process stops, or a transaction has no result, the leader starts the
-  next transaction at the next poll or registration. The end record is still in
-  the database.
-- The leader stops a process that has run for 5 seconds, or whose Proxy is not
-  the Proxy of the epoch.
-- The read of the end records in `manage/3` is a snapshot read, so that a
-  transaction of the cleanup does not conflict with the start or the end of a
-  session.
+**End records.** The leader learns the end records from each transaction of
+`manage/3`, which reads them with a range read. A new leader therefore finds
+the end records of an earlier leader with its first transaction. The read of
+the end records in `manage/3` is a snapshot read, so that a transaction of the
+cleanup does not conflict with the start or the end of a session.
+
+**Process of the cleanup.** A temporary process performs each transaction of
+the cleanup, and one transaction runs at a time. The process is not the
+process of the transactions for the sessions (`session_job`), so a long
+cleanup does not delay the start or the end of another session. The leader
+stops a process that has run for 5 seconds, or whose Proxy is not the Proxy of
+the epoch. If the process stops, or a transaction has no result, the leader
+starts the next transaction at the next poll or registration. The end record
+is still in the database.
+
+**Order of the sessions.** The leader takes the sessions with an end record in
+turn, so that a session whose cleanup fails does not stop the cleanup of
+another session.
 
 The transactions of the cleanup do not compare the term of the leader. Two
 leaders can clean one session at the same time. Both clear only keys of a

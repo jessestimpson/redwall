@@ -39,19 +39,20 @@ record.
 | The Resolver checks a transaction against the earlier admitted transactions of its batch | Yes | Yes (`checkIntraBatchConflicts` in `fdbserver/SkipList.cpp`) |
 | The writes of a rejected transaction give no conflict | Yes | Yes |
 
-- When a StorageServer is behind the commits, a transaction waits before
-  the Proxy adds it to a batch. If too many transactions wait, the Proxy
-  answers `{error, process_behind}`, and the transaction is not
-  committed. See [commit-rate.md](commit-rate.md).
-- The index of a transaction is its position in the batch, from 0.
-  `redwall_epoch:commit_with_index/3` returns the LSN and the index. The
-  pair of the LSN and the index gives the order of all committed
-  transactions.
-- When two transactions of a batch write one key, the StorageServer keeps
-  the value of the transaction with the higher index.
-- The rules in the table are taken from the named functions of
-  FoundationDB 7.3. The default values of the knobs of FoundationDB are
-  not taken from the source.
+**Overload.** When a StorageServer is behind the commits, a transaction waits
+before the Proxy adds it to a batch. If too many transactions wait, the Proxy
+answers `{error, process_behind}`, and the transaction is not committed. See
+[commit-rate.md](commit-rate.md).
+
+**Order in a batch.** The index of a transaction is its position in the batch,
+from 0. `redwall_epoch:commit_with_index/3` returns the LSN and the index. The
+pair of the LSN and the index gives the order of all committed transactions.
+When two transactions of a batch write one key, the StorageServer keeps the
+value of the transaction with the higher index.
+
+**Sources.** The rules in the table are taken from the named functions of
+FoundationDB 7.3. The default values of the knobs of FoundationDB are not
+taken from the source.
 
 Because of step 4, the Sequencer knows that an LSN is committed before any
 client does. A client that starts after an answer gets a read version at
@@ -125,61 +126,85 @@ The Resolver follows Algorithm 1 of the paper (section 2.4.2). It keeps,
 for each key range, the commit version of the last transaction that wrote
 the range.
 
-- A transaction has read keys and read ranges. The read range
-  `{Begin, End}` has every key `K` with `Begin =< K` and `K < End`, in the
-  order of Erlang terms.
-- A transaction has a conflict if a key that it read, alone or in a read
-  range, has a commit version above the read version of the transaction.
-- A read range has the keys without a value. A transaction that reads a
-  range gets a conflict when another transaction writes a new key in the
-  range.
-- A transaction with read keys or read ranges and a read version below
-  the MVCC window is too old.
-- A request has the transactions of one batch of the Proxy. The Resolver
-  checks them in the order of the batch. A transaction has a conflict
-  with an earlier transaction of the batch that the Resolver admitted.
-- `redwall_storage:read_range/4` reads the keys of a range at a read
-  version.
-- The Resolver handles the commit versions in their order. A request that
-  arrives before the request with the previous version waits.
-- The Resolver keeps the written keys and the written ranges in different
-  ETS tables of the kind `ordered_set`. The table of the written keys has
-  one row for each key, with its commit version. The table of the written
-  ranges has the bounds of the ranges, with the commit version from each
-  bound to the next bound. A read has a conflict if one of the two tables
-  has a version above the read version for a key of the read.
-- Two further ETS tables have the keys and the bounds in the order of
-  their versions. A row of the table of the keys has at most 100 keys of
-  one batch. The Resolver removes versions below the MVCC window once for
-  each batch, before the checks of the batch.
-- A benchmark on 2026-11-23 compared ETS tables with two structures of
-  `gb_trees`. With the ETS tables, the Resolver had no garbage collection
-  of 2 ms or more, and the p99.9 of a batch was 174 us against about
-  6 ms. At that time, a written key was a range with two bounds.
-- A benchmark on 2026-12-22 compared the table of the written keys with
-  the earlier structure, with 256 clients that wrote 10 keys in each
-  transaction and a full MVCC window. The mean of two runs rose from
-  12,262 to 26,356 transactions per second.
-- A benchmark on 2026-12-26 compared rows with the keys of one batch with
-  the earlier rows, which had the keys of one transaction. The MVCC
-  window was full, and each value is the mean of 4 runs. The number of
-  transactions per second did not change by more than it varied between
-  runs, because the process of the epoch did not limit it.
+### Conflict rule
 
-  | Transaction | Clients | Conflict check for each transaction, rows of one transaction | Conflict check for each transaction, rows of one batch |
-  |---|---|---|---|
-  | Sets 1 key | 256 | 4.5 us | 2.9 us |
-  | Sets 1 key | 1,024 | 4.6 us | 2.8 us |
-  | Sets 1 key | 4,096 | 4.6 us | 3.0 us |
-  | Sets 10 keys | 256 | 20.0 us | 17.0 us |
+A transaction has read keys and read ranges. The read range `{Begin, End}`
+has every key `K` with `Begin =< K` and `K < End`, in the order of Erlang
+terms. `redwall_storage:read_range/4` reads the keys of a range at a read
+version.
 
-- The Resolver removes at most 100 entries for each batch, and at most 4
-  more for each key and each key range that the batch writes. An
-  entry below the MVCC window that is still in the tables changes no
-  result. Without the limit, the first commit after a time without a
-  commit removes every entry. The Resolver removes the written keys in
-  groups of at most 100, so it can remove up to 99 entries more than the
-  limit. In a benchmark on 2026-12-22, 256 clients
-  wrote 10 keys in each transaction for 6 seconds, and no client
-  committed in the next 6 seconds. The longest conflict check of a batch
-  after that time was 1,196 ms without the limit and 0.35 ms with it.
+A transaction has a conflict if a key that it read, alone or in a read
+range, has a commit version above the read version of the transaction. A
+read range includes the keys without a value. A transaction that reads a
+range therefore gets a conflict when another transaction writes a new key
+in the range.
+
+A transaction with read keys or read ranges and a read version below the
+MVCC window is too old.
+
+### Order of the checks
+
+A request has the transactions of one batch of the Proxy. The Resolver
+checks them in the order of the batch. A transaction also has a conflict
+with an earlier transaction of the batch that the Resolver admitted.
+
+The Resolver handles the commit versions in their order. A request that
+arrives before the request with the previous version waits.
+
+### Tables
+
+The Resolver has four ETS tables of the kind `ordered_set`.
+
+| Table | Content |
+|---|---|
+| Written keys | One row for each key, with its commit version |
+| Written ranges | The bounds of the ranges, with the commit version from each bound to the next bound |
+| Keys by version | The written keys in the order of their versions. A row has at most 100 keys of one batch |
+| Bounds by version | The bounds in the order of their versions |
+
+A read has a conflict if the table of the written keys or the table of the
+written ranges has a version above the read version for a key of the read.
+The Resolver uses the two tables in the order of the versions to remove
+old entries.
+
+### Removal of old versions
+
+The Resolver removes versions below the MVCC window once for each batch,
+before the checks of the batch. An entry below the MVCC window that is
+still in the tables changes no result.
+
+The Resolver removes at most 100 entries for each batch, and at most 4
+more for each key and each key range that the batch writes. The Resolver
+removes the written keys in groups of at most 100, so it can remove up to
+99 entries more than the limit. Without the limit, the first commit after
+a time without a commit removes every entry.
+
+### Benchmarks of the Resolver
+
+**ETS tables, 2026-11-23.** The benchmark compared ETS tables with two
+structures of `gb_trees`. With the ETS tables, the Resolver had no garbage
+collection of 2 ms or more, and the p99.9 of a batch was 174 us against
+about 6 ms. At that time, a written key was a range with two bounds.
+
+**Table of the written keys, 2026-12-22.** The benchmark compared the table
+of the written keys with the earlier structure. 256 clients wrote 10 keys
+in each transaction, and the MVCC window was full. The mean of two runs
+rose from 12,262 to 26,356 transactions per second.
+
+**Limit of the removal, 2026-12-22.** 256 clients wrote 10 keys in each
+transaction for 6 seconds, and no client committed in the next 6 seconds.
+The longest conflict check of a batch after that time was 1,196 ms without
+the limit and 0.35 ms with it.
+
+**Rows with the keys of one batch, 2026-12-26.** The benchmark compared
+rows with the keys of one batch with the earlier rows, which had the keys
+of one transaction. The MVCC window was full, and each value is the mean of
+4 runs. The number of transactions per second did not change by more than
+it varied between runs, because the process of the epoch did not limit it.
+
+| Transaction | Clients | Conflict check for each transaction, rows of one transaction | Conflict check for each transaction, rows of one batch |
+|---|---|---|---|
+| Sets 1 key | 256 | 4.5 us | 2.9 us |
+| Sets 1 key | 1,024 | 4.6 us | 2.8 us |
+| Sets 1 key | 4,096 | 4.6 us | 3.0 us |
+| Sets 10 keys | 256 | 20.0 us | 17.0 us |

@@ -108,60 +108,67 @@ Dependencies with a `VERIFIED.md`:
 |---|---|---|---|---|
 | [peace](https://github.com/jessestimpson/peace/blob/main/VERIFIED.md) | The commit that `coordinators/redwall_peace/rebar.config` fixes. The `dst` profile of `rebar.config` fixes the same commit, for the `SIM`, `TRACE` and `PORC` runs. Only the application `redwall_peace` depends on peace. | `C1`, `C2`, `C3`, `K1`, `K2`, `K4`, `K5`, `D1`, `D2`, `L1`, `L2`, `L3`, `M1`, `M3`, `M4`, `I1`, `I2` | The coordinated state of a cluster with `redwall_peace`, which is assumption `A1`. The coordinators are a peace cluster with majority quorums, the write-ahead log backend, no read leases and no sessions. A value is proposed with `peace:propose/3` and read with `peace:consistent_query/3`. `redwall_peace:change/2` changes the members with `peace:change_members/4`, and `redwall_peace:replace/2` replaces a member with `peace:replace_member/3`. Both then wait until every coordinator has a commit index at or above the commit index of the leader, which they read with `peace:overview/1`. | `TLC`: assumed. `Recovery.tla` has one register with the atomic operations `LockCState` and `WriteCState`. `SIM`: replaced by one `redwall_cstate_local` process in 101 tests, and included in the 11 tests with the name `peace_`, in the test `mixed_peace_faults_test_` and in the 3 tests of the planted defects `no_list_write`, `fixed_coordinators` and `no_apply_wait`. `TRACE`: included in 40 of the 220 runs of `V1`. `PORC`: included in 40 of the 400 runs of `X6`. `GEN`: replaced by a `redwall_cstate_local` process in the tests of `C1`, `C2`, `C5` and `X4`, and not used in the tests of `T3`. |
 
-Comparison of the use with the bounds of the entries relied on:
+The following paragraphs compare the use of peace with the bounds of the
+entries relied on.
 
-- redwall uses majority quorums. The entries of peace cover majority
-  quorums with 3 and 5 servers. The example configuration of redwall has
-  3 coordinators.
-- redwall proposes a value again after a timeout, without a session. The
-  entry `S1` of peace is therefore not relied on. Each value of the
-  coordinated state is a compare-and-set, and a value that is applied a
-  second time for the same owner gives the same reply and does not change
-  the state. No check of redwall plants a second application of a value.
-- `redwall_peace:change/2` changes the members of the peace
-  cluster with majority quorums. `M1` covers 1 change between 2
-  configurations of 3 acceptors in a model. `M3` and `M4` cover changes
-  in the code.
-- `redwall_peace:replace/2` asks for a replacement as an operator,
-  with `peace:replace_member/3`. The `VERIFIED.md` of peace lists this
-  form of replacement under "Not verified": the model `Replace.tla` does
-  not contain a replacement without a challenge. `I1` and `I2` cover the
-  replacement that a server asks for itself. `P4` and `P5` test this form
-  in the simulation of redwall.
-- peace answers a change of the members when the leader has decided the
-  final configuration. The other servers can still have the joint
-  configuration. The simulation of redwall found that a second loss of
-  data at that time leaves the cluster without a quorum for a candidate.
-  `change/2` and `replace/2` therefore wait until every coordinator has
-  applied the configuration. The wait uses the key `commit_index` of
-  `peace:overview/1`, which peace documents as a function for people and
-  for tests. No entry of peace covers `peace:overview/1`.
-- `redwall_peace:form/1` calls `peace:trigger_election/1` after
-  `peace:form_cluster/3` when the key `leader` of `peace:overview/1` is
-  `undefined`. A campaign that peace starts this way has no pre-vote.
-  peace states that a campaign is always safe. No entry of peace covers
-  `peace:trigger_election/1`. The example-based test
-  `form_election_test_` shows that `form/1`
-  returns `ok` within its time limit of 5 s when the election timeout is
-  60 s.
-- peace states that its assumption about stored state does not hold for
-  a loss of power on macOS: Erlang/OTP 25 and later sync a file there
-  with a call that does not wait for the disk. The coordinated state of
-  redwall on a peace cluster has the same limit on macOS.
-- peace sends a request to the servers of a list in order. peace sends
-  the request to the next server after `{not_leader, undefined}`, after
-  `noproc`, and when the caller cannot connect to the node of a server.
-  Versions of peace before commit `2cdddf0` returned
-  `{error, {server_down, {nodedown, Node}}}` for a server on a node that
-  does not run, and every read and write through a list with that server
-  first failed. redwall relies on this behaviour: the coordinators of a
-  list stay reachable when the node of the first coordinator does not
-  run. No entry of peace covers it. The example-based test
-  `local_coordinator_test_` reads through such a list, on one Erlang node
-  without distribution.
-- No check supports the statement that the entries relied on provide
-  assumption `A1`. The `SIM` tests with a peace cluster test redwall and
-  peace together. See `P1` to `P5`.
+**Quorums.** redwall uses majority quorums. The entries of peace cover
+majority quorums with 3 and 5 servers. The example configuration of redwall
+has 3 coordinators.
+
+**Repeated proposals.** redwall proposes a value again after a timeout,
+without a session. The entry `S1` of peace is therefore not relied on. Each
+value of the coordinated state is a compare-and-set, and a value that is
+applied a second time for the same owner gives the same reply and does not
+change the state. No check of redwall plants a second application of a value.
+
+**Change of the members.** `redwall_peace:change/2` changes the members of the
+peace cluster with majority quorums. `M1` covers 1 change between 2
+configurations of 3 acceptors in a model. `M3` and `M4` cover changes in the
+code.
+
+**Replacement of a member.** `redwall_peace:replace/2` asks for a replacement
+as an operator, with `peace:replace_member/3`. The `VERIFIED.md` of peace
+lists this form of replacement under "Not verified": the model `Replace.tla`
+does not contain a replacement without a challenge. `I1` and `I2` cover the
+replacement that a server asks for itself. `P4` and `P5` test this form in the
+simulation of redwall.
+
+**Wait after a change.** peace answers a change of the members when the leader
+has decided the final configuration. The other servers can still have the
+joint configuration. The simulation of redwall found that a second loss of
+data at that time leaves the cluster without a quorum for a candidate.
+`change/2` and `replace/2` therefore wait until every coordinator has applied
+the configuration. The wait uses the key `commit_index` of `peace:overview/1`,
+which peace documents as a function for people and for tests. No entry of
+peace covers `peace:overview/1`.
+
+**Start of the cluster.** `redwall_peace:form/1` calls
+`peace:trigger_election/1` after `peace:form_cluster/3` when the key `leader`
+of `peace:overview/1` is `undefined`. A campaign that peace starts this way
+has no pre-vote. peace states that a campaign is always safe. No entry of
+peace covers `peace:trigger_election/1`. The example-based test
+`form_election_test_` shows that `form/1` returns `ok` within its time limit
+of 5 s when the election timeout is 60 s.
+
+**Loss of power on macOS.** peace states that its assumption about stored
+state does not hold for a loss of power on macOS: Erlang/OTP 25 and later sync
+a file there with a call that does not wait for the disk. The coordinated
+state of redwall on a peace cluster has the same limit on macOS.
+
+**Order of the servers.** peace sends a request to the servers of a list in
+order. peace sends the request to the next server after
+`{not_leader, undefined}`, after `noproc`, and when the caller cannot connect
+to the node of a server. Versions of peace before commit `2cdddf0` returned
+`{error, {server_down, {nodedown, Node}}}` for a server on a node that does
+not run, and every read and write through a list with that server first
+failed. redwall relies on this behaviour: the coordinators of a list stay
+reachable when the node of the first coordinator does not run. No entry of
+peace covers it. The example-based test `local_coordinator_test_` reads
+through such a list, on one Erlang node without distribution.
+
+**Assumption `A1`.** No check supports the statement that the entries relied
+on provide assumption `A1`. The `SIM` tests with a peace cluster test redwall
+and peace together. See `P1` to `P5`.
 
 Dependencies without a `VERIFIED.md`. No check in redwall verifies the
 behaviour assumed.

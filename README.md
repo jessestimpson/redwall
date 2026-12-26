@@ -13,25 +13,27 @@ transaction system of FoundationDB, and follows this paper:
 > Zhou et al., "FoundationDB: A Distributed Unbundled Transactional Key
 > Value Store", SIGMOD 2021.
 
-- A transaction has strict serializability. The client reads at a read
-  version, and a commit fails if another transaction has written a key
-  that the transaction read.
-- The client has the function names of
-  [erlfdb](https://github.com/foundationdb-beam/erlfdb), the Erlang
-  client of FoundationDB.
-- The Coordinators keep the coordinated state in a consensus system. The
-  application redwall has no dependencies. The directory
-  [coordinators/](coordinators) has one application for each supported
-  system: [redwall_peace](coordinators/redwall_peace) for
-  [peace](https://github.com/jessestimpson/peace),
-  [redwall_postgres](coordinators/redwall_postgres) for PostgreSQL,
-  [redwall_erlfdb](coordinators/redwall_erlfdb) for FoundationDB, and
-  [redwall_ra](coordinators/redwall_ra) for
-  [ra](https://github.com/rabbitmq/ra). Another application can define a
-  module for another system, with the behaviour
-  `redwall_cstate_backend`.
-- A cluster is configured with a storage engine. redwall has one
-  engine, `ets`, which keeps the data in memory. See "Limitations".
+A transaction has strict serializability. The client reads at a read version,
+and a commit fails if another transaction has written a key that the
+transaction read.
+
+The client has the function names of
+[erlfdb](https://github.com/foundationdb-beam/erlfdb), the Erlang client of
+FoundationDB.
+
+The Coordinators keep the coordinated state in a consensus system. The
+application redwall has no dependencies. The directory
+[coordinators/](coordinators) has one application for each supported system:
+[redwall_peace](coordinators/redwall_peace) for
+[peace](https://github.com/jessestimpson/peace),
+[redwall_postgres](coordinators/redwall_postgres) for PostgreSQL,
+[redwall_erlfdb](coordinators/redwall_erlfdb) for FoundationDB, and
+[redwall_ra](coordinators/redwall_ra) for
+[ra](https://github.com/rabbitmq/ra). Another application can define a module
+for another system, with the behaviour `redwall_cstate_backend`.
+
+A cluster is configured with a storage engine. redwall has one engine, `ets`,
+which keeps the data in memory. See "Limitations".
 
 The directory [layers/](layers) has applications on redwall:
 [redwall_registry](layers/redwall_registry) is a process registry for a
@@ -183,7 +185,7 @@ has two required functions:
 | `read/2` | Returns the record with a linearizable read |
 | `propose/3` | Replaces the record with the result of `redwall_cstate:transition/2` in one atomic step |
 
-Two ideas for this approach:
+Three ideas for this approach:
 
 - **A database cache.** Keep the rows that the application reads often in
   redwall, on the nodes of the application. A transaction reads and
@@ -199,6 +201,9 @@ Two ideas for this approach:
   worker ends. The processes also exist only in memory, so a registry
   needs no data on a disk. The application
   [redwall_registry](layers/redwall_registry) is such a registry.
+- **Rate limiting.** Increment counters cluster-wide for incoming traffic
+  and use those values to make decisions about rejecting requests beyond
+  a certain application-specified rate.
 
 Limitations of this approach:
 
@@ -212,64 +217,39 @@ Limitations of this approach:
   [Loss of every node](docs/cluster.md#loss-of-every-node).
 - While the database is not available, redwall cannot complete a recovery
   or elect a ClusterController.
-- Only unit tests cover `redwall_postgres` and `redwall_erlfdb`. No check of redwall covers a
-  module that you write.
+- redwall is verified with `redwall_peace`. Other coordinator backends are
+  minimally tested.
 
 [docs/cluster.md](docs/cluster.md#backend-of-the-coordinated-state) has
 the complete interface.
 
 ## Features
 
-- **Transactions.** Reads of keys and of key ranges, sets, clears and
-  clears of key ranges, with optimistic concurrency control and an MVCC
-  window of 5 seconds.
-- **Ordered keys.** A key is an Erlang term, and the keys are in the
-  order of Erlang terms. The tuple layer of erlfdb is the application
-  [redwall_tuple](layers/redwall_tuple).
-- **Reads without a message.** With the storage engine `ets`, a client
-  on the node of a StorageServer reads the ETS tables of the
-  StorageServer in its own process.
-- **Futures.** A read, a commit and `on_error/2` return a future, as in
-  erlfdb. A transaction can start several reads before it waits for the
-  first one.
-- **Range reads.** `redwall:get_range/4` has the options `limit` and
-  `reverse` of erlfdb, and `redwall:get_key/2` resolves a key selector.
-  The StorageServer reads only the keys of the result.
-- **Watches.** `redwall:watch/2` returns a future that becomes ready
-  when the value of a key changes, as a watch of FoundationDB does.
-- **Select.** `redwall:select/4` evaluates an ETS match spec on a key
-  range in the StorageServer. FoundationDB has no such read.
-- **Idempotency ids.** A transaction whose commit has no answer is not
-  applied a second time.
-- **Sessions.** A worker holds a session with the ClusterController.
-  A session can own keys of the application, and the ClusterController
-  clears the owned keys after the end of the session (`redwall_session`). A node that stops
-  can end its session at once with `redwall_session:close/2`. An application can
-  also give a session [owned keys](docs/cluster.md#owned-keys) outside the
-  range. FoundationDB has no such feature.
-- **Fault tolerance.** With the defaults, each log record is on 2 of 3
-  LogServers on different nodes. The cluster starts a new epoch after
-  the failure of a role. A new StorageServer copies the data from
-  another StorageServer.
-- **Storage engine.** A cluster is configured with a storage engine,
-  as a cluster of FoundationDB is. The engine `ets` keeps the data in
-  ETS tables in memory. A module with the behaviour
-  `redwall_storage_engine` is another engine.
-- **Limit of the commit rate.** The Proxy delays commits when a
-  StorageServer is behind them. See
-  [docs/commit-rate.md](docs/commit-rate.md).
-- **Status.** `redwall_status:status/1` returns the health of a cluster,
-  the number of nodes that can fail, and the nodes that are safe to
-  stop.
-- **Several clusters on one node.** `redwall:start_cluster/2` and
-  `redwall:stop_cluster/1` start and stop a cluster. Each cluster has
-  its own coordinators, roles, data and storage engine. The application
-  reads no application environment.
-- **Change of the coordinators.** With `redwall_peace`,
-  `redwall_peace:change/2`
-  changes the coordinators of a running cluster, and
-  `redwall_peace:replace/2` replaces a coordinator that lost its
-  data. Each node learns the new list from the coordinated state.
+### Data and transactions
+
+| Feature | Description |
+|---|---|
+| Transactions | Reads of keys and of key ranges, sets, clears and clears of key ranges, with optimistic concurrency control and an MVCC window of 5 seconds |
+| Ordered keys | A key is an Erlang term, and the keys are in the order of Erlang terms. The tuple layer of erlfdb is the application [redwall_tuple](layers/redwall_tuple) |
+| Range reads | `redwall:get_range/4` has the options `limit` and `reverse` of erlfdb, and `redwall:get_key/2` resolves a key selector. The StorageServer reads only the keys of the result |
+| Reads without a message | With the storage engine `ets`, a client on the node of a StorageServer reads the ETS tables of the StorageServer in its own process |
+| [Futures](docs/client.md#futures) | A read, a commit and `on_error/2` return a future, as in erlfdb. A transaction can start several reads before it waits for the first one |
+| [Watches](docs/client.md#watches) | `redwall:watch/2` returns a future that becomes ready when the value of a key changes, as a watch of FoundationDB does |
+| [Select](docs/storage-server.md#select) | `redwall:select/4` evaluates an ETS match spec on a key range in the StorageServer. FoundationDB has no such read |
+| [Idempotency ids](docs/client.md#idempotency-ids) | A transaction whose commit has no answer is not applied a second time |
+
+### Clusters and operations
+
+| Feature | Description |
+|---|---|
+| Fault tolerance | With the defaults, each log record is on 2 of 3 LogServers on different nodes. The cluster starts a new epoch after the failure of a role. A new StorageServer copies the data from another StorageServer |
+| [Sessions](docs/cluster.md#sessions) | A worker holds a session with the ClusterController (`redwall_session`). A node that stops can end its session at once with `redwall_session:close/2`. FoundationDB has no such feature |
+| [Owned keys](docs/cluster.md#owned-keys) | A session can own keys of the application. The ClusterController clears the owned keys after the end of the session |
+| [Storage engine](docs/storage-server.md#the-storage-engine) | A cluster is configured with a storage engine, as a cluster of FoundationDB is. The engine `ets` keeps the data in ETS tables in memory. A module with the behaviour `redwall_storage_engine` is another engine |
+| [Limit of the commit rate](docs/commit-rate.md) | The Proxy delays commits when a StorageServer is behind them |
+| [Status](docs/cluster.md#status) | `redwall_status:status/1` returns the health of a cluster, the number of nodes that can fail, and the nodes that are safe to stop |
+| Several clusters on one node | `redwall:start_cluster/2` and `redwall:stop_cluster/1` start and stop a cluster. Each cluster has its own coordinators, roles, data and storage engine. The application reads no application environment |
+| [Change of the coordinators](docs/cluster.md#change-of-the-coordinators) | `redwall_peace:change/2` changes the coordinators of a running cluster, and `redwall_peace:replace/2` replaces a coordinator that lost its data. Each node learns the new list from the coordinated state |
 
 ## Architecture
 
@@ -384,7 +364,9 @@ The most important limitations are:
 
 [docs/limitations.md](docs/limitations.md) has the complete list.
 
-## Commands
+## Development
+
+### Commands
 
 | Command | Meaning |
 |---|---|
@@ -406,21 +388,18 @@ The most important limitations are:
 | `make tlc` | Run the quick TLC configs |
 | `make tlc-long` | Run the 2 TLC configs with three epochs |
 
-## Requirements
+### Build Requirements
 
-- Erlang/OTP 28 and rebar3.
-- Go, for `make porcupine` only.
-- The programs of a PostgreSQL server, for `make coordinators` only. The
-  tests start a server of their own. `PG_BIN` names the directory of the
-  programs if the tests do not find it.
-- The client and the server of FoundationDB, for
-  `make coordinators-erlfdb` only. The tests start a server of their own.
-  `FDBSERVER` and `FDBCLI` name the programs if the tests do not find
-  them.
-- Java, for `make trace`, `make tlc` and `make tlc-long`.
+| Requirement | Needed for | Notes |
+|---|---|---|
+| Erlang/OTP 28 and rebar3 | Every command | |
+| Go | `make porcupine` | |
+| The programs of a PostgreSQL server | `make coordinators` | The tests start a server of their own. `PG_BIN` names the directory of the programs if the tests do not find it |
+| The client and the server of FoundationDB | `make coordinators-erlfdb` | The tests start a server of their own. `FDBSERVER` and `FDBCLI` name the programs if the tests do not find them |
+| Java | `make trace`, `make tlc` and `make tlc-long` | |
 - Java 11 or later for the TLC targets. The TLC jar is in `formal/vendor`.
 
-## Source layout
+### Source layout
 
 | Path | Contents |
 |---|---|
