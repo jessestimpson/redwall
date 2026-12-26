@@ -642,13 +642,18 @@ lifecycle(Db) ->
 %% The StorageServer has an MVCC window of 20 versions. A transaction with
 %% an old read version has the error 1007 for a read, and `transactional/2'
 %% runs the function again with a new read version.
-too_old(Db) ->
+too_old(Db = {redwall_database, #{storage := Storage}}) ->
     Tx = redwall:create_transaction(Db),
     Old = redwall:wait(redwall:get_read_version(Tx)),
     [ok = redwall:transactional(Db, fun(T) -> redwall:set(T, x, N) end) || N <- lists:seq(1, 40)],
     %% A read at a new read version returns when the StorageServer has
     %% applied the 40 records.
     ?assertEqual(40, redwall:transactional(Db, fun(T) -> redwall:wait(redwall:get(T, x)) end)),
+    %% The StorageServer publishes the version of a record before it raises
+    %% its oldest version, in one callback. A direct read between the two
+    %% at the old read version returns the value of that version. The
+    %% answer to `info/1' comes after the callback.
+    _ = redwall_storage:info(Storage),
     ?assertError({redwall_error, 1007}, redwall:wait(redwall:get(Tx, x))),
     ?assertError({redwall_error, 1007}, redwall:get_range(Tx, a, z)),
     Count = counters:new(1, []),
@@ -1411,7 +1416,10 @@ futures(Db = {redwall_database, Servers = #{storage := Storage, proxy := Proxy}}
     ok = sys:suspend(Storage),
     ok = sys:resume(Proxy),
     ?assert(is_integer(redwall:wait(Version))),
-    ?assertEqual({message_queue_len, 4}, process_info(Storage, message_queue_len)),
+    %% The queue can also have a message of the timer of the StorageServer
+    %% or an answer of a LogServer, so the test counts the requests only.
+    {messages, Queue} = process_info(Storage, messages),
+    ?assertEqual(4, length([Request || {'$gen_call', _From, Request} <- Queue]), Queue),
     Second = redwall:get(Tx, 5),
     ok = redwall:set(Tx, 5, mine),
     ?assertEqual(mine, redwall:get(Tx, 5)),
