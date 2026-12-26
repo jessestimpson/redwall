@@ -36,7 +36,7 @@ resolver() {
 client='{generator, fun redwall_tests:client_test_/0}'
 
 mkdir mutant
-for test in "$(resolver random_test)" "$(resolver random_window_test)" "$(resolver random_backlog_test)" "$client"; do
+for test in "$(resolver random_test)" "$(resolver random_window_test)" "$(resolver random_backlog_test)" "$(resolver random_batch_test)" "$client"; do
     if ! run_test "$test"; then
         cat output.log
         echo "BROKEN   $test fails without a mutation"
@@ -93,6 +93,12 @@ mutate "$(resolver random_window_test)" random_window_test src/redwall_resolver.
 mutate "$(resolver random_backlog_test)" random_backlog_test src/redwall_resolver.erl \
     'ets:lookup_element(Keys, Key, 2, 0) =:= Version andalso' \
     'ets:lookup_element(Keys, Key, 2, 0) >= Version andalso'
+
+# T3. The rows of `key_versions' have only the keys of the last admitted
+# transaction of a batch.
+mutate "$(resolver random_batch_test)" random_batch_test src/redwall_resolver.erl \
+    'lists:reverse(maps:get(writes, Transaction), Written)' \
+    'lists:reverse(maps:get(writes, Transaction), [])'
 
 # C1. A select includes the end of the range.
 mutate "$client" select_random src/redwall_storage_ets.erl \

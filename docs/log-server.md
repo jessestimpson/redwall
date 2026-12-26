@@ -2,28 +2,28 @@
 
 A LogServer stores the log records of one epoch (paper, section 2.4.3).
 
-- A Proxy sends every record to every LogServer of the epoch. A record
-  carries its LSN, the previous LSN and the Known Committed Version (KCV)
-  of the Proxy. The LogServers that replicate the record receive the body.
-  The other LogServers receive an empty body.
-- A LogServer stores a record only when the previous LSN of the record is
-  the Durable Version (DV) of the LogServer. A record that arrives early
-  waits.
-- The Sequencer of a later epoch locks the LogServer. A locked LogServer
-  stores no more records. The answer to the lock contains the DV and the
-  KCV.
-- A locked LogServer does not answer the lock of a lower epoch.
-- A LogServer discards the records that every StorageServer of the
-  cluster has stored. See "Pop".
-- A LogServer answers a StorageServer with the records that the
-  StorageServer has not received. The LogServer ends the answer when the
-  size of the bodies reaches 500,000 bytes (`tail_bytes`). The
-  StorageServer asks for the next records after each answer. The LogServer
-  stores no record while it builds and sends an answer, so an answer
-  without a limit delays every commit.
+**Storage of a record.** A Proxy sends every record to every LogServer of the
+epoch. A record carries its LSN, the previous LSN and the Known Committed
+Version (KCV) of the Proxy. The LogServers that replicate the record receive
+the body. The other LogServers receive an empty body. A LogServer stores a
+record only when the previous LSN of the record is the Durable Version (DV) of
+the LogServer. A record that arrives early waits.
 
-The first four rules are the actions `Persist` and `LockLog` of the
-model.
+**Lock.** The Sequencer of a later epoch locks the LogServer. A locked
+LogServer stores no more records. The answer to the lock contains the DV and
+the KCV. A locked LogServer does not answer the lock of a lower epoch.
+
+These rules are the actions `Persist` and `LockLog` of the model.
+
+**Pop.** A LogServer discards the records that every StorageServer of the
+cluster has stored. See "Pop".
+
+**Answers to a StorageServer.** A LogServer answers a StorageServer with the
+records that the StorageServer has not received. The LogServer ends the answer
+when the size of the bodies reaches 500,000 bytes (`tail_bytes`). The
+StorageServer asks for the next records after each answer. The LogServer
+stores no record while it builds and sends an answer, so an answer without a
+limit delays every commit.
 
 ## LogServer processes
 
@@ -103,21 +103,22 @@ versions. This part is not in the paper.
 `redwall_log:info/1` has the popped version and the number of records
 of a LogServer in the keys `popped` and `records`.
 
-Limitations:
+### Limitations of the pop
 
-- After a pop, the discarded records are on the StorageServers only.
-  With the storage engine `ets`, a StorageServer keeps its data in
-  memory. If every StorageServer with these records stops while
-  LogServers run, the data is then lost. A new
-  StorageServer then applies no record, and the database is not reset.
-  Before the pop, a new StorageServer read every record from the
-  LogServers in this case.
-- A cluster with one StorageServer has no pop with the default of
-  `pop_storages`. The memory of its LogServers grows with each record.
-- A StorageServer without peers that needs a discarded record does not
-  continue.
-- A LogServer of an ended epoch keeps the records above its Known
-  Committed Version, and the coordinated state keeps the log system of
-  each ended epoch.
-- `formal/Recovery.tla` has no pop.
-- `redwall_status:status/1` does not report the popped versions.
+**Loss of data.** After a pop, the discarded records are on the StorageServers
+only. With the storage engine `ets`, a StorageServer keeps its data in memory.
+If every StorageServer with these records stops while LogServers run, the data
+is then lost. A new StorageServer then applies no record, and the database is
+not reset. Before the pop, a new StorageServer read every record from the
+LogServers in this case.
+
+**StorageServer without peers.** A StorageServer without peers that needs a
+discarded record does not continue.
+
+**Memory.** A cluster with one StorageServer has no pop with the default of
+`pop_storages`. The memory of its LogServers grows with each record. A
+LogServer of an ended epoch keeps the records above its Known Committed
+Version, and the coordinated state keeps the log system of each ended epoch.
+
+**Checks and status.** `formal/Recovery.tla` has no pop.
+`redwall_status:status/1` does not report the popped versions.

@@ -20,6 +20,7 @@ client_test_() ->
         fun(Db) -> {timeout, 30, fun() -> too_old(Db) end} end,
         fun(Db) -> {timeout, 30, fun() -> replicas(Db) end} end,
         fun(Db) -> {timeout, 30, fun() -> replica_behind(Db) end} end,
+        fun(Db) -> {timeout, 30, fun() -> kept_handles(Db) end} end,
         fun(Db) -> {timeout, 30, fun() -> select(Db) end} end,
         fun(Db) -> {timeout, 60, fun() -> select_random(Db) end} end,
         fun(Db) -> {timeout, 60, fun() -> idempotency(Db) end} end,
@@ -641,13 +642,18 @@ lifecycle(Db) ->
 %% The StorageServer has an MVCC window of 20 versions. A transaction with
 %% an old read version has the error 1007 for a read, and `transactional/2'
 %% runs the function again with a new read version.
-too_old(Db) ->
+too_old(Db = {redwall_database, #{storage := Storage}}) ->
     Tx = redwall:create_transaction(Db),
     Old = redwall:wait(redwall:get_read_version(Tx)),
     [ok = redwall:transactional(Db, fun(T) -> redwall:set(T, x, N) end) || N <- lists:seq(1, 40)],
     %% A read at a new read version returns when the StorageServer has
     %% applied the 40 records.
     ?assertEqual(40, redwall:transactional(Db, fun(T) -> redwall:wait(redwall:get(T, x)) end)),
+    %% The StorageServer publishes the version of a record before it raises
+    %% its oldest version, in one callback. A direct read between the two
+    %% at the old read version returns the value of that version. The
+    %% answer to `info/1' comes after the callback.
+    _ = redwall_storage:info(Storage),
     ?assertError({redwall_error, 1007}, redwall:wait(redwall:get(Tx, x))),
     ?assertError({redwall_error, 1007}, redwall:get_range(Tx, a, z)),
     Count = counters:new(1, []),
@@ -722,6 +728,71 @@ replica_behind({redwall_database, Servers = #{storage := First}}) ->
     Tx = redwall:create_transaction(Alone),
     ok = redwall:set_read_version(Tx, redwall:transactional(Db, fun(T) -> redwall:wait(redwall:get_read_version(T)) end)),
     ?assertError({redwall_error, 1009}, redwall:wait(redwall:get(Tx, a))).
+
+%% The node keeps the handle of a StorageServer for every transaction. A
+%% transaction reads from a StorageServer that does not answer a message.
+%% After a kill, the reads use the StorageServer that replaces it, under
+%% another pid and under the same registered name. The handles of the
+%% StorageServers that have stopped are removed.
+kept_handles({redwall_database, Servers = #{storage := First}}) ->
+    Name = redwall_tests_kept_handles,
+    Options = #{coordinators => coordinators(First), poll_ms => 5, mvcc_window => 20, name => Name},
+    Key = {redwall_storage, handles},
+    Kept = fun() -> maps:keys(persistent_term:get(Key, #{})) end,
+    Kill = fun(Pid) ->
+        Monitor = monitor(process, Pid),
+        true = exit(Pid, kill),
+        receive
+            {'DOWN', Monitor, process, Pid, _} -> ok
+        end
+    end,
+    Read = fun(Db) -> redwall:transactional(Db, fun(Tx) -> redwall:wait(redwall:get(Tx, a)) end) end,
+    ByName = redwall:open(Servers#{storage := Name}),
+    lists:foreach(
+        fun(N) ->
+            {ok, Storage} = redwall_storage:start(Options),
+            ByPid = redwall:open(Servers#{storage := Storage}),
+            ok = redwall:transactional(ByPid, fun(Tx) -> redwall:set(Tx, a, N) end),
+            %% The read of the new handle removes the handle of the
+            %% StorageServer of the previous round.
+            ?assertEqual(N, Read(ByName)),
+            {ok, _} = redwall_storage:kept_handle(Storage),
+            ?assert(lists:member(Storage, Kept())),
+            ?assertEqual([], [Pid || Pid <- Kept(), not is_process_alive(Pid)]),
+            Version = redwall:transactional(ByPid, fun(Tx) -> redwall:wait(redwall:get_read_version(Tx)) end),
+            ok = await_version(Storage, Version),
+            ok = sys:suspend(Storage),
+            lists:foreach(
+                fun(Db) ->
+                    Tx = redwall:create_transaction(Db),
+                    ok = redwall:set_read_version(Tx, Version),
+                    ?assertEqual(N, redwall:wait(redwall:get(Tx, a)))
+                end,
+                [ByName, ByPid]
+            ),
+            ok = Kill(Storage),
+            Tx = redwall:create_transaction(ByPid),
+            ok = redwall:set_read_version(Tx, Version),
+            ?assertError({redwall_error, 1037}, redwall:wait(redwall:get(Tx, a))),
+            ?assertNot(lists:member(Storage, Kept())),
+            %% An even round writes the handle again, as if no client had
+            %% read after the kill. The next round then removes it.
+            case N rem 2 of
+                0 -> ok = persistent_term:put(Key, (persistent_term:get(Key))#{Storage => #{}});
+                1 -> ok
+            end
+        end,
+        lists:seq(1, 6)
+    ).
+
+await_version(Storage, Version) ->
+    case redwall_storage:info(Storage) of
+        #{version := Applied} when Applied >= Version ->
+            ok;
+        _ ->
+            timer:sleep(1),
+            await_version(Storage, Version)
+    end.
 
 %% The coordinators of a StorageServer.
 coordinators(Storage) ->
@@ -1345,7 +1416,10 @@ futures(Db = {redwall_database, Servers = #{storage := Storage, proxy := Proxy}}
     ok = sys:suspend(Storage),
     ok = sys:resume(Proxy),
     ?assert(is_integer(redwall:wait(Version))),
-    ?assertEqual({message_queue_len, 4}, process_info(Storage, message_queue_len)),
+    %% The queue can also have a message of the timer of the StorageServer
+    %% or an answer of a LogServer, so the test counts the requests only.
+    {messages, Queue} = process_info(Storage, messages),
+    ?assertEqual(4, length([Request || {'$gen_call', _From, Request} <- Queue]), Queue),
     Second = redwall:get(Tx, 5),
     ok = redwall:set(Tx, 5, mine),
     ?assertEqual(mine, redwall:get(Tx, 5)),

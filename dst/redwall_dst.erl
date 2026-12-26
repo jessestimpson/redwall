@@ -855,6 +855,10 @@
 %%   between the two writes does not find the older version. A run finds
 %%   the defect only with the option `preempt' of eta. See "Runs with
 %%   preemption points" in `redwall_dst_tests'.</li>
+%% <li>`version_before_rows' - a StorageServer publishes the version of a
+%%   record before it writes the rows of the record. A direct read
+%%   between the two finds the version and not the rows. A run finds the
+%%   defect only with the option `preempt' of eta.</li>
 %% <li>`watch_no_trigger' and `watch_no_verify' - see "Runs with
 %%   watches", "Runs with clears of the keys of the watches" and "Runs
 %%   with late watches".</li>
@@ -1326,6 +1330,7 @@ start_storage(Tab, CState, {Mode, Window}, {Slot, N}, Generation) ->
         wait => Mode =/= no_wait,
         copy_rows => Mode =/= no_copy_rows,
         history_first => Mode =/= row_before_history,
+        rows_first => Mode =/= version_before_rows,
         %% The limit of a removal of older versions. The default is never
         %% reached, because a run has few writes. With a limit of 1,
         %% versions wait for their removal. The StorageServer of the place

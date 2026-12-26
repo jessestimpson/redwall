@@ -25,22 +25,19 @@ coordinator.
   problems => []}
 ```
 
-- `healthy` is `true` if the cluster has an epoch, and every
-  coordinator, every LogServer of the epoch and every StorageServer runs
-  and is current.
-- `max_node_failures_without_losing_data` and
-  `max_node_failures_without_losing_availability` are the numbers of
-  nodes that can stop at the same time.
-- `safe_to_stop` has the nodes whose stop alone leaves the cluster
-  available.
-- With the coordinated state in PostgreSQL or in FoundationDB,
-  `coordinators` has the value 0 for each count. While that system does
-  not run, `healthy` is `false`
-  and `safe_to_stop` is empty.
-- `problems` has the reasons for which the cluster is not healthy, for
-  example `{coordinator_down, Node}` and `{storage_copying, Node}`.
-- With three nodes on one computer, a call takes about 5 ms. A call to a
-  node that does not answer takes up to 1 second.
+| Key | Meaning |
+|---|---|
+| `healthy` | `true` if the cluster has an epoch, and every coordinator, every LogServer of the epoch and every StorageServer runs and is current |
+| `max_node_failures_without_losing_data`, `max_node_failures_without_losing_availability` | The numbers of nodes that can stop at the same time |
+| `safe_to_stop` | The nodes whose stop alone leaves the cluster available |
+| `problems` | The reasons for which the cluster is not healthy, for example `{coordinator_down, Node}` and `{storage_copying, Node}` |
+
+With the coordinated state in PostgreSQL or in FoundationDB, `coordinators`
+has the value 0 for each count. While that system does not run, `healthy` is
+`false` and `safe_to_stop` is empty.
+
+With three nodes on one computer, a call takes about 5 ms. A call to a node
+that does not answer takes up to 1 second.
 
 To restart the nodes of a cluster one after another:
 

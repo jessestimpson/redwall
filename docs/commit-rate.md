@@ -71,19 +71,19 @@ structure. The sampler is [redwall_sampler](../src/redwall_sampler.erl).
 
 ### Measurement
 
-- The sampler takes the list of the StorageServers from
-  `redwall_worker:storages/1` on its node. A StorageServer finds its peers
-  in the same way. The worker starts the process of the epoch, and gives
-  it the name of the worker in the option `worker`. The option `storages`
-  replaces the list in tests and in an epoch without a worker. A process
-  of an epoch without the two options measures nothing.
-- The sampler calls `redwall_storage:stored/2`, which exists. The result
-  has the version of the StorageServer. The StorageServer needs no new
-  message.
-- The sampler sends the requests to all StorageServers at the same time,
-  with a time limit of 1,000 ms.
-- A StorageServer answers between two answers of a LogServer. In the
-  benchmark, it handled one answer of a LogServer in about 13 ms.
+**List of the StorageServers.** The sampler takes the list of the
+StorageServers from `redwall_worker:storages/1` on its node. A StorageServer
+finds its peers in the same way. The worker starts the process of the epoch,
+and gives it the name of the worker in the option `worker`. The option
+`storages` replaces the list in tests and in an epoch without a worker. A
+process of an epoch without the two options measures nothing.
+
+**Requests.** The sampler calls `redwall_storage:stored/2`, which exists. The
+result has the version of the StorageServer. The StorageServer needs no new
+message. The sampler sends the requests to all StorageServers at the same
+time, with a time limit of 1,000 ms. A StorageServer answers between two
+answers of a LogServer. In the benchmark, it handled one answer of a LogServer
+in about 13 ms.
 
 The process of the epoch keeps one row `{LSN, Before, SentAt}` for each
 record that a StorageServer has not applied. `Before` is the sum of the

@@ -19,23 +19,22 @@ environment.
 
 ## Transactions
 
-- A function with a handle of `open/2` is one transaction of redwall
-  (`redwall:transactional/2`). For example, `update_counter/3` reads and
-  writes in one transaction.
-- `etx:transaction/2` runs a function with a handle that is bound to one
-  transaction. Every function with that handle is a part of the
-  transaction. With a list of handles of one cluster, the function
-  receives a list of bound handles.
-- A transaction that has a conflict runs again.
-- Each transaction has an idempotency id of redwall
-  (`automatic_idempotency`), so a transaction whose commit has no answer
-  is not applied a second time.
-- A match spec is evaluated in the StorageServer of redwall
-  (`redwall:select/5`), so an object that does not match does not leave
-  the StorageServer.
-- Each node of a cluster has a StorageServer with the storage engine
-  `ets` of redwall: every object is in ETS tables in memory. A read uses these tables in the process of the
-  caller.
+A function with a handle of `open/2` is one transaction of redwall
+(`redwall:transactional/2`). For example, `update_counter/3` reads and writes
+in one transaction. A transaction that has a conflict runs again. Each
+transaction has an idempotency id of redwall (`automatic_idempotency`), so a
+transaction whose commit has no answer is not applied a second time.
+
+`etx:transaction/2` runs a function with a handle that is bound to one
+transaction. Every function with that handle is a part of the transaction.
+With a list of handles of one cluster, the function receives a list of bound
+handles.
+
+A match spec is evaluated in the StorageServer of redwall
+(`redwall:select/5`), so an object that does not match does not leave the
+StorageServer. Each node of a cluster has a StorageServer with the storage
+engine `ets` of redwall: every object is in ETS tables in memory. A read uses
+these tables in the process of the caller.
 
 ## Processes of a cluster
 

@@ -354,29 +354,32 @@ Example: replace `c1` on `a@host` with `c4` on `d@host`.
    new list. The first read of the coordinated state replaces the list
    with the list of the coordinated state.
 
-Rules of a change:
+These rules apply to a change.
 
-- The new list must have a coordinator of the present list. Otherwise
-  the result is `{error, no_common_coordinator}`. A node that has not
-  learned the new list calls the coordinators of the present list, and a
-  coordinator that is in both lists is still a member of the peace
-  cluster. To replace every coordinator, make several changes, and wait
-  for `poll_ms` between two of them.
-- A change that fails can be made again with the same list. A change to
-  the present list changes nothing, and waits as step 2 does.
-- `change/2` returns `ok` only after every coordinator of the new list
-  has applied the new configuration. A coordinator that does not run
-  gives `{error, {not_applied, Coordinators}}`. Make no other change or
-  replacement, and do not stop a removed coordinator, before `change/2`
-  has returned `ok`. Without this wait, a loss of data of the leader
-  could leave the peace cluster without a quorum for a candidate. The
-  simulation found that case. See
-  [redwall_peace](../coordinators/redwall_peace/src/redwall_peace.erl).
-- A node that does not run the cluster during a change starts the
-  cluster with the list of its configuration. After its start, it
-  reaches the cluster only if that list leads to a member, as the table
-  in [Coordinated state in peace](#coordinated-state-in-peace)
-  states. Step 5 is therefore required on a node without a coordinator.
+**Common coordinator.** The new list must have a coordinator of the present
+list. Otherwise the result is `{error, no_common_coordinator}`. A node that
+has not learned the new list calls the coordinators of the present list, and a
+coordinator that is in both lists is still a member of the peace cluster. To
+replace every coordinator, make several changes, and wait for `poll_ms`
+between two of them.
+
+**Repeated change.** A change that fails can be made again with the same list.
+A change to the present list changes nothing, and waits as step 2 does.
+
+**Wait for the configuration.** `change/2` returns `ok` only after every
+coordinator of the new list has applied the new configuration. A coordinator
+that does not run gives `{error, {not_applied, Coordinators}}`. Make no other
+change or replacement, and do not stop a removed coordinator, before
+`change/2` has returned `ok`. Without this wait, a loss of data of the leader
+could leave the peace cluster without a quorum for a candidate. The simulation
+found that case. See
+[redwall_peace](../coordinators/redwall_peace/src/redwall_peace.erl).
+
+**Node that does not run the cluster.** A node that does not run the cluster
+during a change starts the cluster with the list of its configuration. After
+its start, it reaches the cluster only if that list leads to a member, as the
+table in [Coordinated state in peace](#coordinated-state-in-peace) states.
+Step 5 is therefore required on a node without a coordinator.
 
 #### Replacement of a coordinator
 
@@ -423,20 +426,21 @@ Use the same branch, tag or commit in both entries. On each node:
 }).
 ```
 
-- The argument of `coordinators/1` is the name of the cluster in the
-  table. Two clusters with one name in one database are the same cluster.
-- The key `coordinator` has the options of the connection:
-  `host`, `username` and `database`, and optionally `port`, `password`,
-  `ssl`, `ssl_opts` and `tcp_opts`, as in `epgsql:connect/1`. redwall
-  does not send the options to another node. A report of a crash can have
-  the configuration of a cluster, so give the password as a function.
-- The application creates the table. A role without that privilege needs
-  a table that exists. See
-  [redwall_postgres](../coordinators/redwall_postgres/src/redwall_postgres.erl).
-- A cluster can start while PostgreSQL does not run. It has no epoch until
-  PostgreSQL runs.
-- Commits continue while PostgreSQL does not run. A recovery and an
-  election wait for PostgreSQL.
+**Configuration.** The argument of `coordinators/1` is the name of the
+cluster in the table. Two clusters with one name in one database are the same
+cluster. The key `coordinator` has the options of the connection: `host`,
+`username` and `database`, and optionally `port`, `password`, `ssl`,
+`ssl_opts` and `tcp_opts`, as in `epgsql:connect/1`. redwall does not send the
+options to another node. A report of a crash can have the configuration of a
+cluster, so give the password as a function.
+
+**Table.** The application creates the table. A role without that privilege
+needs a table that exists. See
+[redwall_postgres](../coordinators/redwall_postgres/src/redwall_postgres.erl).
+
+**Stop of PostgreSQL.** A cluster can start while PostgreSQL does not run. It
+has no epoch until PostgreSQL runs. Commits continue while PostgreSQL does not
+run. A recovery and an election wait for PostgreSQL.
 
 Requirements for PostgreSQL:
 
@@ -479,20 +483,22 @@ Use the same branch, tag or commit in both entries. On each node:
 }).
 ```
 
-- The argument of `coordinators/1` is the name of the cluster in the
-  database. Two clusters with one name in one database are the same
-  cluster. `redwall_erlfdb:key/1` returns the key in FoundationDB.
-- Without `cluster_file`, a node uses the default cluster file of the
-  FoundationDB client.
-- A cluster can start while FoundationDB does not run. It has no epoch
-  until FoundationDB runs.
-- Commits of redwall continue while FoundationDB does not run. A recovery
-  and an election wait for FoundationDB.
-- A value of FoundationDB has at most 100,000 bytes. A larger coordinated
-  state gives `{error, {erlfdb_error, 2103, Message}}`. Its size grows with
-  the number of the StorageServers and of the LogServers.
-- Only trusted clients write the key, because each node decodes the state
-  with `binary_to_term/1`.
+**Configuration.** The argument of `coordinators/1` is the name of the
+cluster in the database. Two clusters with one name in one database are the
+same cluster. `redwall_erlfdb:key/1` returns the key in FoundationDB. Without
+`cluster_file`, a node uses the default cluster file of the FoundationDB
+client.
+
+**Stop of FoundationDB.** A cluster can start while FoundationDB does not run.
+It has no epoch until FoundationDB runs. Commits of redwall continue while
+FoundationDB does not run. A recovery and an election wait for FoundationDB.
+
+**Size.** A value of FoundationDB has at most 100,000 bytes. A larger
+coordinated state gives `{error, {erlfdb_error, 2103, Message}}`. Its size
+grows with the number of the StorageServers and of the LogServers.
+
+**Access.** Only trusted clients write the key, because each node decodes the
+state with `binary_to_term/1`.
 
 ### Loss of every node
 
@@ -615,16 +621,16 @@ Db = redwall:open(#{cluster => main}),
 ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, key, value) end).
 ```
 
-- The Proxy of the database is the process of the current epoch, from
-  the information that the worker of the cluster on the node has.
-- The StorageServers of the database are the StorageServers of the
-  cluster. A read uses the ETS tables of the StorageServer of the node
-  in the process of the caller.
-- `redwall:open/0` opens the only cluster of the node. With several
-  clusters it raises `{several_clusters, Names}`.
-- `redwall:open/1` takes the same options as before, and each option
-  replaces a default. For example, `redwall:open(#{cluster => main,
-  profile => ets})` uses the profile for the ETS StorageServer.
+The Proxy of the database is the process of the current epoch, from the
+information that the worker of the cluster on the node has. The StorageServers
+of the database are the StorageServers of the cluster. A read uses the ETS
+tables of the StorageServer of the node in the process of the caller.
+
+`redwall:open/0` opens the only cluster of the node. With several clusters it
+raises `{several_clusters, Names}`. `redwall:open/1` takes the same options as
+before, and each option replaces a default. For example,
+`redwall:open(#{cluster => main, profile => ets})` uses the profile for the
+ETS StorageServer.
 
 ## Sessions
 
@@ -670,30 +676,32 @@ end).
 | `{lost, Id}` | The lease has ended. The session is open, and it ends `grace_ms - timeout_ms` later at the earliest | Stop the processes that depend on the session |
 | `{ended, Id}` | The session has ended. Owned keys of the session can remain until the cleanup has cleared them | None. An event of a new session follows, except after `close/2` |
 
-Rules of a session:
+### Rules of a session
 
-- The sessions are keys of the database,
-  of the form `{'$redwall', _, _}`. The ClusterController keeps no session on a disk.
-  A new ClusterController reads the sessions from the database, and each
-  session has `grace_ms` from that moment.
-- Only the ClusterController ends a session. It ends a session when it
-  has received no registration of the session for `grace_ms`, or when the
-  worker of the session asks for the end with `close/2`. A worker
-  sends a registration every `poll_ms`. A lost connection between two
-  workers ends no session.
-- A ClusterController writes its term to the database before it answers
-  a registration. A ClusterController of a lower term then changes no
-  session.
-- A session belongs to one worker process. A worker that starts again
-  receives a new session, and the session of the earlier process ends
-  after `grace_ms`, unless `close/2` has ended the session.
-- The lease of a worker ends `timeout_ms` after the start of the last
-  read of the coordinated state whose ClusterController answered the
-  registration of the worker. The session does not end during the
-  lease, if `grace_ms` on the clock of the ClusterController is longer
-  than `timeout_ms` on the clock of the worker. The times are intervals
-  of the monotonic clock of each node. No time of one node is compared
-  with a time of another node.
+**Storage.** The sessions are keys of the database, of the form
+`{'$redwall', _, _}`. The ClusterController keeps no session on a disk. A new
+ClusterController reads the sessions from the database, and each session has
+`grace_ms` from that moment.
+
+**End.** Only the ClusterController ends a session. It ends a session when it
+has received no registration of the session for `grace_ms`, or when the worker
+of the session asks for the end with `close/2`. A worker sends a registration
+every `poll_ms`. A lost connection between two workers ends no session.
+
+**Terms.** A ClusterController writes its term to the database before it
+answers a registration. A ClusterController of a lower term then changes no
+session.
+
+**Owner.** A session belongs to one worker process. A worker that starts again
+receives a new session, and the session of the earlier process ends after
+`grace_ms`, unless `close/2` has ended the session.
+
+**Lease.** The lease of a worker ends `timeout_ms` after the start of the last
+read of the coordinated state whose ClusterController answered the
+registration of the worker. The session does not end during the lease, if
+`grace_ms` on the clock of the ClusterController is longer than `timeout_ms`
+on the clock of the worker. The times are intervals of the monotonic clock of
+each node. No time of one node is compared with a time of another node.
 
 To stop a node without the wait for `grace_ms`:
 
@@ -716,28 +724,32 @@ after the end of the session.
 
 The example above sets and reads the owned key `[name, alice]`.
 
-Rules of the owned keys:
+These rules apply to the owned keys.
 
-- An application changes an owned key with `set_owned/4` and
-  `clear_owned/3` only. The ClusterController does not find a key that is
-  written in another way.
-- The database has the value `{redwall_owned, Id, Value}` for an owned
-  key. `redwall:get/2` and a match spec see that value.
-- The end of a session does not clear its owned keys in the same
-  transaction. The cleanup clears at most `cleanup_batch` owned keys in
-  each transaction. A new ClusterController continues the cleanup of an
-  earlier one.
-- A transaction that calls `set_owned/4` or `is_open/2` reads the key of the
-  session. If the session ends before the commit, a transaction that writes
-  fails with a conflict.
-- During the cleanup, `get_owned/2` can return the value of a session
-  that has ended. `is_open/2` shows whether the owner is open.
-- A transaction can take an owned key of any other session with
-  `set_owned/4`, also before the cleanup has cleared the key. An
-  application that must not replace the value of an open session reads the
-  key first.
-- Every candidate for the ClusterController must have a version of
-  redwall with owned keys before an application writes an owned key.
+**Changes.** An application changes an owned key with `set_owned/4` and
+`clear_owned/3` only. The ClusterController does not find a key that is
+written in another way.
+
+**Value.** The database has the value `{redwall_owned, Id, Value}` for an
+owned key. `redwall:get/2` and a match spec see that value.
+
+**Cleanup.** The end of a session does not clear its owned keys in the same
+transaction. The cleanup clears at most `cleanup_batch` owned keys in each
+transaction. A new ClusterController continues the cleanup of an earlier one.
+During the cleanup, `get_owned/2` can return the value of a session that has
+ended. `is_open/2` shows whether the owner is open.
+
+**Conflicts.** A transaction that calls `set_owned/4` or `is_open/2` reads the
+key of the session. If the session ends before the commit, a transaction that
+writes fails with a conflict.
+
+**Change of the owner.** A transaction can take an owned key of any other
+session with `set_owned/4`, also before the cleanup has cleared the key. An
+application that must not replace the value of an open session reads the key
+first.
+
+**Versions of redwall.** Every candidate for the ClusterController must have a
+version of redwall with owned keys before an application writes an owned key.
 
 [owned-keys.md](owned-keys.md) has the design.
 
@@ -782,19 +794,22 @@ The options of `status/1`:
 | `coordinators`, `logs`, `workers`, `storages` | The numbers of processes that run |
 | `problems` | The reasons for which the cluster is not healthy |
 
-- The cluster keeps its data after the stop of a set of nodes if fewer
-  than `replication` LogServers of the current epoch are stopped, and a
-  current StorageServer is on another node.
-- The cluster stays available if it also keeps a majority of the
-  coordinators and `min_workers` registered workers. With a
-  `redwall_cstate_local` process, or a backend without the callback
-  `coordinator_list/1`, the status has no coordinators, and only
-  `min_workers` applies.
-- An operator who restarts the nodes one after another stops a node only
-  if it is in `safe_to_stop`, and waits for `healthy` before the next
-  node.
-- Limitations: the function asks the processes one after another, and
-  does not examine partitions.
+**Loss of data.** The cluster keeps its data after the stop of a set of nodes
+if fewer than `replication` LogServers of the current epoch are stopped, and a
+current StorageServer is on another node.
+
+**Availability.** The cluster stays available if it also keeps a majority of
+the coordinators and `min_workers` registered workers. With a
+`redwall_cstate_local` process, or a backend without the callback
+`coordinator_list/1`, the status has no coordinators, and only `min_workers`
+applies.
+
+**Restart of the nodes.** An operator who restarts the nodes one after another
+stops a node only if it is in `safe_to_stop`, and waits for `healthy` before
+the next node.
+
+**Limitations.** The function asks the processes one after another, and does
+not examine partitions.
 
 The simulation of etx uses the function for the kills of its runs with
 restarts of different nodes. See

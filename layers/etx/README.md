@@ -149,17 +149,17 @@ This configuration keeps the coordinated state in PostgreSQL:
 
 ## Fault tolerance
 
-- With the defaults, each record of the log is on 2 LogServers on 2
-  nodes, and each node has a copy of every object. A cluster of three
-  nodes continues after the stop of one node. A function that runs at
-  that time waits about 0.5 s for the new epoch.
-- A node that starts again copies the data from another node.
-- `etx:status/0` returns the health of a cluster, the number of nodes
-  that can stop, and the nodes that are safe to stop. An operator uses
-  it to restart the nodes one after another. See
-  [docs/status.md](docs/status.md).
-- After the stop of every node, or the loss of 2 LogServers of one
-  epoch, the cluster starts again without its tables.
+With the defaults, each record of the log is on 2 LogServers on 2 nodes, and
+each node has a copy of every object. A cluster of three nodes continues after
+the stop of one node. A function that runs at that time waits about 0.5 s for
+the new epoch. A node that starts again copies the data from another node.
+
+After the stop of every node, or the loss of 2 LogServers of one epoch, the
+cluster starts again without its tables.
+
+`etx:status/0` returns the health of a cluster, the number of nodes that can
+stop, and the nodes that are safe to stop. An operator uses it to restart the
+nodes one after another. See [docs/status.md](docs/status.md).
 
 ## Performance
 

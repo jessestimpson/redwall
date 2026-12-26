@@ -219,7 +219,9 @@
 %% <li>The read tries each StorageServer on the node of the caller, in the
 %%   order. It reads the ETS table of the StorageServer in the process of
 %%   the caller, without a message
-%%   (`redwall_storage:read_direct/3'). A StorageServer that has applied
+%%   (`redwall_storage:read_direct/3'). The first direct read of a
+%%   StorageServer on a node asks for its handle with a message, and the
+%%   node keeps the handle. A StorageServer that has applied
 %%   the read version gives the result. An ETS table cannot be read from
 %%   another node.</li>
 %% <li>If no StorageServer gave a result, the read sends a message to each

@@ -10,20 +10,23 @@ The directory has five models:
 | [Session.tla](Session.tla) | The sessions of the workers: the lease of a worker and the transactions of the leaders that open and end sessions. FoundationDB has no sessions of workers | [MCSession.tla](MCSession.tla) |
 | [Owned.tla](Owned.tla) | The owned keys of a session, and the cleanup of these keys after the end of the session. FoundationDB has no sessions of workers | [MCOwned.tla](MCOwned.tla) |
 
-The models are separate:
+The models are separate.
 
-- The Resolver depends on versions and epochs only, and not on the
-  LogServers. One model with the recovery and the Resolver has a state
-  space that TLC does not finish.
-- The watch depends on the order of the records, on the acknowledged
-  records and on the discarded records only. `Watch.tla` has a log
-  without LogServers and without epochs.
-- A session depends on the transactions of the database only. In
-  `Session.tla`, a transaction of a leader is one atomic step, and the
-  database is three values.
-- The cleanup of the owned keys depends on the start and the end of a
-  session only, and not on the lease. `Owned.tla` has no workers and no
-  clocks. `SessionSafe` already has 17 million states without owned keys.
+**Resolver.** The Resolver depends on versions and epochs only, and not on the
+LogServers. One model with the recovery and the Resolver has a state space
+that TLC does not finish.
+
+**Watch.** The watch depends on the order of the records, on the acknowledged
+records and on the discarded records only. `Watch.tla` has a log without
+LogServers and without epochs.
+
+**Session.** A session depends on the transactions of the database only. In
+`Session.tla`, a transaction of a leader is one atomic step, and the database
+is three values.
+
+**Owned.** The cleanup of the owned keys depends on the start and the end of a
+session only, and not on the lease. `Owned.tla` has no workers and no clocks.
+`SessionSafe` already has 17 million states without owned keys.
 
 ## Contents of Recovery.tla
 
@@ -249,36 +252,37 @@ defects, which TLC must reject:
 Because trace validation checks the code against the model, the long TLC
 configs do not need a new run when only the code changes.
 
-Limitations:
+### Limitations of the trace validation
 
-- One confirmation of the process of an epoch is one request of the
-  model. The trace does not have the time at which a client sent its
-  request.
-- The process of an epoch counts the answers of the LogServers to a
-  confirmation and does not keep their names. A `ReadConfirm` action is
-  placed at the start of the confirmation, for a LogServer that no
-  `LockLog` action had stopped. The trace does not validate that the
-  LogServer that answered was not stopped.
-- The trace follows a StorageServer from its start without data. It does
-  not follow a StorageServer after a copy from a peer: 54 StorageServers
-  in the 220 runs. The model has no copy and no pop.
-- The trace compares the LSNs of the writes of a store with the records
-  that the StorageServer of the model has applied. It does not compare
-  keys and values.
-- In the model, an LSN is the previous LSN plus 1. Each LSN of the code
-  gets a number of the model that keeps the order of the LSNs. The values
-  of the LSNs and the limit on the versions in flight
-  (`LimitInFlight = FALSE`) are not validated.
-- A `LockLog` action is placed directly before `Recruit`, for a set of
-  stopped LogServers whose versions give the Recovery Version and the
-  previous epoch's end version of the code.
-- The model copies each kept record to every new LogServer. The trace
-  compares, for each new LogServer, which of these records the LogServer
-  has with a body. It does not compare the content of a body.
-- The process of an epoch can assign an LSN and stop before the harness
-  reads its state. The record of a LogServer then gives the `Assign`
-  action.
-- `Resolver.tla` and `Watch.tla` have no trace validation.
+**Requests for a read version.** One confirmation of the process of an epoch
+is one request of the model. The trace does not have the time at which a
+client sent its request. The process of an epoch counts the answers of the
+LogServers to a confirmation and does not keep their names. A `ReadConfirm`
+action is placed at the start of the confirmation, for a LogServer that no
+`LockLog` action had stopped. The trace does not validate that the LogServer
+that answered was not stopped.
+
+**StorageServer.** The trace follows a StorageServer from its start without
+data. It does not follow a StorageServer after a copy from a peer: 54
+StorageServers in the 220 runs. The model has no copy and no pop. The trace
+compares the LSNs of the writes of a store with the records that the
+StorageServer of the model has applied. It does not compare keys and values.
+
+**LSNs.** In the model, an LSN is the previous LSN plus 1. Each LSN of the
+code gets a number of the model that keeps the order of the LSNs. The values
+of the LSNs and the limit on the versions in flight (`LimitInFlight = FALSE`)
+are not validated. The process of an epoch can assign an LSN and stop before
+the harness reads its state. The record of a LogServer then gives the `Assign`
+action.
+
+**Recovery.** A `LockLog` action is placed directly before `Recruit`, for a
+set of stopped LogServers whose versions give the Recovery Version and the
+previous epoch's end version of the code. The model copies each kept record to
+every new LogServer. The trace compares, for each new LogServer, which of
+these records the LogServer has with a body. It does not compare the content
+of a body.
+
+**Other models.** `Resolver.tla` and `Watch.tla` have no trace validation.
 
 ## Trace validation of Session.tla
 
@@ -446,93 +450,124 @@ Each config must produce a counterexample.
 | `OwnedClearForeign` | `MoveRow = FALSE` and `CompareOwner = FALSE` | `ForeignKeyKept` | under 1 s |
 | `OwnedNoCleanup` | `EndRecord = FALSE` | `CleanupEnds` | 1 s |
 
-- **`RecoveryAckReplicasOnly`**. A Proxy answers a client after the `K`
-  LogServers that store the body have persisted the LSN. A LogServer that
-  received the empty body has a lower Durable Version. A recovery that
-  hears from that LogServer chooses a Recovery Version below the
-  acknowledged LSN. A Proxy must therefore wait for every LogServer of the
-  epoch. The recovery document defines the Known Committed Version in the
-  same way: the version that is durable on all LogServers.
-- **`RecoveryFewReplies`**. The paper requires more than `m - k` answers
-  from `m` LogServers. With fewer answers, the LogServers that answered can
-  all lack the body of a record.
-- **`RecoveryNoCas`**. Two Sequencers recover the same epoch, and both
-  write the coordinated state. Both new epochs acknowledge the same LSN.
-- **`RecoveryNoReport`**. The Proxy answers a client and the Sequencer
-  does not learn the LSN. The next read version is below the acknowledged
-  LSN.
-- **`RecoveryFewConfirms`**. One LogServer confirms the epoch. A recovery
-  locks the 2 other LogServers, and the next epoch acknowledges an LSN. The
-  Proxy of the ended epoch then gives a read version below that LSN. The
-  number of confirmations must be `K`, because a recovery needs more than
-  `m - k` locks.
-- **`RecoveryNoRollback`**. The StorageServer keeps a record above the end
-  version of an epoch, and has it when it reaches a read version of the
-  next epoch.
-- **`RecoveryNoInFlightLimit`**. The Sequencer of epoch 1 assigns the LSNs
-  2 and 3 while its read version is 1. One LogServer persists both. A
-  recovery chooses the Recovery Version 1, so the first LSN of epoch 2 is
-  3. The StorageServer has the discarded record 3 of epoch 1 at the read
-  version 3 of epoch 2. The unit tests of the StorageServer found this
-  defect before the model had a StorageServer.
-- **`ResolverNoCheck`**. The Resolver admits a transaction that read a
-  key below a later write.
-- **`ResolverNoBatchCheck`**. Two transactions of one batch read and write
-  one key. The Resolver checks both against the versions before the batch,
-  and admits both.
-- **`ResolverNoGap`**. The Resolver of the new epoch has no history, and
-  the read version of a transaction of the previous epoch is inside the
-  MVCC window. The Resolver admits the transaction.
-- **`WatchNoVerify`**. The StorageServer applies a record that is not
-  acknowledged and that writes another value. It answers the watch, and
-  the future is ready without a read. A recovery discards the record, so
-  no acknowledged record has written another value.
-- **`WatchNoTrigger`**. The StorageServer keeps the request, and applies
-  a record that writes another value without a read of the key. The
-  record is acknowledged, and the future never becomes ready.
-- **`WatchNoRecheck`**. The watch has the value `v1`. An acknowledged
-  record writes `v2`, and a record that is not acknowledged writes `v1`
-  again. The StorageServer has applied both, so it keeps the request. A
-  recovery discards the second record. After the rollback the
-  StorageServer has `v2`. Without a read of the key after the rollback,
-  the future never becomes ready. The recovery transaction does not
-  write the key, so it causes no read.
-- **`SessionNoFence`**. The leader of term 1 and the leader of term 2
-  both know one session. The worker registers with the leader of term 2,
-  and its lease lasts. The leader of term 1 has had no registration for
-  `Grace`, and its transaction ends the session.
-- **`SessionAnswerWhileEnding`**. A leader starts a transaction that
-  ends a session. Before the commit, the leader answers a new
-  registration of the session, and the lease of the worker lasts when
-  the transaction commits.
-- **`SessionLeaseFromAnswer`**. The lease of a worker starts when the
-  worker receives the answer. The answer arrives late, and the lease
-  lasts after the leader has ended the session.
-- **`SessionShortGrace`**. The clock of the leader is 1 ahead of the
-  clock of the worker. The leader ends the session 2 after its answer,
-  and the clock of the worker has advanced by less than the `Timeout`
-  since the start of the lease.
-- **`SessionCloseHeld`**. A worker asks for the end of its session and
-  keeps its lease. The leader ends the session during the lease.
-- **`SessionCloseAnswer`**. A leader answers a registration, and the worker
-  then asks for the end of its session. The worker receives the answer
-  after the request, and has a lease when the leader ends the session.
-- **`SessionCloseEarly`**. A leader answers the request at the start of its
-  transaction. The worker has the answer before the commit, and the
-  session is open.
+#### Defects of Recovery
 
-- **`OwnedNoEndRecord`**. A session with an owned key ends. No record names
-  the session, so no leader finds its ownership rows.
-- **`OwnedNoCheck`**. A session ends, and its cleanup clears the end record.
-  A client then sets an owned key of the session.
-- **`OwnedKeepRow`**. A session takes a key of another session, and the
-  ownership row of the first session stays.
-- **`OwnedClearRecord`**. A session has 2 owned keys. The first transaction
-  of the cleanup reads 1 row and clears the end record.
-- **`OwnedClearForeign`**. A session takes a key of another session, and the
-  row of the first session stays. The cleanup of the first session clears the
-  key of the second session.
-- **`OwnedNoCleanup`**. A session has no end record, so no cleanup starts.
+**`RecoveryAckReplicasOnly`**. A Proxy answers a client after the `K`
+LogServers that store the body have persisted the LSN. A LogServer that
+received the empty body has a lower Durable Version. A recovery that hears
+from that LogServer chooses a Recovery Version below the acknowledged LSN. A
+Proxy must therefore wait for every LogServer of the epoch. The recovery
+document defines the Known Committed Version in the same way: the version that
+is durable on all LogServers.
+
+**`RecoveryFewReplies`**. The paper requires more than `m - k` answers from
+`m` LogServers. With fewer answers, the LogServers that answered can all lack
+the body of a record.
+
+**`RecoveryNoCas`**. Two Sequencers recover the same epoch, and both write the
+coordinated state. Both new epochs acknowledge the same LSN.
+
+**`RecoveryNoReport`**. The Proxy answers a client and the Sequencer does not
+learn the LSN. The next read version is below the acknowledged LSN.
+
+**`RecoveryFewConfirms`**. One LogServer confirms the epoch. A recovery locks
+the 2 other LogServers, and the next epoch acknowledges an LSN. The Proxy of
+the ended epoch then gives a read version below that LSN. The number of
+confirmations must be `K`, because a recovery needs more than `m - k` locks.
+
+**`RecoveryNoRollback`**. The StorageServer keeps a record above the end
+version of an epoch, and has it when it reaches a read version of the next
+epoch.
+
+**`RecoveryNoInFlightLimit`**. The Sequencer of epoch 1 assigns the LSNs 2 and
+3 while its read version is 1. One LogServer persists both. A recovery chooses
+the Recovery Version 1, so the first LSN of epoch 2 is
+
+3. The StorageServer has the discarded record 3 of epoch 1 at the read
+version 3 of epoch 2. The unit tests of the StorageServer found this
+defect before the model had a StorageServer.
+
+#### Defects of Resolver
+
+**`ResolverNoCheck`**. The Resolver admits a transaction that read a key below
+a later write.
+
+**`ResolverNoBatchCheck`**. Two transactions of one batch read and write one
+key. The Resolver checks both against the versions before the batch, and
+admits both.
+
+**`ResolverNoGap`**. The Resolver of the new epoch has no history, and the
+read version of a transaction of the previous epoch is inside the MVCC window.
+The Resolver admits the transaction.
+
+#### Defects of Watch
+
+**`WatchNoVerify`**. The StorageServer applies a record that is not
+acknowledged and that writes another value. It answers the watch, and the
+future is ready without a read. A recovery discards the record, so no
+acknowledged record has written another value.
+
+**`WatchNoTrigger`**. The StorageServer keeps the request, and applies a
+record that writes another value without a read of the key. The record is
+acknowledged, and the future never becomes ready.
+
+**`WatchNoRecheck`**. The watch has the value `v1`. An acknowledged record
+writes `v2`, and a record that is not acknowledged writes `v1` again. The
+StorageServer has applied both, so it keeps the request. A recovery discards
+the second record. After the rollback the StorageServer has `v2`. Without a
+read of the key after the rollback, the future never becomes ready. The
+recovery transaction does not write the key, so it causes no read.
+
+#### Defects of Session
+
+**`SessionNoFence`**. The leader of term 1 and the leader of term 2 both know
+one session. The worker registers with the leader of term 2, and its lease
+lasts. The leader of term 1 has had no registration for `Grace`, and its
+transaction ends the session.
+
+**`SessionAnswerWhileEnding`**. A leader starts a transaction that ends a
+session. Before the commit, the leader answers a new registration of the
+session, and the lease of the worker lasts when the transaction commits.
+
+**`SessionLeaseFromAnswer`**. The lease of a worker starts when the worker
+receives the answer. The answer arrives late, and the lease lasts after the
+leader has ended the session.
+
+**`SessionShortGrace`**. The clock of the leader is 1 ahead of the clock of
+the worker. The leader ends the session 2 after its answer, and the clock of
+the worker has advanced by less than the `Timeout` since the start of the
+lease.
+
+**`SessionCloseHeld`**. A worker asks for the end of its session and keeps its
+lease. The leader ends the session during the lease.
+
+**`SessionCloseAnswer`**. A leader answers a registration, and the worker then
+asks for the end of its session. The worker receives the answer after the
+request, and has a lease when the leader ends the session.
+
+**`SessionCloseEarly`**. A leader answers the request at the start of its
+transaction. The worker has the answer before the commit, and the session is
+open.
+
+#### Defects of Owned
+
+**`OwnedNoEndRecord`**. A session with an owned key ends. No record names the
+session, so no leader finds its ownership rows.
+
+**`OwnedNoCheck`**. A session ends, and its cleanup clears the end record. A
+client then sets an owned key of the session.
+
+**`OwnedKeepRow`**. A session takes a key of another session, and the
+ownership row of the first session stays.
+
+**`OwnedClearRecord`**. A session has 2 owned keys. The first transaction of
+the cleanup reads 1 row and clears the end record.
+
+**`OwnedClearForeign`**. A session takes a key of another session, and the row
+of the first session stays. The cleanup of the first session clears the key of
+the second session.
+
+**`OwnedNoCleanup`**. A session has no end record, so no cleanup starts.
 
 ### The read of the owned keys in the cleanup
 
@@ -653,59 +688,85 @@ again.
 
 ## Limitations
 
-- The bounds are small: 3 LogServers, at most 3 epochs and 7 versions in
-  Recovery; 2 keys, 3 transactions and at most 3 epochs in Resolver; at
-  most 2 workers, 2 leaders, 2 sessions and 5 clock times in Session; at
-  most 3 sessions, 3 owned keys, 2 clients and 2 leaders in Owned.
-- The five models are not composed. Session assumes that a transaction
-  of a leader is one atomic step, and that the commit of a client fails
-  after a commit that cleared a key that the client read. Resolver
-  states the second assumption as `NoConflict`. Resolver assumes that a recovery keeps
-  every record, and Recovery treats every transaction as admitted. Watch
-  assumes that a read at a read version returns the value of the last
-  acknowledged record, which Recovery states as `StorageSafe` and
-  `StorageComplete`. Owned assumes that no session has the identifier of an
-  ended session. `Session.tla` gives each session a new identifier.
-- No trace validation covers Owned. The simulation checks the statements of
-  Owned on the code (`S7` to `S10` of [VERIFIED.md](../VERIFIED.md)).
-- The liveness properties of Owned are checked with 1 client, 2 sessions and
-  3 owned keys only.
-- Watch has one key, one watch, one StorageServer, 2 values, at most 6
-  LSNs and at most 2 recoveries. It has no LogServers and no epochs.
-- Recovery has no keys and no values. `StorageSafe` and `StorageComplete`
-  are statements about sets of records, not about values that a client
-  reads.
-- Recovery has no clock. An LSN is the previous LSN plus 1, and the gap is
-  2 versions.
-- `Ack` joins the report to the Sequencer and the answer to the client in
-  one step. The model does not have the state between the two steps.
-- The StorageServer of the model can apply a record above the end version
-  of an epoch at any time before `SSFollow`. The StorageServer of redwall
-  applies no such record after it has read the coordinated state.
-- The model copies each record in `PEV + 1 .. RV` to every new LogServer.
-  FoundationDB copies a record to the LogServers of its tags.
-- The model has one Proxy for each epoch, and one request for a read
-  version.
-- A Sequencer whose lock fails is not modelled, because that Sequencer
-  changes nothing.
-- Recovery, Resolver and Session check safety only. Watch has the
-  liveness property `Fires`, and Owned has `CleanupEnds` and `RecordsEnd`. No property states that a leader ends the
-  session of a stopped worker.
-- In Session, a worker that ends its session has 1 leader and 2 sessions,
-  or 2 leaders and 1 session for each leader. No config has a worker that
-  ends its session together with a second worker, or with a `Drift` of 1.
-- `ClosedSafe` covers the session that the worker knows. A registration
-  from before the request that arrives after the answer can open another
-  session. That session ends after `Grace`.
-- No Session config has 2 workers with 2 leaders, a restart with 2
-  leaders, a transaction of a client with 2 leaders or with a restart,
-  or 2 registrations of one worker process in flight. The config with 2
-  workers has the clock times 0 and 1. TLC did not finish a config with
-  2 workers, 1 leader and the clock times 0 to 2 in 120 seconds.
-- In Session, all clocks start at 0 and two clocks differ by at most
-  `Drift` at every time. The model has no clock whose difference from
-  another clock grows without a limit.
-- In Session, a leader of an earlier term never stops. A leader of
-  redwall stops when it learns of a later term.
-- Trace validation checks the code against Session only without a
-  difference between the clocks. See "Trace validation of Session.tla".
+### All models
+
+**Bounds.** The bounds are small: 3 LogServers, at most 3 epochs and 7
+versions in Recovery; 2 keys, 3 transactions and at most 3 epochs in Resolver;
+at most 2 workers, 2 leaders, 2 sessions and 5 clock times in Session; at most
+3 sessions, 3 owned keys, 2 clients and 2 leaders in Owned.
+
+**Composition.** The five models are not composed. Session assumes that a
+transaction of a leader is one atomic step, and that the commit of a client
+fails after a commit that cleared a key that the client read. Resolver states
+the second assumption as `NoConflict`. Resolver assumes that a recovery keeps
+every record, and Recovery treats every transaction as admitted. Watch assumes
+that a read at a read version returns the value of the last acknowledged
+record, which Recovery states as `StorageSafe` and `StorageComplete`. Owned
+assumes that no session has the identifier of an ended session. `Session.tla`
+gives each session a new identifier.
+
+**Safety and liveness.** Recovery, Resolver and Session check safety only.
+Watch has the liveness property `Fires`, and Owned has `CleanupEnds` and
+`RecordsEnd`. No property states that a leader ends the session of a stopped
+worker.
+
+### Limitations of Recovery
+
+**Data.** Recovery has no keys and no values. `StorageSafe` and
+`StorageComplete` are statements about sets of records, not about values that
+a client reads.
+
+**Versions.** Recovery has no clock. An LSN is the previous LSN plus 1, and
+the gap is 2 versions.
+
+**Acknowledgement.** `Ack` joins the report to the Sequencer and the answer to
+the client in one step. The model does not have the state between the two
+steps.
+
+**StorageServer.** The StorageServer of the model can apply a record above the
+end version of an epoch at any time before `SSFollow`. The StorageServer of
+redwall applies no such record after it has read the coordinated state.
+
+**Copy of the records.** The model copies each record in `PEV + 1 .. RV` to
+every new LogServer. FoundationDB copies a record to the LogServers of its
+tags.
+
+**Proxy and Sequencer.** The model has one Proxy for each epoch, and one
+request for a read version. A Sequencer whose lock fails is not modelled,
+because that Sequencer changes nothing.
+
+### Limitations of Watch
+
+Watch has one key, one watch, one StorageServer, 2 values, at most 6 LSNs and
+at most 2 recoveries. It has no LogServers and no epochs.
+
+### Limitations of Session
+
+**Clocks.** In Session, all clocks start at 0 and two clocks differ by at most
+`Drift` at every time. The model has no clock whose difference from another
+clock grows without a limit. Trace validation checks the code against Session
+only without a difference between the clocks. See "Trace validation of
+Session.tla".
+
+**Leader of an earlier term.** In Session, a leader of an earlier term never
+stops. A leader of redwall stops when it learns of a later term.
+
+**End of a session by the worker.** In Session, a worker that ends its session
+has 1 leader and 2 sessions, or 2 leaders and 1 session for each leader. No
+config has a worker that ends its session together with a second worker, or
+with a `Drift` of 1. `ClosedSafe` covers the session that the worker knows. A
+registration from before the request that arrives after the answer can open
+another session. That session ends after `Grace`.
+
+**Cases without a config.** No Session config has 2 workers with 2 leaders, a
+restart with 2 leaders, a transaction of a client with 2 leaders or with a
+restart, or 2 registrations of one worker process in flight. The config with 2
+workers has the clock times 0 and 1. TLC did not finish a config with 2
+workers, 1 leader and the clock times 0 to 2 in 120 seconds.
+
+### Limitations of Owned
+
+No trace validation covers Owned. The simulation checks the statements of
+Owned on the code (`S7` to `S10` of [VERIFIED.md](../VERIFIED.md)). The
+liveness properties of Owned are checked with 1 client, 2 sessions and 3 owned
+keys only.

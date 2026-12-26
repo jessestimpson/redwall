@@ -331,7 +331,9 @@
 %%
 %% A client can read the store of the storage engine in its own process,
 %% without a message to the StorageServer (`handle/1' and
-%% `read_direct/3'). The rules below are those of the engine `ets'. The
+%% `read_direct/3'). A client asks the StorageServer for the handle once,
+%% and the node keeps the handle for every transaction (`kept_handle/1').
+%% The rules below are those of the engine `ets'. The
 %% StorageServer publishes its version and its oldest version in an
 %% `atomics' array for this purpose:
 %%
@@ -463,7 +465,7 @@
 -export([start/1, start_link/1, stop/1]).
 -export([read/3, read/4, read_with_version/4, info/1, stored/2]).
 -export([read_range/4, read_range/5, read_range_with_version/5]).
--export([handle/1, read_direct/3, request/3, versions/1]).
+-export([handle/1, kept_handle/1, forget_handle/1, read_direct/3, request/3, versions/1]).
 -export([select/4, select_rows/2, scan/4, watch_value/5, watch_request/4]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, handle_continue/2]).
 
@@ -488,7 +490,9 @@
 %% StorageServer, and has the version of the copy without its data.
 %% `history_first => false' plants a sixth defect, in the storage engine
 %% `ets': a write changes the row of a key before it stores the older
-%% version of the key. See `redwall_storage_ets'.
+%% version of the key. See `redwall_storage_ets'. `rows_first => false'
+%% plants a seventh defect: the StorageServer publishes the version of a
+%% record before it writes the rows of the record.
 -type options() :: #{
     coordinators := redwall_cstate:servers(),
     poll_ms => pos_integer(),
@@ -500,6 +504,7 @@
     wait => boolean(),
     copy_rows => boolean(),
     history_first => boolean(),
+    rows_first => boolean(),
     %% The time after which the StorageServer answers `timed_out' to a
     %% watch, and the highest number of watches. See "Watches" in the
     %% module documentation. `watch_trigger => false' plants a defect.
@@ -556,6 +561,9 @@
     | {range, term(), term()}
     | {scan, From :: bound(), To :: bound(), scan_options()}
     | {select, Begin :: term(), End :: term(), ets:match_spec(), limit()}.
+
+%% The key of the `persistent_term' with the handles that a node keeps.
+-define(KEPT_HANDLES, {?MODULE, handles}).
 
 %% The elements of the `atomics' array `published': the version of the
 %% StorageServer, its oldest version, and the number of times that the
@@ -755,6 +763,60 @@ handle(Storage) ->
             {error, Reason}
     end.
 
+%% @doc Returns the handle of a StorageServer on this node. The function
+%% sends a message to the StorageServer only if the node does not have the
+%% handle.
+%%
+%% The node keeps the handles in one `persistent_term', a map from the pid
+%% of a StorageServer to its handle. A StorageServer has one handle from
+%% its start to its end, and a StorageServer that starts again has another
+%% pid. A write of the map removes the handles of the StorageServers that
+%% have stopped. A write also starts a global garbage collection, so the
+%% map changes only for a handle that is new or that is not valid.
+%%
+%% Two processes can write the map at the same time, and the map can then
+%% lose the handle of one of them. The next call for that StorageServer
+%% asks for the handle again.
+-spec kept_handle(pid() | atom() | {atom(), node()}) -> {ok, handle()} | {error, term()}.
+kept_handle(Storage) ->
+    case local_pid(Storage) of
+        undefined ->
+            {error, noproc};
+        Pid ->
+            case kept_handles() of
+                #{Pid := Handle} -> {ok, Handle};
+                #{} -> keep_handle(Pid, handle(Pid))
+            end
+    end.
+
+keep_handle(Pid, {ok, Handle}) ->
+    Running = maps:filter(fun(Kept, _Handle) -> is_process_alive(Kept) end, kept_handles()),
+    ok = persistent_term:put(?KEPT_HANDLES, Running#{Pid => Handle}),
+    {ok, Handle};
+keep_handle(_Pid, Error) ->
+    Error.
+
+%% @doc Removes the handle of a StorageServer from the handles that this
+%% node keeps. A client calls the function when `read_direct/3' has
+%% returned `gone'.
+-spec forget_handle(pid() | atom() | {atom(), node()}) -> ok.
+forget_handle(Storage) ->
+    Pid = local_pid(Storage),
+    case kept_handles() of
+        Handles = #{Pid := _} -> persistent_term:put(?KEPT_HANDLES, maps:remove(Pid, Handles));
+        #{} -> ok
+    end.
+
+kept_handles() ->
+    persistent_term:get(?KEPT_HANDLES, #{}).
+
+local_pid(Pid) when is_pid(Pid) ->
+    Pid;
+local_pid({Name, _ThisNode}) ->
+    whereis(Name);
+local_pid(Name) when is_atom(Name) ->
+    whereis(Name).
+
 %% @doc Reads at the read version `Version' in the calling process. See
 %% "Direct reads" in the module documentation. The results are:
 %%
@@ -875,6 +937,7 @@ init(Options = #{coordinators := Coordinators}) ->
         clear = maps:get(clear, Options, true),
         wait = maps:get(wait, Options, true),
         copy_rows = maps:get(copy_rows, Options, true),
+        rows_first = maps:get(rows_first, Options, true),
         engine = Engine,
         store = Store,
         view = Engine:view(Store),
@@ -1330,12 +1393,18 @@ apply_smallest({LSN, _Record}, State = #state{version = Version, buffer = Buffer
 apply_smallest({LSN, {Previous, {body, Body}}}, State = #state{version = Version}) when
     Previous =:= Version
 ->
-    ok = write(without_clears(Body, State), LSN, State),
-    ok = atomics:put(State#state.published, ?PUBLISHED_VERSION, LSN),
+    ok = write_and_publish(without_clears(Body, State), LSN, State),
     Applied = State#state{version = LSN, buffer = gb_trees:delete(LSN, State#state.buffer)},
     apply_records(redwall_storage_watches:answer_changed(Body, Applied));
 apply_smallest(_BodyNotReceivedOrPreviousRecordNotReceived, State) ->
     answer_waiting(State).
+
+write_and_publish(Body, LSN, State = #state{rows_first = true, published = Published}) ->
+    ok = write(Body, LSN, State),
+    atomics:put(Published, ?PUBLISHED_VERSION, LSN);
+write_and_publish(Body, LSN, State = #state{rows_first = false, published = Published}) ->
+    ok = atomics:put(Published, ?PUBLISHED_VERSION, LSN),
+    write(Body, LSN, State).
 
 %% The planted defect `clear => false': the body without the clears.
 without_clears({batch, Entries}, #state{clear = false}) ->
