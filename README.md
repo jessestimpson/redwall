@@ -6,6 +6,7 @@
 
 [![CI](https://github.com/jessestimpson/redwall/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jessestimpson/redwall/actions/workflows/ci.yml)
 [![Model check](https://github.com/jessestimpson/redwall/actions/workflows/model.yml/badge.svg?branch=main)](https://github.com/jessestimpson/redwall/actions/workflows/model.yml)
+[![Nightly sweep](https://github.com/jessestimpson/redwall/actions/workflows/nightly.yml/badge.svg?branch=main)](https://github.com/jessestimpson/redwall/actions/workflows/nightly.yml)
 
 redwall is a transactional key-value store in Erlang. It implements the
 transaction system of FoundationDB, and follows this paper:
@@ -334,7 +335,9 @@ verification of each level below it holds.
 GitHub Actions runs the unit tests, the mutations, the simulation, the check of strict
 serializability and the trace validation on each push to `main` and on each
 pull request. It runs the quick TLC configs when a file in `formal/`
-changes.
+changes. Each night it runs the simulation on new seeds, and reports each
+failure in an issue with the label `nightly`. See
+[docs/verification.md](docs/verification.md), "Nightly sweep".
 
 `make quick` is a short form of the simulation for use during a change. It
 supports no entry of [VERIFIED.md](VERIFIED.md).
@@ -382,6 +385,7 @@ The most important limitations are:
 | `make quick` | Run about 1 seed in 10 of the simulation, without the tests with a planted defect. This command takes about 2 minutes |
 | `make dst` | Run the simulation suite, each test in an Erlang node of its own |
 | `make dst-serial` | Run the simulation suite in one node |
+| `dst/sweep.sh -s FIRST -n SEEDS` | Run every simulation workload, also of `layers/`, on `SEEDS` seeds from the seed `FIRST` on |
 | `make porcupine` | Check the client histories of simulation runs with Porcupine |
 | `make trace` | Validate simulation runs against `formal/Recovery.tla` and `formal/Session.tla` with TLC |
 | `make bench` | Run the benchmark |

@@ -13,6 +13,8 @@
 -export([preempt_controller/2, preempt_pop/2, disconnects/2]).
 -export([owned/2, owned_cuts/2]).
 -export([sessions/2, sessions_calm/1, sessions_cuts/2, sessions_partitions/2, closes/3]).
+-export([controller_partitions/2, pop/2, watch_live/2, watch_faults/2, mixed_calm/1, mixed/2]).
+-export([coordinator_changes/2, rate_calm/2, second_cluster/2, peace_second_cluster/1]).
 
 %% The limit for one test, in seconds.
 -define(TIMEOUT, 600).
@@ -1133,13 +1135,16 @@ second_cluster_test_() ->
 peace_second_cluster_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = redwall_dst:reset_stats(),
-        sweep(seeds(1, 50), fun(Seed) -> peace((second_cluster(Seed, correct))#{config := #{controller => true, last_op => 80, second_cluster => true, coordinator_changes => true}}) end),
+        sweep(seeds(1, 50), fun peace_second_cluster/1),
         Stats = redwall_dst:stats(),
         ?debugFmt("peace second cluster: ~p", [Stats]),
         ok = write_stats({peace_second_cluster, 1}, Stats),
         ?assertCount(maps:get(b_acks, Stats, 0) > 150, Stats),
         ?assertCount(maps:get(coordinator_changes, Stats, 0) + maps:get(coordinator_replacements, Stats, 0) > 30, Stats)
     end}.
+
+peace_second_cluster(Seed) ->
+    peace((second_cluster(Seed, correct))#{config := #{controller => true, last_op => 80, second_cluster => true, coordinator_changes => true}}).
 
 %% The planted defect `wrong_cluster': the clients of the second cluster
 %% open the database of the first cluster.

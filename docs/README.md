@@ -70,6 +70,8 @@ documents state where redwall departs from the two sources.
 | [redwall_peace_tests.erl](../coordinators/redwall_peace/test/redwall_peace_tests.erl), [redwall_peace_status_tests.erl](../coordinators/redwall_peace/test/redwall_peace_status_tests.erl) | Tests for `redwall_peace`, and for `redwall_status` with its coordinators: the options, and the coordinated state after the stop of one coordinator and of every coordinator |
 | [bench/redwall_bench.erl](../bench/redwall_bench.erl), [bench/run.sh](../bench/run.sh) | The benchmark of a cluster on one computer |
 | [dst/run.sh](../dst/run.sh) | Runs each test of the simulation, of the Porcupine suite or of the trace validation in a node of its own |
+| [dst/sweep.sh](../dst/sweep.sh), [dst/redwall_dst_sweep.erl](../dst/redwall_dst_sweep.erl) | Run the workloads of the simulation suites on a range of seeds. The nightly workflow uses them |
+| [.github/report_sweep.py](../.github/report_sweep.py) | Reports the failures of the nightly sweep as GitHub issues |
 | [src/redwall_app.erl](../src/redwall_app.erl), [src/redwall_sup.erl](../src/redwall_sup.erl) | The application and its supervisors. `redwall:start_cluster/2` adds a supervisor for a cluster, whose children are the processes of the backend, the worker and the StorageServer of the cluster on the node, if the configuration has the keys `coordinator`, `worker` and `storage` |
 | [test/redwall_cstate_tests.erl](../test/redwall_cstate_tests.erl) | Tests for `redwall_cstate` |
 | [test/redwall_cluster_controller_tests.erl](../test/redwall_cluster_controller_tests.erl) | Tests for `redwall_cluster_controller` and `redwall_worker` |

@@ -852,6 +852,50 @@ The cause was an order of messages:
 the Proxy is not, the leader handles the recovery as a failure of the
 Proxy, and recruits again. `recovered_proxy_down_test_` runs the 3 seeds.
 
+### Nightly sweep
+
+The workflow [nightly.yml](../.github/workflows/nightly.yml) runs
+[dst/sweep.sh](../dst/sweep.sh) each night on 4 runners, for 180 minutes on
+each runner. Each night uses seeds that no earlier night used. A manual start
+of the workflow can set the time and select one workload.
+
+The sweep has 51 workloads without a planted defect: 40 of `make dst`, 7 of
+`make etx-dst` and 4 of `make registry-dst`. `workloads/0` in
+[dst/redwall_dst_sweep.erl](../dst/redwall_dst_sweep.erl) lists them. A new
+workload of a suite is added to that list by hand.
+
+The sweep checks the invariants, the checks at the end of a run and the audit
+of eta for each run. It does not check the limits of the statistics over many
+runs. It does not run Porcupine or the trace validation.
+
+A run is unreliable if the audit of eta rejects it and no invariant was
+violated. The sweep then runs the seed again, and discards the unreliable run
+if the second run passes.
+
+The script [report_sweep.py](../.github/report_sweep.py) reports the failures
+in issues with the label `nightly`. Failures with the same workload and the
+same check belong to one issue. A later failure adds a comment to the open
+issue. Each issue has a second label:
+
+| Label | Meaning |
+|---|---|
+| `nightly: safety` | An invariant was violated |
+| `nightly: convergence` | A check of the end of a run did not hold within the step limit |
+| `nightly: broken` | A run had no usable result, or the sweep did not complete |
+
+An issue has the seeds, the commits of redwall, eta and peace, the start of the
+result and the command that repeats the run:
+
+```
+dst/sweep.sh -w WORKLOAD -s SEED
+```
+
+The workloads `planted_no_check` and `planted_no_cleanup` have a planted defect,
+and run only by name. They show that the sweep and the report can fail.
+
+GitHub disables the schedule of a public repository after 60 days without
+activity in the repository.
+
 ### Trace validation
 
 `make trace` checks with TLC that each of 220 simulation runs is a

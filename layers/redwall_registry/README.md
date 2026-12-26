@@ -186,7 +186,7 @@ Run the commands in the root directory of the repository.
 | Level | What it checks | Command | Time |
 |---|---|---|---|
 | Unit tests | The functions of `redwall_registry` on a redwall cluster of one node. 6 tests | `make layers` | 1 second |
-| Simulation | redwall_registry, redwall and peace on three simulated nodes, under the scheduler and the simulated network of [eta](https://github.com/jessestimpson/eta). 10 tests | `make registry-dst` | 26 seconds with 8 Erlang nodes |
+| Simulation | redwall_registry, redwall and peace on three simulated nodes, under the scheduler and the simulated network of [eta](https://github.com/jessestimpson/eta). 11 tests | `make registry-dst` | 26 seconds with 8 Erlang nodes |
 
 The simulation harness is
 [dst/redwall_registry_dst.erl](dst/redwall_registry_dst.erl). A run has 60
@@ -197,6 +197,11 @@ the config `crashes => true`, a run also kills `redwall_registry_monitor` or
 sessions of the simulation have a
 `timeout_ms` of 2,000 and a `grace_ms` of 3,000, so that a session ends
 during a partition of a run.
+
+In the runs that end with the killed node stopped, the harness leaves the node
+running if the coordinators have not formed their cluster before the last
+operation. The first formation of the cluster needs an answer from every
+coordinator, so it cannot succeed after one coordinator has stopped for good.
 
 The harness checks these invariants:
 
@@ -214,6 +219,7 @@ The tests of the simulation suite, with the results of one run on 2026-12-25:
 | Runs without faults | 20 | Passed. 260 registrations returned `yes`, 257 returned `no`, 2 ended with an error, and 207 processes were stopped |
 | Runs with kills of one node, restarts and partitions | 40 | Passed. 90 kills, 90 restarts, 111 partitions, and 273 registrations that returned `yes` |
 | Runs that end with the killed node stopped | 20 | Passed. 57 kills, and 160 registrations that returned `yes` |
+| Runs in which a partition prevents the formation of the coordinators until the last operation | 2 | Passed on 2026-12-26 |
 | Runs in which the lease of a node with registered processes ends | 20 | Passed. 45 kills, 71 partitions, and 172 registrations that returned `yes` |
 | Runs with faults and kills of `redwall_registry_monitor` and `redwall_registry_lease` | 40 | Passed. 363 kills of the two processes, 73 kills of a node, 90 partitions, and 232 registrations that returned `yes` |
 | Planted defect: a registration reads and writes in two transactions | 20 | The harness reported `unique` |

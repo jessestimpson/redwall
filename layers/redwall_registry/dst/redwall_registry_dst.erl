@@ -24,6 +24,10 @@
 %% killed node, and starts a client on each node that reads every name
 %% until the end of the run. With the config `restart_at_end => false', the
 %% harness kills the node `victim' instead, and the node stays stopped.
+%% The node runs at the end also with that config if the coordinators have
+%% not formed their cluster before the last operation, because
+%% `peace:form_cluster/3' needs an answer from every coordinator. A partition
+%% can prevent the formation until the last operation.
 %%
 %% Invariants after every step:
 %%   unique        - no two live processes got `yes' for one name, unless a
@@ -148,11 +152,11 @@ execute(Op, State = #{op_number := PreviousOpNumber}) ->
     Executed = execute(Op, OpNumber, State#{op_number := OpNumber}),
     repair_after_last_op(OpNumber, Executed).
 
-execute(boot, _OpNumber, State = #{victim := Victim}) ->
+execute(boot, _OpNumber, State = #{tab := Tab, victim := Victim}) ->
     Coordinators = coordinators(),
     Started = start_nodes(?NODES, State),
     [Survivor | _OtherSurvivor] = ?NODES -- [Victim],
-    spawn_op(Survivor, fun() -> redwall_registry_dst_client:form(Coordinators) end, Started);
+    spawn_op(Survivor, fun() -> redwall_registry_dst_client:form(Tab, Coordinators) end, Started);
 execute({register, Pick}, OpNumber, State = #{tab := Tab, mode := Mode, ops := Ops}) ->
     Running = running_nodes(State),
     Name = pick(Pick div 49, ?NAMES),
@@ -205,8 +209,14 @@ stop_holder(Pick, Holders = [_ | _], State) ->
 
 restart_or_kill_victim(State = #{restart_at_end := true}) ->
     restart_victim(State);
-restart_or_kill_victim(State = #{restart_at_end := false}) ->
-    kill_victim(State).
+restart_or_kill_victim(State = #{restart_at_end := false, tab := Tab}) ->
+    case ets:member(Tab, cluster_formed) of
+        true ->
+            kill_victim(State);
+        false ->
+            ok = bump(not_formed),
+            restart_victim(State)
+    end.
 
 kill_victim(State = #{tab := Tab, victim := Victim}) ->
     case ets:member(Tab, down) of

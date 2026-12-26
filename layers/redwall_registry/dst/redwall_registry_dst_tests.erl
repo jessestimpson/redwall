@@ -111,6 +111,17 @@ node_stays_down_test_() ->
         ?assert(maps:get(kills, Stats, 0) >= 20, Stats)
     end}.
 
+%% Runs in which a partition prevents the formation of the coordinators until
+%% the last operation. The victim then runs at the end of the run. Before
+%% 2026-12-26 the harness stopped the victim for the rest of the run, the
+%% coordinators could not form their cluster, and both seeds violated
+%% `final'.
+not_formed_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        Stats = sweep("not formed", [200010, 200020], #{restart_at_end => false}),
+        ?assertEqual(2, maps:get(not_formed, Stats, 0), Stats)
+    end}.
+
 %% Runs in which the lease of a node with registered processes ends. With
 %% the kill in `redwall_registry_lease' turned off by hand on 2026-12-25,
 %% each of these seeds violated `unique' or `final'. The seeds 14, 23 and 40

@@ -559,7 +559,12 @@ this file is also not verified. [docs/verification.md](docs/verification.md),
 | `TLC`, quick configs | `make tlc` | about 20 minutes | Yes, on each change in `formal/` | 2026-12-25: the 19 configs that must pass passed, and the 26 configs with a planted bug and the 33 reachability configs each produced a violation, in about 17 minutes. |
 | `TLC`, Recovery with 3 epochs | `make tlc-long` | about 4 hours | On a manual start | Commit `1b56582` of 2026-11-22. `Recovery.tla` has changed only in comments since that commit. |
 
-The 3-epoch bounds of `R1` to `R5`, `R7` and `R8` rest on the last row.
+GitHub Actions also runs the workloads of `SIM` each night on new seeds, with
+`dst/sweep.sh`. The bounds of the entries in this file do not include those
+runs. A failure is reported in an issue with the label `nightly`.
+
+The 3-epoch bounds of `R1` to `R5`, `R7` and `R8` rest on the last row of the
+table.
 [formal/README.md](formal/README.md), "When to run TLC", gives the rule for
 the next run.
 
