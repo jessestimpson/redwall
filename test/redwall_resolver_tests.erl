@@ -320,6 +320,51 @@ random_window_test() ->
     %% The run has each result.
     [?assert(maps:get(Result, Counts, 0) > 500, Counts) || Result <- [committed, conflict, too_old]].
 
+%% `random_window_test/0' with 1 to 8 transactions in each batch, for 2,000
+%% batches. The model checks the transactions of a batch in their order,
+%% and records the writes of an admitted transaction before it checks the
+%% next one.
+random_batch_test() ->
+    Keys = [1, 2, 3, 4, 5, 6],
+    Window = 8,
+    Between = fun(A, B) -> [K || K <- Keys, K >= min(A, B), K < max(A, B)] end,
+    Check = fun({Txn, Read, Written}, {Version, Model, Seen}) ->
+        #{read_version := ReadVersion} = Txn,
+        Expected =
+            case {ReadVersion < Version - Window, lists:any(fun(K) -> maps:get(K, Model, 0) > ReadVersion end, Read)} of
+                {true, _} -> too_old;
+                {false, true} -> conflict;
+                {false, false} -> committed
+            end,
+        Model1 =
+            case Expected of
+                committed -> lists:foldl(fun(K, M) -> M#{K => Version} end, Model, Written);
+                _ -> Model
+            end,
+        {Expected, {Version, Model1, Seen#{Expected => maps:get(Expected, Seen, 0) + 1}}}
+    end,
+    Transaction = fun(Version, Rand) ->
+        {[RV, K1, K2, K3, K4, K5, K6, K7], Rand1} = lists:mapfoldl(fun(N, R) -> rand:uniform_s(N, R) end, Rand, [12, 7, 7, 7, 7, 6, 6, 6]),
+        Txn = txn(max(0, Version - RV), [K5], [{min(K1, K2), max(K1, K2)}], [K6, K7], [{min(K3, K4), max(K3, K4)}]),
+        {{Txn, [K5 | Between(K1, K2)], [K6, K7 | Between(K3, K4)]}, Rand1}
+    end,
+    {_, _, _, Counts} = lists:foldl(
+        fun(Version, {Rand0, History, Model, Seen}) ->
+            {Size, Rand1} = rand:uniform_s(8, Rand0),
+            {Batch, Rand2} = lists:mapfoldl(fun(_, R) -> Transaction(Version, R) end, Rand1, lists:seq(1, Size)),
+            {Expected, {_, Model1, Seen1}} = lists:mapfoldl(Check, {Version, Model, Seen}, Batch),
+            {Results, History1} = redwall_resolver:check_batch([Txn || {Txn, _, _} <- Batch], Version, History),
+            ?assertEqual(Expected, Results, {Version, Batch, Model}),
+            assert_tables(History1),
+            ?assertEqual([], [V || V <- versions(History1), V < Version - Window]),
+            {Rand2, History1, Model1, Seen1}
+        end,
+        {rand:seed_s(exsss, {10, 11, 12}), redwall_resolver:new(Window), #{}, #{}},
+        lists:seq(1, 2000)
+    ),
+    %% The run has each result.
+    [?assert(maps:get(Result, Counts, 0) > 500, Counts) || Result <- [committed, conflict, too_old]].
+
 %% The Resolver removes at most 100 old entries when the oldest version
 %% rises, and at most 4 for each write. The old entries that stay give no
 %% conflict.
@@ -336,22 +381,43 @@ expire_limit_test() ->
     %% The oldest version does not rise in the same batch.
     {committed, H3} = redwall_resolver:check(Empty, 1000, H2),
     ?assertEqual({400, 500}, {Size(H3, keys), Size(H3, versions)}),
-    %% 2 keys and 1 range are 3 writes, which remove 12 entries.
+    %% 2 keys and 1 range are 3 writes, which remove 12 entries. The 500
+    %% old keys are in 5 rows of 100 keys, and the Resolver removes a whole
+    %% row.
     {committed, H4} = redwall_resolver:check(txn(0, [], [], [a, b], [{c, d}]), 1000, H3),
-    ?assertEqual({390, 501}, {Size(H4, keys), Size(H4, versions)}),
-    %% The key 500 still has the version 10.
-    ?assertMatch([{500, 10}], ets:lookup(maps:get(keys, H4), 500)),
-    {committed, H5} = redwall_resolver:check(txn(920, [500], [{1, 501}, {{r, 0}, {r, 501}}], [], []), 1000, H4),
-    {too_old, H6} = redwall_resolver:check(txn(919, [500], []), 1000, H5),
+    ?assertEqual({302, 501}, {Size(H4, keys), Size(H4, versions)}),
+    %% One old key still has the version 10.
+    [Old | _] = [Key || {Key, 10} <- rows(H4, keys)],
+    {committed, H5} = redwall_resolver:check(txn(920, [Old], [{1, 501}, {{r, 0}, {r, 501}}], [], []), 1000, H4),
+    {too_old, H6} = redwall_resolver:check(txn(919, [Old], []), 1000, H5),
     {conflict, H7} = redwall_resolver:check(txn(999, [a], []), 1000, H6),
     {conflict, H8} = redwall_resolver:check(txn(999, [c], []), 1000, H7),
-    %% The limit counts the keys and the ranges together: 388 old keys,
-    %% and then 12 of the 500 old ranges.
+    %% The limit counts the keys and the ranges together: the 300 old keys,
+    %% and then the 500 old ranges.
     Later = fun(Version, History) -> element(2, redwall_resolver:check(Empty, Version, History)) end,
-    H9 = lists:foldl(Later, H8, lists:seq(1001, 1004)),
-    ?assertEqual({2, 489}, {Size(H9, keys), Size(H9, versions)}),
-    H10 = lists:foldl(Later, H9, lists:seq(1005, 1010)),
+    H9 = lists:foldl(Later, H8, lists:seq(1001, 1003)),
+    ?assertEqual({2, 501}, {Size(H9, keys), Size(H9, versions)}),
+    H10 = lists:foldl(Later, H9, lists:seq(1004, 1008)),
     ?assertEqual({2, 1}, {Size(H10, keys), Size(H10, versions)}).
+
+%% The keys of the transactions of one batch share the rows of
+%% `key_versions'. A transaction that the Resolver did not admit has no key
+%% in a row.
+index_of_batch_test() ->
+    H0 = redwall_resolver:new(80),
+    Writes = [txn(0, [], [K]) || K <- lists:seq(1, 250)],
+    {Results, H1} = redwall_resolver:check_batch(Writes ++ [txn(5, [1], [rejected])], 10, H0),
+    ?assertEqual(lists:duplicate(250, committed) ++ [conflict], Results),
+    ?assertEqual([50, 100, 100], lists:sort([length(Keys) || {_Row, Keys} <- rows(H1, key_versions)])),
+    assert_tables(H1),
+    %% Two transactions of a batch write one key. The removal of the batch
+    %% removes the key.
+    {_, H2} = redwall_resolver:check_batch([txn(0, [], [x]), txn(0, [], [x])], 20, H1),
+    assert_tables(H2),
+    {_, H3} = redwall_resolver:check_batch([txn(0, [], [])], 1000, H2),
+    {_, H4} = redwall_resolver:check_batch([txn(0, [], [])], 1001, H3),
+    {_, H5} = redwall_resolver:check_batch([txn(0, [], [])], 1002, H4),
+    ?assertEqual({[], []}, {rows(H5, keys), rows(H5, key_versions)}).
 
 %% The keys of one large transaction are in rows of 100 keys, which the
 %% Resolver removes one at a time.

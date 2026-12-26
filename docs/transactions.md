@@ -149,8 +149,9 @@ the range.
   bound to the next bound. A read has a conflict if one of the two tables
   has a version above the read version for a key of the read.
 - Two further ETS tables have the keys and the bounds in the order of
-  their versions. The Resolver removes versions below the MVCC window for
-  each transaction, and reads only the entries that it removes.
+  their versions. A row of the table of the keys has at most 100 keys of
+  one batch. The Resolver removes versions below the MVCC window once for
+  each batch, before the checks of the batch.
 - A benchmark on 2026-11-23 compared ETS tables with two structures of
   `gb_trees`. With the ETS tables, the Resolver had no garbage collection
   of 2 ms or more, and the p99.9 of a batch was 174 us against about
@@ -159,8 +160,21 @@ the range.
   the earlier structure, with 256 clients that wrote 10 keys in each
   transaction and a full MVCC window. The mean of two runs rose from
   12,262 to 26,356 transactions per second.
+- A benchmark on 2026-12-26 compared rows with the keys of one batch with
+  the earlier rows, which had the keys of one transaction. The MVCC
+  window was full, and each value is the mean of 4 runs. The number of
+  transactions per second did not change by more than it varied between
+  runs, because the process of the epoch did not limit it.
+
+  | Transaction | Clients | Conflict check for each transaction, rows of one transaction | Conflict check for each transaction, rows of one batch |
+  |---|---|---|---|
+  | Sets 1 key | 256 | 4.5 us | 2.9 us |
+  | Sets 1 key | 1,024 | 4.6 us | 2.8 us |
+  | Sets 1 key | 4,096 | 4.6 us | 3.0 us |
+  | Sets 10 keys | 256 | 20.0 us | 17.0 us |
+
 - The Resolver removes at most 100 entries for each batch, and at most 4
-  more for each key and each key range that a transaction writes. An
+  more for each key and each key range that the batch writes. An
   entry below the MVCC window that is still in the tables changes no
   result. Without the limit, the first commit after a time without a
   commit removes every entry. The Resolver removes the written keys in

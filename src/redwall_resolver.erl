@@ -74,24 +74,23 @@
 %%   `Cv - Window' is too old, and is not committed.</li>
 %% <li>A transaction without read keys is never too old.</li>
 %% <li>The Resolver removes entries of `lastCommit' below `Cv - Window',
-%%   for each transaction. See "Removal" below.</li>
+%%   once for each batch. See "Removal" below.</li>
 %% </ul>
 %%
 %% == Removal ==
 %%
-%% The Resolver removes a limited number of entries for each transaction,
-%% with the lowest versions first. After a time without a commit, every
-%% entry can be below the oldest version. Without a limit, the next commit
-%% waits for the removal of all of them. The limit is the sum of two
-%% numbers:
+%% The Resolver removes a limited number of entries for each batch, before
+%% it checks the transactions of the batch, with the lowest versions first.
+%% After a time without a commit, every entry can be below the oldest
+%% version. Without a limit, the next commit waits for the removal of all of
+%% them. The limit is the sum of two numbers:
 %%
 %% <ul>
-%% <li>100 entries, if the oldest version rises. The oldest version rises
-%%   at most once for each batch.</li>
-%% <li>4 entries for each key and each key range that the transaction
-%%   writes. The write of a key adds 1 entry, and the write of a key range
-%%   adds at most 2 entries, so the number of old entries falls with each
-%%   write.</li>
+%% <li>100 entries, if the oldest version rises.</li>
+%% <li>4 entries for each key and each key range that the transactions of
+%%   the batch write. The write of a key adds 1 entry, and the write of a
+%%   key range adds at most 2 entries, so the number of old entries falls
+%%   with each write.</li>
 %% </ul>
 %%
 %% The Resolver removes the entries of written keys first, and then the
@@ -111,7 +110,8 @@
 %% <ul>
 %% <li>`keys': the commit version of each written key.</li>
 %% <li>`key_versions': the written keys in the order of their versions.
-%%   Each row has at most 100 keys of one transaction.</li>
+%%   Each row has at most 100 keys of one batch. The Resolver writes the
+%%   rows after the last check of the batch.</li>
 %% <li>`last_commit': the commit version of each bound of the written
 %%   ranges.</li>
 %% <li>`versions': the bounds in the order of their versions.</li>
@@ -276,25 +276,21 @@ new(Window) ->
 %% `Version'. Returns the result and the history after the transaction.
 -spec check(transaction(), version(), history()) -> {result(), history()}.
 check(Transaction, Version, History) ->
-    {Result, Checked} = check_reads(Transaction, Version, History),
-    {Result, record_writes(Result, Transaction, Version, Checked)}.
+    {[Result], Checked} = check_batch([Transaction], Version, History),
+    {Result, Checked}.
 
-%% Removes commit versions below the MVCC window, and checks the reads
-%% of the transaction. The function does not record the writes of the
-%% transaction.
+%% Checks the reads of the transaction. The function changes no table. The
+%% oldest version of the history is the oldest version of the batch.
 %%
 %% A read version at or above the commit version is not a read version of
 %% this epoch. After a reset of the database, the versions start again, and
 %% a transaction of the time before the reset has such a read version.
--spec check_reads(transaction(), version(), history()) -> {result(), history()}.
-check_reads(Transaction = #{read_version := ReadVersion}, Version, History) ->
-    #{oldest := Oldest, window := Window} = History,
-    NewOldest = new_oldest(Version, Window, Oldest),
-    Expired = expire(expire_limit(Transaction, NewOldest > Oldest), NewOldest, History),
-    InWindow = NewOldest =< ReadVersion andalso ReadVersion < Version,
+-spec check_reads(transaction(), version(), history()) -> result().
+check_reads(Transaction = #{read_version := ReadVersion}, Version, History = #{oldest := Oldest}) ->
+    InWindow = Oldest =< ReadVersion andalso ReadVersion < Version,
     Keys = maps:get(reads, Transaction),
     Ranges = without_empty_ranges(maps:get(read_ranges, Transaction, [])),
-    {result_of_reads(Keys, Ranges, ReadVersion, InWindow, Expired), Expired}.
+    result_of_reads(Keys, Ranges, ReadVersion, InWindow, History).
 
 %% A range with `Begin >= End' has no key.
 -spec without_empty_ranges([key_range()]) -> [key_range()].
@@ -307,15 +303,28 @@ new_oldest(_Version, infinity, Oldest) ->
 new_oldest(Version, Window, Oldest) ->
     max(Oldest, Version - Window).
 
-%% The highest number of entries that the Resolver removes for a
-%% transaction.
-expire_limit(Transaction, Rises) ->
-    Writes = length(maps:get(writes, Transaction)) + length(maps:get(write_ranges, Transaction, [])),
-    ForWrites = ?EXPIRE_FOR_EACH_WRITE * Writes,
+%% Raises the oldest version for the batch with the commit version
+%% `Version', and removes commit versions below the MVCC window.
+expire_before_batch(Transactions, Version, History = #{oldest := Oldest, window := Window}) ->
+    NewOldest = new_oldest(Version, Window, Oldest),
+    expire(expire_limit(Transactions, NewOldest > Oldest), NewOldest, History).
+
+%% The highest number of entries that the Resolver removes for a batch.
+expire_limit(Transactions, Rises) ->
+    ForWrites = ?EXPIRE_FOR_EACH_WRITE * count_writes(Transactions, 0),
     case Rises of
         true -> ?EXPIRE_AFTER_RISE + ForWrites;
         false -> ForWrites
     end.
+
+%% The number of the keys and of the key ranges that the transactions
+%% write.
+count_writes([], Count) ->
+    Count;
+count_writes([Transaction | Rest], Count) ->
+    Keys = length(maps:get(writes, Transaction)),
+    Ranges = length(maps:get(write_ranges, Transaction, [])),
+    count_writes(Rest, Count + Keys + Ranges).
 
 %% Removes commit versions below `Oldest', the lowest version first: the
 %% written keys, and then the written ranges. See "Removal" in the module
@@ -461,21 +470,22 @@ has_bound_after({Bound, [{_Bound, Version}]}, End, ReadVersion, LastCommit) when
 has_bound_after(_NoBoundInTheInterval, _End, _ReadVersion, _LastCommit) ->
     false.
 
-%% Records the writes of a transaction that the Resolver admitted.
-record_writes(committed, Transaction, Version, History) ->
-    WithKeys = record_keys(maps:get(writes, Transaction), Version, History),
-    record_ranges(without_empty_ranges(maps:get(write_ranges, Transaction, [])), Version, WithKeys);
-record_writes(_NotAdmitted, _Transaction, _Version, History) ->
-    History.
+%% Records the writes of a transaction that the Resolver admitted, for the
+%% checks of the later transactions. `index_keys/3' writes the rows of
+%% `key_versions' at the end of the batch.
+record_writes(Transaction, Version, History = #{keys := Keys}) ->
+    true = ets:insert(Keys, [{Key, Version} || Key <- maps:get(writes, Transaction)]),
+    record_ranges(without_empty_ranges(maps:get(write_ranges, Transaction, [])), Version, History).
 
-record_keys([], _Version, History) ->
+%% Writes the rows of `key_versions' for the keys `Written' of a batch. A
+%% key that two transactions of the batch wrote can be in two rows. The
+%% removal of the second row then finds no row of the key in `keys'.
+index_keys([], _Version, History) ->
     History;
-record_keys(Written, Version, History) ->
-    #{keys := Keys, key_versions := KeyVersions, next_row := Number} = History,
+index_keys(Written, Version, History = #{key_versions := KeyVersions, next_row := Number}) ->
     {Row, Rest} = split_row(Written, ?KEYS_OF_ROW, []),
-    true = ets:insert(Keys, [{Key, Version} || Key <- Row]),
     true = ets:insert(KeyVersions, {{Version, Number}, Row}),
-    record_keys(Rest, Version, History#{next_row := Number + 1}).
+    index_keys(Rest, Version, History#{next_row := Number + 1}).
 
 %% The first keys of the list, at most `Left', and the other keys.
 split_row([Key | Rest], Left, Row) when Left > 0 ->
@@ -556,11 +566,22 @@ version_before(Bound, LastCommit) ->
 %% the history after the batch.
 -spec check_batch([transaction()], version(), history()) -> {[result()], history()}.
 check_batch(Transactions, Version, History) ->
-    lists:mapfoldl(
-        fun(Transaction, Checked) -> check(Transaction, Version, Checked) end,
-        History,
-        Transactions
-    ).
+    Expired = expire_before_batch(Transactions, Version, History),
+    check_each(Transactions, Version, Expired, [], []).
+
+%% `Results' has the results of the earlier transactions, and `Written' has
+%% the keys that the admitted ones wrote, both with the last one first.
+check_each([], Version, History, Results, Written) ->
+    {lists:reverse(Results), index_keys(Written, Version, History)};
+check_each([Transaction | Rest], Version, History, Results, Written) ->
+    case check_reads(Transaction, Version, History) of
+        committed ->
+            Recorded = record_writes(Transaction, Version, History),
+            AllWritten = lists:reverse(maps:get(writes, Transaction), Written),
+            check_each(Rest, Version, Recorded, [committed | Results], AllWritten);
+        Rejected ->
+            check_each(Rest, Version, History, [Rejected | Results], Written)
+    end.
 
 %% @doc Checks the transactions of one batch with the commit version
 %% `Version', as `check_batch/3' does. `Flags' plants defects for the
@@ -624,23 +645,12 @@ resolve_without_check(Transactions, Version, History) ->
 %% The planted defect `check_batch => false': each transaction is checked
 %% against the history before the batch. The writes of the admitted
 %% transactions are recorded after the checks.
-%%
-%% The check of a transaction without keys raises the oldest version also
-%% when no transaction is admitted.
 resolve_without_batch_check(Transactions, Version, History) ->
-    Checked = [
-        {result_before_batch(Transaction, Version, History), Transaction}
-     || Transaction <- Transactions
-    ],
+    Expired = expire_before_batch(Transactions, Version, History),
+    Checked = [{check_reads(Transaction, Version, Expired), Transaction} || Transaction <- Transactions],
     Admitted = [without_reads(Transaction) || {committed, Transaction} <- Checked],
-    {_Committed, Recorded} = check_batch(Admitted, Version, History),
-    NoKeys = #{read_version => 0, reads => [], writes => []},
-    {_Result, Risen} = check(NoKeys, Version, Recorded),
-    {[Result || {Result, _Transaction} <- Checked], Risen}.
-
-result_before_batch(Transaction, Version, History) ->
-    {Result, _Checked} = check_reads(Transaction, Version, History),
-    Result.
+    {_Committed, Recorded} = check_batch(Admitted, Version, Expired),
+    {[Result || {Result, _Transaction} <- Checked], Recorded}.
 
 without_reads(Transaction) ->
     Transaction#{reads := [], read_ranges => []}.
