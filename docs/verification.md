@@ -344,7 +344,7 @@ sections below.
   of the selected node has the same chance.
 - `disconnects_test_` has 160 operations in each run. 74 operations in 100
   write 1 or 2 keys without a read, and 8 in 100 are a disconnect.
-- The planted defect `no_push_order` is found at seed 48 of the runs of
+- The planted defect `no_push_order` is found at seed 94 of the runs of
   `disconnects_test_`, by `chain`. The seeds 1 to 300 of the runs with every
   fault do not find it. The defect needs a lost record and a later record of
   the same epoch that arrives.
@@ -370,15 +370,15 @@ calls of the StorageServer.
   while a StorageServer waits at a preemption point
   (`eta_sched:preempted/1`), and performs them at a later check.
 
-Results of 2026-12-25, with `preempt => 0.3`. Since 2026-12-12, eta makes a
+Results of 2026-12-26, with `preempt => 0.3`. Since 2026-12-12, eta makes a
 call with a variable in the place of the function a preemption point, so
 the step of a scan in `redwall_storage_ets`, `ets:Step`, is a preemption
 point:
 
 | Runs | Seeds | Preemption points | Yields | Transactions with direct reads | Checks of the tables: performed and skipped |
 |---|---|---|---|---|---|
-| ClusterControllers and faults | 80 | 116,604 | 34,918 | 705 | 3,579 and 20,585 |
-| The pop and kills of StorageServers | 80 | 323,035 | 97,129 | 1,716 | 5,026 and 73,419 |
+| ClusterControllers and faults | 80 | 120,313 | 35,954 | 703 | 3,374 and 21,000 |
+| The pop and kills of StorageServers | 80 | 326,716 | 98,122 | 1,720 | 4,911 and 76,154 |
 
 A third test runs 3 seeds 3 times each and replays the trace of each.
 
@@ -389,19 +389,34 @@ writes does not find the older version.
 
 | Runs with the planted defect | Result |
 |---|---|
-| The pop and kills of StorageServers, with `preempt => 0.3` | Found at seed 50, by `range_options_agree` |
+| The pop and kills of StorageServers, with `preempt => 0.3` | Found at seed 55, by `own_writes` |
 | The same seed without the option | No violation |
 | Seeds 1 to 60 without the option | No violation |
 | ClusterControllers and faults, with `preempt => 0.3`, seeds 1 to 300 (run on 2026-11-27, before the step of a scan was a preemption point) | No violation |
 
-Two further defects were planted in the source and are not in the
-repository. No invariant failed. The runs are of 2026-11-27, before the
-step of a scan was a preemption point:
+The planted defect `version_before_rows` (`rows_first => false` of the
+StorageServer) publishes the version of a record before it writes the rows
+of the record. A direct read between the two finds the version and does
+not find the rows.
 
-| Planted defect | Runs with `preempt` | Probable reason |
-|---|---|---|
-| The StorageServer publishes the version of a record before it writes the rows | 520 | A client asks the StorageServer for its handle with a message in each transaction. The answer comes after the callback that applies the record. |
-| A read does not read the row of a key again after the table of the older versions | 120 | The read must be between the two writes of a rollback of the same key. |
+| Runs with the planted defect | Result |
+|---|---|
+| The pop and kills of StorageServers, with `preempt => 0.3` | Found at seed 5, by `read_value` |
+| The same seed without the option | No violation |
+| Seeds 1 to 60 without the option | No violation |
+
+On 2026-11-27, 520 runs with preemption points did not find this defect.
+At that time, a client asked the StorageServer for its handle with a
+message in each transaction, and the answer came after the callback that
+applied the record. A node now keeps the handle for every transaction. See
+[Handles of the StorageServers](client.md#handles-of-the-storageservers).
+
+One further defect was planted in the source and is not in the
+repository: a read does not read the row of a key again after the table of
+the older versions. No invariant failed in 120 runs with `preempt`. The
+runs are of 2026-11-27, before the step of a scan was a preemption point.
+The probable reason is that the read must be between the two writes of a
+rollback of the same key.
 
 ### Runs with a peace cluster
 
@@ -561,7 +576,7 @@ Results of `make dst` on 2026-12-19, with peace at commit `2cdddf0`. The 82 test
 | `peace_second_cluster_test_` | 50 seeds, with a second cluster | No violation. 140 acknowledged transactions of the first cluster, 32 changes and 46 replacements of a coordinator, 3 changes that waited for the worker nodes, 36 kills of a coordinator |
 | Planted defect `no_list_write`: a change does not write the list to the coordinated state | Seeds from 1 | Found at seed 2, `coordinator_list` |
 | Planted defect `fixed_coordinators`: the workers keep the first list of the coordinators | Seeds from 1 | Found at seed 1, `coordinators_learned` |
-| Planted defect `no_apply_wait`: a replacement does not wait for the application of the configuration | Seeds from 251 | Found at seed 268, `epoch`: the run ends without an epoch |
+| Planted defect `no_apply_wait`: a replacement does not wait for the application of the configuration | Seeds from 201 | Found at seed 228 on 2026-12-26, `epoch`: the run ends without an epoch. 8 of the seeds 1 to 900 find the defect, and each of these 8 seeds passes without it |
 
 
 ### Runs with two clusters
@@ -869,21 +884,22 @@ One operation of the model is one transaction. The state is the value of
 each of the 4 keys. A transaction of the client `C` sets a key to the
 value `{client, C}`, so each value is written at most once.
 
-Results of 2026-12-25. The 18 tests pass in 81 s with 8 nodes. If Porcupine
+Results of 2026-12-26. The 18 tests pass in 164 s with 8 nodes, while
+other test suites ran on the computer. If Porcupine
 has no verdict for a history after 60 seconds, the test repeats the check
 with a limit of 1,200 seconds.
 
 | Runs | Seeds | Operations | Verdict |
 |---|---|---|---|
-| No faults | 40 | 2,657 | ok |
-| Faults | 100 | 2,790 | ok |
-| ClusterControllers and faults | 40 | 976 | ok |
-| The pop and kills of StorageServers | 30 | 1,750 | ok |
-| Mixed keys and faults | 40 | 1,188 | ok |
-| A peace cluster and faults | 40 | 1,101 | ok |
-| Watches and faults | 40 | 668 | ok |
-| Mixed keys, the pop and kills of StorageServers | 30 | 1,767 | ok |
-| A limit of the commit rate and faults, with 80 operations in each run | 40 | 1,042 | ok |
+| No faults | 40 | 2,667 | ok |
+| Faults | 100 | 2,808 | ok |
+| ClusterControllers and faults | 40 | 993 | ok |
+| The pop and kills of StorageServers | 30 | 1,785 | ok |
+| Mixed keys and faults | 40 | 1,112 | ok |
+| A peace cluster and faults | 40 | 1,090 | ok |
+| Watches and faults | 40 | 769 | ok |
+| Mixed keys, the pop and kills of StorageServers | 30 | 1,738 | ok |
+| A limit of the commit rate and faults, with 80 operations in each run | 40 | 1,057 | ok |
 
 On 2026-12-22, the Proxy rejected 112 transactions with `process_behind` in
 the runs with a limit of the commit rate. A run with 160 operations has more
@@ -893,14 +909,14 @@ history after 60 seconds.
 | Planted defect | First seed that Porcupine rejects | Invariants of the simulation at that seed |
 |---|---|---|
 | `no_check` | 1 | violation |
-| `no_range_check` | 2 | violation |
-| `no_batch_check` | 4 | violation |
-| `no_write_range` | 1 | violation |
-| `no_equal_keys`, with mixed keys | 2 | violation |
-| `no_confirm` | 42 | violation |
+| `no_range_check` | 1 | violation |
+| `no_batch_check` | 2 | violation |
+| `no_write_range` | 47 | violation |
+| `no_equal_keys`, with mixed keys | 8 | violation |
+| `no_confirm` | 22 | violation |
 | `no_report` | 1 | violation |
-| `no_clear` | 1 | violation |
-| `no_copy_rows` | 15 | violation |
+| `no_clear` | 6 | violation |
+| `no_copy_rows` | 27 | violation |
 
 The harness copies the history before eta releases the processes of the
 run. A run with a history continues after a violation of an invariant, so
@@ -1027,19 +1043,16 @@ names an entry of VERIFIED.md.
 
 **The rules of a direct read outside the bounds of `G4`.** "Direct reads" in
 `redwall_storage` states the order of the writes of a StorageServer and of the
-reads of a client. `G4` and the planted defect `row_before_history` support
-one rule: a write adds the row of the older version before it changes the row
-of the key. No check supports these rules:
+reads of a client. `G4` and two planted defects support two rules. With
+`row_before_history`: a write adds the row of the older version before it
+changes the row of the key. With `version_before_rows`: the StorageServer
+writes the rows of a record before it publishes the version. No check supports
+these rules:
 
-- The StorageServer writes the rows of a record before it publishes the
-  version. A defect that was planted in the source on 2026-11-27 and
-  is not in the repository published the version first. No invariant
-  failed in 520 runs with preemption points. A client asks the
-  StorageServer for its handle with a message in each transaction, and
-  the answer comes after the callback that applies a record.
 - A read reads the row of a key again after the table of the older
   versions. A defect that removed the second read was planted in the
-  same way. No invariant failed in 120 runs with preemption points.
+  source on 2026-11-27 and is not in the repository. No invariant failed
+  in 120 runs with preemption points.
 - The StorageServer publishes a new oldest version before it removes
   the versions below it, and a reset changes its count before the data
   is removed. No defect was planted for these two.

@@ -1027,12 +1027,12 @@ fixed_coordinators_is_found_test_() ->
 %% term then cannot read the term of the coordinated state, and stays a
 %% leader (`stale_leader'). The same seed passes without the defect.
 %%
-%% Few seeds find the defect. Since the process of an epoch has a sampler
-%% (2026-12-22), no seed from 1 to 267 finds it, and the seed 268 finds it.
-%% The test starts at the seed 251.
+%% Few seeds find the defect. Since a node keeps the handles of the
+%% StorageServers (2026-12-26), 8 of the seeds 1 to 900 find it: 63, 228,
+%% 235, 371, 586, 597, 675 and 893. The test starts at the seed 201.
 no_apply_wait_is_found_test_() ->
     {timeout, ?TIMEOUT, fun() ->
-        {Seed, Violation} = first_violation(lists:seq(251, 350), fun(Seed) -> coordinator_changes(Seed, no_apply_wait) end),
+        {Seed, Violation} = first_violation(lists:seq(201, 300), fun(Seed) -> coordinator_changes(Seed, no_apply_wait) end),
         ?debugFmt("no_apply_wait: seed ~p, ~p", [Seed, Violation]),
         ?assert(lists:member(maps:get(property, Violation), [epoch, leader, stale_leader, coordinator_change_done]), Violation),
         ?assertEqual(ok, maps:get(outcome, run(coordinator_changes(Seed, correct))), {seed, Seed})
@@ -1710,7 +1710,9 @@ no_cas_is_found_test_() ->
         %% is a third consequence of the defect.
         %% The record of one of the two Sequencers is also on no LogServer
         %% that the coordinated state names, which `body_available' finds.
-        ?assert(lists:member(maps:get(property, Violation), [durable, unique_versions, read_version_order, kcv_below_dv, body_available]), Violation),
+        %% Two StorageServers that follow different records then differ,
+        %% which `replicas_agree' finds.
+        ?assert(lists:member(maps:get(property, Violation), [durable, unique_versions, read_version_order, kcv_below_dv, body_available, replicas_agree]), Violation),
         ?assertEqual(ok, maps:get(outcome, run(opts(Seed, #{}))), {seed, Seed})
     end}.
 
@@ -1804,6 +1806,23 @@ row_before_history_is_found_test_() ->
         ?assertEqual(ok, maps:get(outcome, Without), {seed, Seed, eta_run:summary(Without)}),
         %% Without the option, no run of the first 60 seeds finds the defect.
         sweep(seeds(1, 60), fun(S) -> maps:remove(preempt, preempt_pop(S, row_before_history)) end)
+    end}.
+
+%% A planted defect: a StorageServer publishes the version of a record
+%% before it writes the rows of the record. A direct read between the two
+%% misses the rows. A client finds the defect because it keeps the handle
+%% of the StorageServer (`redwall_storage:kept_handle/1'). A message for
+%% the handle in each transaction waits for the end of the callback that
+%% applies the record.
+version_before_rows_is_found_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        {Seed, Violation} = first_violation(lists:seq(1, 300), fun(Seed) -> preempt_pop(Seed, version_before_rows) end),
+        ?debugFmt("version_before_rows: seed ~p, ~p", [Seed, Violation]),
+        ?assert(lists:member(maps:get(property, Violation), [read_value, own_writes, select_agrees, range_options_agree]), Violation),
+        Without = run(maps:remove(preempt, preempt_pop(Seed, version_before_rows))),
+        ?assertEqual(ok, maps:get(outcome, Without), {seed, Seed, eta_run:summary(Without)}),
+        %% Without the option, no run of the first 60 seeds finds the defect.
+        sweep(seeds(1, 60), fun(S) -> maps:remove(preempt, preempt_pop(S, version_before_rows)) end)
     end}.
 
 %% Runs each seed, asserts the outcome and the audit, and returns the

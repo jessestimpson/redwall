@@ -30,6 +30,8 @@
     clear :: boolean(),
     wait :: boolean(),
     copy_rows :: boolean(),
+    %% `false' with the planted defect `rows_first => false'.
+    rows_first = true :: boolean(),
     %% The LSN of the last record that the StorageServer has applied.
     version = 0 :: redwall_storage:version(),
     %% The oldest version that a read can have.

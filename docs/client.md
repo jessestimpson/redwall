@@ -43,7 +43,8 @@ several, and each of them has every key:
 2. The read tries each StorageServer on the node of the client. It
    reads the ETS table of the StorageServer in the process of the
    client, without a message. The StorageServer publishes its version
-   and its oldest version for this purpose.
+   and its oldest version for this purpose. See
+   [Handles of the StorageServers](#handles-of-the-storageservers).
 3. If no StorageServer on the node has applied the read version, the
    read sends a message to each StorageServer in the order, on any
    node. The StorageServer process waits for the version. The read has
@@ -53,6 +54,44 @@ several, and each of them has every key:
 
 A read that waits for a process returns a future, as in erlfdb. See
 [Futures](#futures).
+
+## Handles of the StorageServers
+
+A direct read needs the handle of the StorageServer: the references of its
+ETS tables and of its published versions. The first direct read of a
+StorageServer on a node asks for the handle with a message. The node keeps
+the handle in a `persistent_term`, and the later transactions of every
+process on the node use it without a message.
+
+A StorageServer has one handle from its start to its end. A StorageServer
+that starts again has another pid, and the node asks for its handle. The
+node removes the handle of a stopped StorageServer in one of two cases:
+
+- A direct read finds that the tables do not exist.
+- The node asks for the handle of another StorageServer.
+
+Each of these changes of the `persistent_term` starts a global garbage
+collection on the node.
+
+Before 2026-12-26, each transaction asked for the handle at its first
+direct read. A benchmark on 2026-12-26 measured the first read of a new
+transaction at a version that the StorageServer had applied. The clients
+ran on the node of the StorageServer. Each value is the median of 3 runs,
+and the value of a run is the median of its reads:
+
+| Load | Clients | With a message in each transaction | With a kept handle |
+|---|---|---|---|
+| None | 1 | 2.9 us | 1.0 us |
+| None | 16 | 14.5 us | 1.0 us |
+| 256 writers of 1 key | 1 | 10.3 us | 1.3 us |
+| 256 writers of 10 keys, more than the StorageServer can apply | 16 | 15,797 us | 1.9 us |
+
+A read at the version of a commit that the client has just made can start
+before the StorageServer has applied the record. The read then sends a
+message and waits. In the same benchmark, with 16 clients that read at the
+commit version without a request for a read version, the part of such reads
+rose from 9% to 28%, and the p99 of the read rose from 111 us to 128 us. The
+median of the read fell from 26 us to 1 us.
 
 ## Errors
 

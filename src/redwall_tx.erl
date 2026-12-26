@@ -33,8 +33,6 @@
 %%   until the read of the key has its result.</li>
 %% <li>`{{future, N}, _, _, _}' and `{{version_request, Pid}, _, _}': see
 %%   {@link redwall_future}.</li>
-%% <li>`{{storage_handle, Storage}, Handle}': the handle of a StorageServer
-%%   on the node of the caller, from the first read on.</li>
 %% <li>`{committed, CommitVersion, Index}': the commit version, and the
 %%   index of the transaction in its batch.</li>
 %% </ul>
@@ -905,48 +903,30 @@ read_direct(Table, Storages, Query, Version) ->
     case maps:get(direct, Servers, true) of
         true ->
             Here = [Storage || Storage <- Storages, is_on_this_node(Storage)],
-            read_direct_each(Table, Here, Query, Version);
+            read_direct_each(Here, Query, Version);
         false ->
             none
     end.
 
-read_direct_each(_Table, [], _Query, _Version) ->
+read_direct_each([], _Query, _Version) ->
     none;
-read_direct_each(Table, [Storage | Storages], Query, Version) ->
-    Answer =
-        case storage_handle(Table, Storage) of
-            none ->
-                gone;
-            Handle ->
-                read_handle(Handle, Query, Version)
-        end,
-    case Answer of
+read_direct_each([Storage | Storages], Query, Version) ->
+    case read_kept(redwall_storage:kept_handle(Storage), Query, Version) of
         {ok, Result} ->
             {ok, Result};
         too_old ->
             too_old;
-        _BehindOrGone ->
-            read_direct_each(Table, Storages, Query, Version)
+        gone ->
+            ok = redwall_storage:forget_handle(Storage),
+            read_direct_each(Storages, Query, Version);
+        _BehindOrNoHandle ->
+            read_direct_each(Storages, Query, Version)
     end.
 
-%% The transaction keeps the handle of a StorageServer from the first read
-%% on.
-storage_handle(Table, Storage) ->
-    case ets:lookup(Table, {storage_handle, Storage}) of
-        [{_, Kept}] ->
-            Kept;
-        [] ->
-            new_storage_handle(Table, Storage)
-    end.
-
-new_storage_handle(Table, Storage) ->
-    case redwall_storage:handle(Storage) of
-        {ok, Handle} ->
-            true = ets:insert(Table, {{storage_handle, Storage}, Handle}),
-            Handle;
-        {error, _Reason} ->
-            none
-    end.
+read_kept({ok, Handle}, Query, Version) ->
+    read_handle(Handle, Query, Version);
+read_kept({error, _Reason}, _Query, _Version) ->
+    no_handle.
 
 read_handle(Handle, Query, Version) ->
     Feature = required_feature(Query),
