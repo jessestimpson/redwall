@@ -3,7 +3,7 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
--export([opts/2, calm/1, run/1, alone/2, idle/1, alone_idle/1]).
+-export([opts/2, calm/1, run/1, alone/2, idle/1, alone_idle/1, rolling/2]).
 
 %% The limit for one test, in seconds.
 -define(TIMEOUT, 900).
