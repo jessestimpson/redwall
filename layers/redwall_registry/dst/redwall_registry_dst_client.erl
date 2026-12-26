@@ -11,7 +11,7 @@
 
 -include_lib("redwall/include/redwall_eta.hrl").
 
--export([node/3, form/1, holder/0, stop/1, kill_registered/2]).
+-export([node/3, form/2, holder/0, stop/1, kill_registered/2]).
 -export([register/5, unregister/3, whereis/3, final/2]).
 
 %% Starts the supervisor of the redwall application, the cluster
@@ -38,14 +38,18 @@ node(Tab, Coordinators, Dir) ->
             ok
     end.
 
-form(Coordinators) ->
+%% Forms the cluster of the coordinators. The function tries again until
+%% every coordinator has the configuration, and then records the row
+%% `cluster_formed' in the table of the run.
+form(Tab, Coordinators) ->
     ?ETA_LABEL(redwall_registry_former),
     case redwall_peace:form(Coordinators, 1000) of
         ok ->
+            true = ets:insert(Tab, {cluster_formed, true}),
             ok;
         {error, _Reason} ->
             ok = timer:sleep(100),
-            form(Coordinators)
+            form(Tab, Coordinators)
     end.
 
 holder() ->
