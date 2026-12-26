@@ -16,11 +16,11 @@ documents state where redwall departs from the two sources.
 | [log-server.md](log-server.md) | The LogServer, the processes of the LogServers, and the pop |
 | [recovery.md](recovery.md) | The recovery, the versions of an epoch, and the reset after the loss of LogServers |
 | [transactions.md](transactions.md) | The Proxy, the batches, the read versions and the Resolver |
-| [storage-server.md](storage-server.md) | The StorageServer, its store, the copy from another StorageServer, select and the mapped range read |
+| [storage-server.md](storage-server.md) | The StorageServer, its store, the copy from another StorageServer, and select |
 | [client.md](client.md) | The client, the kinds of key and the idempotency ids |
 | [commit-rate.md](commit-rate.md) | The limit of the commit rate by the lag of the StorageServers |
 | [cluster.md](cluster.md) | The ClusterController, the start of a node, the coordinators and the status |
-| [owned-keys.md](owned-keys.md) | A proposal: keys outside the key range of a session that the ClusterController clears after the end of the session |
+| [owned-keys.md](owned-keys.md) | The owned keys of a session, which the ClusterController clears after the end of the session |
 | [verification.md](verification.md) | The unit tests, the simulation with its invariants and results, and the planted defects |
 | [limitations.md](limitations.md) | The complete list of limitations |
 | [../formal/README.md](../formal/README.md) | The TLA+ models, the configs and the results |
@@ -49,9 +49,7 @@ documents state where redwall departs from the two sources.
 | [src/redwall_status.erl](../src/redwall_status.erl) | The health of a cluster and its fault tolerance in Erlang nodes |
 | [src/redwall_key.erl](../src/redwall_key.erl) | The kinds of key, and the key range of a prefix |
 | [src/redwall_idempotency.erl](../src/redwall_idempotency.erl) | The keys of the idempotency ids |
-| [src/redwall_session.erl](../src/redwall_session.erl) | The sessions of the workers, and the key range of a session |
-| [src/redwall_mapper.erl](../src/redwall_mapper.erl) | The mapper of a mapped range read |
-| [src/redwall_tuple.erl](../src/redwall_tuple.erl), [src/redwall_float.erl](../src/redwall_float.erl) | The tuple layer, derived from `erlfdb_tuple` and `erlfdb_float` of erlfdb 1.2.3 |
+| [src/redwall_session.erl](../src/redwall_session.erl) | The sessions of the workers, and the owned keys of a session |
 | [src/redwall_cluster_controller.erl](../src/redwall_cluster_controller.erl) | The ClusterController: the election, the workers and the recruitment |
 | [src/redwall_worker.erl](../src/redwall_worker.erl) | The worker of one node, which starts roles for the ClusterController |
 | [src/redwall_cstate_local.erl](../src/redwall_cstate_local.erl) | The coordinated state in one process, for tests and for the simulation |
@@ -61,6 +59,8 @@ documents state where redwall departs from the two sources.
 | [coordinators/redwall_postgres](../coordinators/redwall_postgres) | The application `redwall_postgres`: the coordinated state in a PostgreSQL database, with its own dependencies and tests |
 | [coordinators/redwall_ra](../coordinators/redwall_ra) | The application `redwall_ra`: the coordinated state in a ra cluster, with its own dependencies and tests |
 | [layers/redwall_registry](../layers/redwall_registry) | The application `redwall_registry`: a process registry on redwall, with its own tests, simulation and [README](../layers/redwall_registry/README.md) |
+| [layers/etx](../layers/etx) | The application `etx`: tables with the interface of `ets` on redwall, with its own tests, simulation, [README](../layers/etx/README.md) and [VERIFIED.md](../layers/etx/VERIFIED.md) |
+| [layers/redwall_tuple](../layers/redwall_tuple) | The application `redwall_tuple`: the tuple layer of FoundationDB, derived from `erlfdb_tuple` and `erlfdb_float` of erlfdb 1.2.3, with its own tests and [README](../layers/redwall_tuple/README.md) |
 | [include/redwall_eta.hrl](../include/redwall_eta.hrl) | The header that puts a module under the parse transform of eta in the `dst` profile |
 | [dst/redwall_dst.erl](../dst/redwall_dst.erl) | The eta harness: the workload and the invariants |
 | [dst/redwall_dst_client.erl](../dst/redwall_dst_client.erl) | The processes that perform the operations of the simulation |
@@ -79,7 +79,6 @@ documents state where redwall departs from the two sources.
 | [test/redwall_rate_tests.erl](../test/redwall_rate_tests.erl) | Tests for `redwall_rate` |
 | [test/redwall_resolver_tests.erl](../test/redwall_resolver_tests.erl) | Tests for `redwall_resolver` |
 | [test/redwall_storage_tests.erl](../test/redwall_storage_tests.erl) | Tests for `redwall_storage` |
-| [test/redwall_mapper_tests.erl](../test/redwall_mapper_tests.erl) | Tests for `redwall_mapper`, with the cases of the unit test of FoundationDB |
 | [formal/Recovery.tla](../formal/Recovery.tla) | TLA+ model of the logging protocol, the recovery, read versions and the StorageServer |
 | [formal/Resolver.tla](../formal/Resolver.tla) | TLA+ model of the Resolver |
 | [formal/MCRecovery.tla](../formal/MCRecovery.tla), [formal/MCResolver.tla](../formal/MCResolver.tla) | Constants and invariants for model checking |

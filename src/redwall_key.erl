@@ -18,8 +18,8 @@
 %%   prefix and below every other list above them. A list key needs no
 %%   encoding. The elements of a list are in the order of the Erlang
 %%   terms: numbers, atoms, tuples, maps, lists, binaries.</li>
-%% <li>A binary, for example a tuple that `redwall_tuple:pack/1' has
-%%   packed, as in FoundationDB and erlfdb. The keys with the prefix `P'
+%% <li>A binary, for example a tuple that `redwall_tuple:pack/1' of the
+%%   application `redwall_tuple' has packed, as in FoundationDB and erlfdb. The keys with the prefix `P'
 %%   are the keys from `P' up to `strinc(P)'.</li>
 %% </ul>
 %%

@@ -40,7 +40,7 @@ Clock(v) ==
     /\ \A t \in Terms : lclock[t] <= v
     /\ wclock' = [w \in Workers |-> v]
     /\ lclock' = [t \in Terms |-> v]
-    /\ UNCHANGED <<cstate, dbVars, leaderVars, workerVars, regs, answers, txn, closeds>>
+    /\ UNCHANGED <<cstate, dbVars, leaderVars, workerVars, regs, answers, closeds>>
 
 Step(a) ==
     CASE a.act = "Clock"        -> Clock(a.v)
@@ -61,8 +61,6 @@ Step(a) ==
       [] a.act = "JobReturn"    -> JobReturn(a.t)
       [] a.act = "JobLose"      -> JobLose(a.t)
       [] a.act = "ZombieCommit" -> ZombieCommit([term |-> a.t, ends |-> a.ends, creates |-> a.creates])
-      [] a.act = "TxnBegin"     -> TxnBegin(TraceClient, a.s)
-      [] a.act = "TxnCommit"    -> TxnCommit(TraceClient)
       [] OTHER                  -> FALSE
 
 \* c = [k, a, b, v]: the kind of the check, two arguments and the value.
@@ -83,7 +81,6 @@ Holds(c) ==
       [] c.k = "jobState"   -> ljob'[c.a].state = c.v
       [] c.k = "dbTerm"     -> dbTerm' = c.v
       [] c.k = "dbOpen"     -> dbOpen' = c.v
-      [] c.k = "dbKeys"     -> dbKeys' = c.v
       \* The sessions of a leader: a set of <<id, heard, worker>>.
       [] c.k = "sessions"   ->
             /\ ldef'[c.a]

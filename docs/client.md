@@ -90,7 +90,7 @@ redwall supports two kinds of key with the property
 | Kind of key | Example | Key range of the prefix `P` | Encoding |
 |---|---|---|---|
 | List | `[users, 42, name]` | From `P` up to the improper list with the elements of `P` and the tail `<<>>`. A binary is above every list | None |
-| Binary | `redwall_tuple:pack({<<"users">>, 42})` | From `P` up to `strinc(P)`, as in FoundationDB | The tuple layer, as in erlfdb |
+| Binary | `redwall_tuple:pack({<<"users">>, 42})` | From `P` up to `strinc(P)`, as in FoundationDB | The tuple layer, as in erlfdb. The module is in the application [redwall_tuple](../layers/redwall_tuple) |
 
 ```erlang
 Db = redwall:open(#{keys => list}),
@@ -131,7 +131,7 @@ end).
 | `get/2`, `get_key/2`, `get_read_version/1` | The result, or a future |
 | `commit/1` | `ok` for a transaction without a mutation and without a watch, and a future otherwise |
 | `on_error/2` | A future that is ready after the backoff |
-| `get_range/3,4`, `get_range_startswith/2,3`, `select/4,5`, `get_mapped_range/4,5` | The list. With the option `{wait, false}`, the list or a future |
+| `get_range/3,4`, `get_range_startswith/2,3`, `select/4,5` | The list. With the option `{wait, false}`, the list or a future |
 | `watch/2,3` | The future of the watch. See [Watches](#watches) |
 
 - An operation returns its result, and not a future, if it needs no
@@ -244,7 +244,6 @@ end).
   snapshot. erlfdb also takes a database.
 - Recommendation: list keys for an application in Erlang, and binary
   keys of the tuple layer for an application that comes from erlfdb.
-  `get_mapped_range/5` needs binary keys of the tuple layer.
 - A tuple key of the form `{'$redwall', _, _}` is a key of redwall
   itself. A tuple is below every list and every binary, so no key range
   of a database with the kind `list` or `binary` has such a key. A

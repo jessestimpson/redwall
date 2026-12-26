@@ -324,46 +324,6 @@
 %% or a clear of one of them finds the other. A read returns the key of
 %% the last write. The Resolver compares keys in the same way.
 %%
-%% == Mapped range ==
-%%
-%% `mapped_range/4' and the query `{mapped, Begin, End, Mapper, Limit}' of
-%% `read_direct/3' are the mapped range read of FoundationDB
-%% (`getMappedKeyValuesQ' and `mapKeyValues' of
-%% `fdbserver/storageserver.actor.cpp', FoundationDB 7.3.62). The
-%% StorageServer reads the rows of the range `{Begin, End}' at the read
-%% version, builds a mapped key from each row with the mapper (see
-%% {@link redwall_mapper}), and performs a second read at the same read
-%% version: a read of the mapped key, or a read of every key that starts
-%% with the mapped key.
-%%
-%% The result has one element for each row of the range, in the order of
-%% the keys: `{{Key, Value}, {SecondBegin, SecondEnd}, Rows}'.
-%% `{SecondBegin, SecondEnd}' is the key range of the second read, and
-%% `Rows' is the list of `{Key, Value}' that the second read found. A row
-%% whose second read finds nothing is in the result with an empty list.
-%% With a `Limit', the result has the first `Limit' rows of the range.
-%%
-%% <ul>
-%% <li>The StorageServer walks the range with `ets:next_lookup/2', as a
-%%   select does, and performs each second read on the same tables. A
-%%   StorageServer of redwall has every key, so no second read goes to
-%%   another StorageServer. A StorageServer of FoundationDB reads a mapped
-%%   key of another shard through a client transaction at the same
-%%   version.</li>
-%% <li>A second read of a prefix has no limit of rows. FoundationDB
-%%   returns the first 2,000 rows and 10,000,000 bytes of it
-%%   (`QUICK_GET_KEY_VALUES_LIMIT'), with a flag that the client must
-%%   examine.</li>
-%% <li>A mapped range read has no limit of bytes. FoundationDB ends a
-%%   reply at 80,000 bytes.</li>
-%% <li>For a read by message, a temporary process performs the read as a
-%%   direct read, as for a select.</li>
-%% <li>An error of the mapper ends the read with `{error, {mapper,
-%%   Reason}}'.</li>
-%% </ul>
-%%
-%% The handle has the feature `mapped_range'.
-%%
 %% == Direct reads ==
 %%
 %% The simulation checks these rules only in its runs with preemption
@@ -504,13 +464,12 @@
 -export([read/3, read/4, read_with_version/4, info/1, stored/2]).
 -export([read_range/4, read_range/5, read_range_with_version/5]).
 -export([handle/1, read_direct/3, request/3, versions/1]).
--export([select/4, select_rows/2, mapped_range/4, scan/4, watch_value/5, watch_request/4]).
+-export([select/4, select_rows/2, scan/4, watch_value/5, watch_request/4]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, handle_continue/2]).
 
 -export_type([version/0]).
 -export_type([watched/0]).
 -export_type([bound/0, scan_options/0]).
--export_type([mapped_row/0]).
 -export_type([handle/0, query/0]).
 -export_type([options/0]).
 
@@ -579,7 +538,7 @@
     store := redwall_storage_engine:store(),
     published := atomics:atomics_ref(),
     wait => boolean(),
-    features => [select | mapped_range | scan]
+    features => [select | scan]
 }.
 
 %% The value of a watch: the value of the key, or `not_found' for a key
@@ -596,12 +555,7 @@
     {key, term()}
     | {range, term(), term()}
     | {scan, From :: bound(), To :: bound(), scan_options()}
-    | {select, Begin :: term(), End :: term(), ets:match_spec(), limit()}
-    | {mapped, Begin :: term(), End :: term(), redwall_mapper:mapper(), limit()}.
-
-%% A row of a mapped range read: the row of the range, the key range of
-%% the second read, and the rows that the second read found.
--type mapped_row() :: {{term(), term()}, {binary(), binary()}, [{term(), term()}]}.
+    | {select, Begin :: term(), End :: term(), ets:match_spec(), limit()}.
 
 %% The elements of the `atomics' array `published': the version of the
 %% StorageServer, its oldest version, and the number of times that the
@@ -752,8 +706,8 @@ watch_request(Storage, Key, Value, Version) ->
 
 %% @doc Sends a query of `read_direct/3' for the read version `Version' to
 %% the StorageServer, and does not wait. The answer is the result of
-%% `read_with_version/4', `read_range_with_version/5', `scan/4', `select/4'
-%% or `mapped_range/4' for that query.
+%% `read_with_version/4', `read_range_with_version/5', `scan/4' or
+%% `select/4' for that query.
 -spec request(gen_server:server_ref(), query(), version()) -> gen_server:request_id().
 request(Storage, Query, Version) ->
     gen_server:send_request(Storage, request_message(Query, Version)).
@@ -765,9 +719,7 @@ request_message({range, Begin, End}, Version) ->
 request_message({scan, From, To, Options}, Version) ->
     {scan, From, To, Options, Version};
 request_message({select, Begin, End, MatchSpec, Limit}, Version) ->
-    {select, Begin, End, MatchSpec, Limit, Version};
-request_message({mapped, Begin, End, Mapper, Limit}, Version) ->
-    {mapped, Begin, End, Mapper, Limit, Version}.
+    {select, Begin, End, MatchSpec, Limit, Version}.
 
 %% @doc Performs the query `{select, Begin, End, MatchSpec, Limit}':
 %% evaluates a match spec on the keys of the range `{Begin, End}' at the
@@ -783,18 +735,6 @@ when
     Select :: {select, Begin :: term(), End :: term(), ets:match_spec(), limit()}.
 select(Storage, {select, Begin, End, MatchSpec, Limit}, Version, Timeout) ->
     call_storage(Storage, {select, Begin, End, MatchSpec, Limit, Version}, Timeout).
-
-%% @doc Performs the query `{mapped, Begin, End, Mapper, Limit}': reads
-%% the range `{Begin, End}' at the read version `Version', and performs
-%% the second read of the mapper for each row. See "Mapped range"
-%% in the module documentation. The errors are the errors of `read/4', and
-%% `{error, {mapper, Reason}}' with a reason of {@link redwall_mapper}.
--spec mapped_range(gen_server:server_ref(), Mapped, version(), timeout()) ->
-    {ok, [mapped_row()]} | {error, term()}
-when
-    Mapped :: {mapped, Begin :: term(), End :: term(), redwall_mapper:mapper(), limit()}.
-mapped_range(Storage, {mapped, Begin, End, Mapper, Limit}, Version, Timeout) ->
-    call_storage(Storage, {mapped, Begin, End, Mapper, Limit, Version}, Timeout).
 
 %% @doc Runs the match spec on the rows `{Key, Value}', and returns
 %% `{Key, Result}' for each row that matches. The client uses this
@@ -1112,8 +1052,6 @@ handle_call({scan, Lower, Upper, Options, Version}, From, State) ->
     read_at({scan, Lower, Upper, Options}, Version, From, State);
 handle_call({select, Begin, End, MatchSpec, Limit, Version}, From, State) ->
     read_at({select, Begin, End, MatchSpec, Limit}, Version, From, State);
-handle_call({mapped, Begin, End, Mapper, Limit, Version}, From, State) ->
-    read_at({mapped, Begin, End, Mapper, Limit}, Version, From, State);
 handle_call({watch, Key, Value, Version}, From, State) ->
     {noreply, redwall_storage_watches:add(Key, Value, Version, From, State)};
 handle_call(handle, _From, State) ->
@@ -1717,12 +1655,9 @@ answer_waiting(State = #state{version = Applied, waiting = Waiting}) ->
     redwall_storage_watches:answer_ready(State#state{waiting = Later}).
 
 %% Answers a read at a version that the StorageServer has applied. A
-%% select and a mapped range read can read many rows, so a temporary
-%% process performs each as a direct read, and the StorageServer applies
-%% records in that time.
+%% select can read many rows, so a temporary process performs the select
+%% as a direct read, and the StorageServer applies records in that time.
 answer(From, Query = {select, _Begin, _End, _MatchSpec, _Limit}, Version, State) ->
-    answer_from_process(From, Query, Version, State);
-answer(From, Query = {mapped, _Begin, _End, _Mapper, _Limit}, Version, State) ->
     answer_from_process(From, Query, Version, State);
 answer(From, Query, Version, #state{engine = Engine, store = Store}) ->
     gen_server:reply(From, Engine:read(Store, Query, Version)),

@@ -43,7 +43,7 @@
 -include("redwall_eta.hrl").
 
 -export([create/1, delete/1, set_option/2, read_latest/2]).
--export([get/2, get_range/4, get_key/2, select/5, get_mapped_range/5]).
+-export([get/2, get_range/4, get_key/2, select/5]).
 -export([set/3, clear/2, clear_range/3]).
 -export([watch/3, has_watches/1]).
 -export([commit/1, reset/1, cancel/1, on_error/2]).
@@ -81,8 +81,6 @@
 -define(COMMIT_UNKNOWN_RESULT_FATAL, 1022).
 -define(TRANSACTION_CANCELLED, 1025).
 -define(PROCESS_BEHIND, 1037).
--define(GET_MAPPED_RANGE_READS_YOUR_WRITES, 2039).
--define(UNSUPPORTED_OPERATION, 2108).
 
 -spec create(redwall:database()) -> transaction().
 create({redwall_database, Servers}) ->
@@ -465,87 +463,6 @@ select_storage_limit(true, _Limit) ->
     infinity;
 select_storage_limit(false, Limit) ->
     Limit.
-
--spec get_mapped_range(transaction(), key(), key(), redwall:mapper(), [
-    {limit, non_neg_integer()} | {atom(), term()}
-]) -> [redwall:mapped_kv()] | redwall:future().
-get_mapped_range(Tx, Begin, End, Mapper, Options) ->
-    Table = open_table(Tx),
-    ok = check_bounds(Table, Begin, End),
-    Limit = limit_option(Options),
-    _ =
-        proplists:get_value(snapshot, Options, false) =:= true andalso
-            error({redwall_error, ?UNSUPPORTED_OPERATION}),
-    _ =
-        lists:member(proplists:get_value(reverse, Options, false), [false, 0]) orelse
-            error({unsupported, reverse}),
-    Packed = packed_mapper(Mapper),
-    Changes = changed_ranges(Table),
-    Stored = read_from_storage(Table, {mapped, Begin, End, {tuple, Packed}, Limit}),
-    Read = redwall_future:then(Stored, fun
-        ({ok, Rows}) ->
-            Covered = covered_range(Begin, End, Rows, Limit),
-            Ranges = [Covered | [Range || {_Row, Range, _Found} <- Rows]],
-            ok = check_ranges_unchanged(Changes, Ranges),
-            true = ets:insert(Table, [conflict_row(Table, Range) || Range <- Ranges]),
-            {done, Rows};
-        ({error, {mapper, Reason}}) ->
-            error({redwall_error, redwall_mapper:code(Reason)})
-    end),
-    finish(Table, Read, Options).
-
-%% The keys that the transaction has set or cleared, and its cleared key
-%% ranges.
-changed_ranges(Table) ->
-    Keys = ets:select(Table, [{{{w, '$1'}, '_'}, [], ['$1']}]),
-    {gb_sets:from_ordset(Keys), ets:select(Table, [{{{cr, '_'}, '$1', '$2'}, [], [{{'$1', '$2'}}]}])}.
-
-packed_mapper({term, _Term}) ->
-    error({unsupported, term_mapper});
-packed_mapper(Mapper) when is_tuple(Mapper) ->
-    redwall_tuple:pack(Mapper);
-packed_mapper(Mapper) when is_binary(Mapper) ->
-    Mapper;
-packed_mapper(_Other) ->
-    error(badarg).
-
-%% The range that the result covers. With a limit that the result reaches,
-%% the range ends after the last key, if that key is a binary.
-covered_range(Begin, End, Rows, Limit) when length(Rows) =:= Limit ->
-    case lists:last(Rows) of
-        {{Last, _Value}, _Range, _Found} when is_binary(Last) ->
-            {Begin, <<Last/binary, 0>>};
-        _ ->
-            {Begin, End}
-    end;
-covered_range(Begin, End, _Rows, _Limit) ->
-    {Begin, End}.
-
-%% `get_mapped_range/5' does not return the writes of the transaction, as
-%% in FoundationDB.
-check_ranges_unchanged(Changes, Ranges) ->
-    case lists:any(fun(Range) -> is_range_changed(Changes, Range) end, Ranges) of
-        true ->
-            error({redwall_error, ?GET_MAPPED_RANGE_READS_YOUR_WRITES});
-        false ->
-            ok
-    end.
-
-is_range_changed({Written, Cleared}, {Begin, End}) ->
-    has_written_before(gb_sets:next(gb_sets:iterator_from(Begin, Written)), End) orelse
-        lists:any(fun({Low, High}) -> Low < End andalso Begin < High end, Cleared).
-
-has_written_before(none, _End) ->
-    false;
-has_written_before({Key, _Iterator}, End) ->
-    Key < End.
-
-%% The row of the transaction for a read conflict: a key for a range of
-%% one key, and a range otherwise.
-conflict_row(_Table, {Key, <<After/binary>>}) when is_binary(Key), After =:= <<Key/binary, 0>> ->
-    {{r, Key}};
-conflict_row(Table, {Begin, End}) ->
-    {{rr, next_seq(Table)}, Begin, End}.
 
 -spec set(transaction(), key(), value()) -> ok.
 set(Tx, Key, Value) ->
@@ -1046,9 +963,7 @@ required_feature({key, _Key}) ->
 required_feature({scan, _Lower, _Upper, _Options}) ->
     scan;
 required_feature({select, _Begin, _End, _MatchSpec, _Limit}) ->
-    select;
-required_feature({mapped, _Begin, _End, _Mapper, _Limit}) ->
-    mapped_range.
+    select.
 
 is_on_this_node(Storage) when is_pid(Storage) ->
     node(Storage) =:= node();
@@ -1070,8 +985,6 @@ read_by_message([Storage | Storages], Query, Version, Timeout, Code) ->
             error({redwall_error, ?TRANSACTION_TOO_OLD});
         ({reply, {error, badarg}}) ->
             error(badarg);
-        ({reply, {error, {mapper, Reason}}}) ->
-            {done, {error, {mapper, Reason}}};
         ({reply, {error, _Reason}}) ->
             read_by_message(Storages, Query, Version, Timeout, Code);
         ({reply, Result}) ->

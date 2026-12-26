@@ -135,9 +135,9 @@
 durability() ->
     memory.
 
--spec features() -> [select | mapped_range | scan].
+-spec features() -> [select | scan].
 features() ->
-    [select, mapped_range, scan].
+    [select, scan].
 
 -spec new(map()) -> #store{}.
 new(Options) ->
@@ -375,14 +375,7 @@ lookup({scan, From, To, Options}, Read = #read{data = Data}) ->
     end;
 lookup({select, Begin, End, MatchSpec, Limit}, Read = #read{data = Data}) ->
     Compiled = ets:match_spec_compile(redwall_storage_engine:with_key(MatchSpec)),
-    {ok, select_results(first_from(Begin, Data), End, Read, Compiled, Limit)};
-lookup({mapped, Begin, End, Mapper, Limit}, Read = #read{data = Data}) ->
-    case redwall_mapper:compile(Mapper) of
-        {ok, Compiled} ->
-            mapped_result(mapped_rows(first_from(Begin, Data), End, Read, Compiled, Limit, []));
-        {error, Reason} ->
-            {error, {mapper, Reason}}
-    end.
+    {ok, select_results(first_from(Begin, Data), End, Read, Compiled, Limit)}.
 
 visible_rows([], _Read, Found) ->
     Found;
@@ -496,57 +489,6 @@ up_to_limit(Results, infinity) ->
     Results;
 up_to_limit(Results, Left) ->
     lists:sublist(Results, Left).
-
-mapped_result({error, Reason}) ->
-    {error, Reason};
-mapped_result(Found) ->
-    {ok, lists:reverse(Found)}.
-
-%% Reads the rows of the range in the order of the keys, and performs the
-%% second read for each row that has a value at the read version. `Left'
-%% is the number of rows that the result can still take. The result has
-%% the last row first.
-mapped_rows({Key, [Row]}, End, Read = #read{data = Data}, Compiled, Left, Found) when
-    Key < End, Left =/= 0
-->
-    Next = ets:next_lookup(Data, Key),
-    case mapped_row(Key, Row, Read, Compiled) of
-        {ok, MappedRow} ->
-            mapped_rows(Next, End, Read, Compiled, one_less(Left), [MappedRow | Found]);
-        not_found ->
-            mapped_rows(Next, End, Read, Compiled, Left, Found);
-        {error, Reason} ->
-            {error, {mapper, Reason}}
-    end;
-mapped_rows(_RowAtOrAfterEndOrEndOfTableOrNoneLeft, _End, _Read, _Compiled, _Left, Found) ->
-    Found.
-
-mapped_row(Key, Row, Read, Compiled) ->
-    case visible(Row, Read) of
-        {ok, Value, _Written} ->
-            second_read(Key, Value, Read, Compiled);
-        not_found ->
-            not_found
-    end.
-
-second_read(Key, Value, Read, Compiled) ->
-    maybe
-        {ok, Mapped} ?= redwall_mapper:key(Compiled, Key, Value),
-        Mode = redwall_mapper:mode(Compiled),
-        Range = redwall_mapper:range(Mode, Mapped),
-        {ok, {{Key, Value}, Range, rows_of_second_read(Mode, Range, Read)}}
-    end.
-
-rows_of_second_read(point, {Key, _After}, Read) ->
-    case lookup({key, Key}, Read) of
-        {ok, Value, _Written} ->
-            [{Key, Value}];
-        not_found ->
-            []
-    end;
-rows_of_second_read(range, {Begin, End}, Read) ->
-    {ok, Rows} = lookup({range, Begin, End}, Read),
-    [{Key, Value} || {Key, Value, _Written} <- Rows].
 
 %% @doc One page of a copy: up to `Limit' keys after `Next' with their
 %% values at `Version', as `{Key, Written, Value}'. `Written' is the

@@ -97,6 +97,11 @@ jobs:
       - name: Unit tests of the applications in layers/
         run: make layers
 
+      # The unit test that layers/etx/VERIFIED.md names must reject each
+      # mutation.
+      - name: Mutations of etx
+        run: make etx-mutations
+
       - name: Simulation of redwall_registry
         run: dst/run.sh -s registry -j "$(nproc)"
 
@@ -107,6 +112,29 @@ jobs:
           name: registry-logs
           path: |
             _build/registry-logs/*.log
+
+  etx:
+    name: Simulation of etx
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: ${{ env.OTP_VERSION }}
+          rebar3-version: ${{ env.REBAR3_VERSION }}
+
+      - name: Simulation of etx
+        run: dst/run.sh -s etx -j "$(nproc)"
+
+      - name: Upload the output of the tests
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: etx-logs
+          path: |
+            _build/etx-logs/*.log
 
   simulation:
     name: Deterministic simulation

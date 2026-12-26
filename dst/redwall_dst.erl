@@ -23,8 +23,9 @@
 %%   to a LogServer again every 1 s of the virtual clock.</li>
 %% <li>The run has the simulated network of eta. The coordinated state,
 %%   the StorageServer, each Sequencer, each Proxy, each Resolver and each
-%%   LogServer run on a simulated node of their own. All clients share one node. The network policy of the
-%%   run can lose or delay a message between two nodes.</li>
+%%   LogServer run on a simulated node of their own. All clients share one node. The network
+%%   policy of the run delays messages between two nodes. A message is lost
+%%   only when the connection between its two nodes ends.</li>
 %% <li>A LogServer starts on its own node, through `erpc' from the node
 %%   of the process of the epoch.</li>
 %% </ul>
@@ -141,8 +142,7 @@
 %%   and a candidate wins an election after the failure of the
 %%   leader.</li>
 %% <li>After the last operation, the harness removes every cut, replaces
-%%   every killed worker node, and stops the loss of messages
-%%   (`repair/2'). The run continues until the checks of `check_final/2'
+%%   every killed worker node (`repair/2'). The run continues until the checks of `check_final/2'
 %%   hold, for at most the settle steps of the run. The suite uses 20,000
 %%   settle steps.</li>
 %% <li>With the config `watches', the workload of the run has watches.
@@ -231,8 +231,8 @@
 %%   the watch at a commit version above the version of the watch. A run
 %%   with the config `watch_clears' has another statement of
 %%   `watch_fires'. The run continues until the check holds, for at most
-%%   the settle steps of the run. This config is for runs without faults:
-%%   a lost message is not sent again.</li>
+%%   the settle steps of the run. This config is for runs without
+%%   faults.</li>
 %% <li>The planted defect `watch_no_trigger': a StorageServer does not
 %%   read the key of a watch when it applies a record. `watch_fires'
 %%   finds it.</li>
@@ -337,7 +337,7 @@
 %%   check then finds the planted defect `watch_no_trigger'.</li>
 %% <li>After the last operation, `repair/2' also asks the
 %%   ClusterControllers for a recovery. The epoch of the time of the
-%%   faults can have a LogServer without a record that the network lost.
+%%   faults can have a LogServer without a record that a disconnect lost.
 %%   Such an epoch gives read versions and commits no transaction.</li>
 %% <li>`repair/2' then starts 4 clients with a late watch
 %%   (`redwall_dst_client:late_watch/3'). 2 of them use the first key of
@@ -384,8 +384,8 @@
 %% == Runs with mixed keys ==
 %%
 %% With the config `keys => mixed', the 4 keys of the workload are terms
-%% of 4 types. The default is `keys => packed': the 4 keys are packed
-%% tuples, which are binaries.
+%% of 4 types. The default is `keys => binary': the 4 keys are
+%% binaries.
 %%
 %% <ul>
 %% <li>The 4 keys are, in the order of Erlang terms: the number `1', the
@@ -416,12 +416,8 @@
 %% <li>For `own_writes', a client also reads each key that it set or
 %%   cleared in the other form of the key.</li>
 %% <li>A run with mixed keys does not have the parts of the workload that
-%%   need packed keys or binary keys:
+%%   need binary keys:
 %%   <ul>
-%%   <li>No client calls `redwall:get_mapped_range/4', because a mapper
-%%     reads packed keys. A client reads every read range with
-%%     `get_range/3'. The invariant `mapped_range_agrees' has no read to
-%%     check, and `own_writes' does not check the error 2039.</li>
 %%   <li>No client calls `redwall:get_key/2', because key selectors need
 %%     a database with the kind `list' or `binary'. `range_options_agree'
 %%     checks the options `reverse' and `limit' of `get_range/4' in a
@@ -440,7 +436,7 @@
 %%   (`equal_keys => false' of `redwall_resolver:resolve/4'). A read of
 %%   one form of a key then has no conflict with a write of the other
 %%   form. `no_conflict' finds the defect in a run with mixed keys. A run
-%%   with packed keys has no two keys that are equal and not identical,
+%%   with binary keys has no two keys that are equal and not identical,
 %%   so no invariant finds the defect in such a run.</li>
 %% </ul>
 %%
@@ -490,7 +486,7 @@
 %%   epoch that has ended. The transaction reads and writes some of 4
 %%   keys. 2 transactions in 7 also read a key range. 2 transactions in
 %%   11 clear a key range before they write their keys. The 4 keys are
-%%   packed tuples (`redwall_tuple:pack/1'), or terms of 4 types with the
+%%   binaries, or terms of 4 types with the
 %%   config `keys => mixed' (see "Runs with mixed keys").</li>
 %% <li>`{kill_log, R}': kill one LogServer of the current epoch. The
 %%   harness kills at most 1 LogServer of each epoch, because the design
@@ -523,6 +519,11 @@
 %% <li>`{partition, R1, R2}': cut the connection between two nodes. Each
 %%   side receives `noconnection' for its monitors on the other side.</li>
 %% <li>`heal': remove every cut.</li>
+%% <li>`{disconnect, R1, R2}': end the connection between two connected
+%%   nodes. The messages in flight between the two nodes are lost, in both
+%%   directions, and each side receives `noconnection' for its monitors on
+%%   the other side. The next message between the two nodes connects them
+%%   again.</li>
 %% </ul>
 %%
 %% A kill stops every process on the node of the target
@@ -588,15 +589,6 @@
 %%   result of `ets:match_spec_run/2' on the result of `get_range/3' at
 %%   the same read version. A client with a read range evaluates two
 %%   match specs on the range.</li>
-%% <li>`mapped_range_agrees' - a `redwall:get_mapped_range/4' of a client
-%%   returned the rows of `get_range/3' at the same read version, each
-%%   with the result of its second read. A client with a read range reads
-%%   the range with two mappers: one with a second read of a key, and one
-%%   with a second read of a prefix.</li>
-%%   1 read range in 4 of a transaction is read with
-%%   `get_mapped_range/4' only, so that `no_conflict' checks the read
-%%   conflict ranges of a mapped range read. Each read with a limit
-%%   returns the first rows of the read without a limit.</li>
 %% <li>`range_options_agree' - a `redwall:get_range/4' of a client with
 %%   the options `reverse' and `limit' returned the rows of `get_range/3'
 %%   at the same read version in the reverse order, the first rows, and
@@ -604,8 +596,7 @@
 %%   above the start of the range, and the last key below its end.</li>
 %% <li>`own_writes' - before the commit, the reads of a transaction
 %%   return its sets and its clears: `get/2', `get_range/3' and
-%%   `select/4' of a snapshot. `get_mapped_range/4' raises 2039. After a
-%%   failed commit, `on_error/2' leaves a transaction without a read
+%%   `select/4' of a snapshot. After a failed commit, `on_error/2' leaves a transaction without a read
 %%   version and without a mutation.</li>
 %% <li>`watch_change' and `watch_error' - in a run with watches. See
 %%   "Runs with watches". A run with the config `watch_clears' has
@@ -639,12 +630,8 @@
 %% The workload has these operations in addition:
 %%
 %% <ul>
-%% <li>`session_write': a client on a worker node writes one key of a
-%%   session in one transaction, after `redwall_session:check/2'. See
-%%   `redwall_dst_client:session_write/3'. The outcome is `acked',
-%%   `ended' or an error of the database.</li>
 %% <li>`session_audit': a client on the node `clients' reads the open
-%%   sessions and the keys of every session at one read version. See
+%%   sessions at one read version. See
 %%   `redwall_dst_client:session_audit/2'.</li>
 %% <li>`session_close', with the config `closes => true': a client on a
 %%   worker node ends the session of the worker. See
@@ -656,8 +643,7 @@
 %%   this cut is the only fault of the run.</li>
 %% </ul>
 %%
-%% After the last operation, the harness starts 2 late writes, each to a
-%% session whose end a leader has reported, and a client that performs an
+%% After the last operation, the harness starts a client that performs an
 %% audit every 300 ms until the end of the run.
 %%
 %% A leader reports each committed transaction for the sessions with the
@@ -674,14 +660,8 @@
 %%   with the virtual clock.</li>
 %% <li>`session_unique' - no two workers that run have a lease that lasts
 %%   for one session, and no two transactions open one session.</li>
-%% <li>`session_keys' - in each audit, the database has no key in the key
-%%   range of a session that is not open at the read version of the
-%%   audit.</li>
 %% <li>`session_ended_open' - in each audit, no session is open whose end
 %%   a leader reported before the audit started.</li>
-%% <li>`session_range' - in each audit, the database has the key of each
-%%   write that was acknowledged before the audit started, if the session
-%%   of the key is open.</li>
 %% <li>`session_closed' - after the result `ok' of
 %%   `redwall_session:close/2', the lease of the worker does not last, and
 %%   a transaction that starts after the result does not read the session
@@ -706,8 +686,6 @@
 %%   two nodes do not differ.</li>
 %% <li>No process subscribes to the events of a session.</li>
 %% <li>No run has a reset of the database.</li>
-%% <li>No client clears a key of a session, and no client writes one key
-%%   twice.</li>
 %% </ul>
 %%
 %% == Runs with owned keys ==
@@ -900,15 +878,9 @@
 %% <li>`session_long_lease' - the lease of a worker lasts 3000 ms, which
 %%   is above the `grace_ms' of 500 of the ClusterController. See "Runs
 %%   with sessions".</li>
-%% <li>`session_no_check' - the transaction of a client for a key of a
-%%   session does not call `redwall_session:check/2'.</li>
-%% <li>`session_no_clear' - the end of a session does not clear the key
-%%   range of the session.</li>
 %% <li>`session_no_fence' - the transaction of a ClusterController for
 %%   the sessions does not compare the term of the database with its
 %%   term, and a leader does not step down.</li>
-%% <li>`session_clear_all' - the end of a session clears the key range of
-%%   every session.</li>
 %% <li>`session_no_end' - a leader ends no session.</li>
 %% <li>`session_close_held' - a worker that ends its session keeps its
 %%   lease.</li>
@@ -943,14 +915,15 @@
 %%   client names its Proxy and its StorageServers.</li>
 %% <li>A client does not run a transaction again after an error. It calls
 %%   `redwall:on_error/2' and ends.</li>
-%% <li>redwall does not send a message again. A lost message to a
-%%   LogServer stops the commits of the epoch until the next recovery.
-%%   FoundationDB runs on TCP, and treats a broken connection as a failure
-%%   of the process.</li>
+%% <li>The network loses no message on a connection that lasts. Erlang
+%%   distribution runs on TCP, which loses messages only when the
+%%   connection ends.</li>
+%% <li>redwall does not send a message to a LogServer again. A record that
+%%   a disconnect lost stops the commits of the epoch until the next
+%%   recovery.</li>
 %% <li>The virtual clock advances only when no process can run. The
 %%   time-outs of calls and the time limit of the lock fire only then.</li>
-%% <li>A run with mixed keys has no mapped range read, no key selector
-%%   and no watch. See "Runs with mixed keys".</li>
+%% <li>A run with mixed keys has no key selector and no watch. See "Runs with mixed keys".</li>
 %% <li>In a run with mixed keys, the keys with 2 forms are the number
 %%   `1' and the tuple `{k, 3}'. The workload has no list key and no map
 %%   key with 2 forms.</li>
@@ -1061,7 +1034,7 @@ title(Mode) -> <<"Planted defect: ", (atom_to_binary(Mode))/binary>>.
 sentences(Config) ->
     [
         <<"Recoveries start new epochs. Clients run transactions against the current epoch.">>,
-        flag(Config, faults, true, <<"Faults: LogServer, Sequencer, Proxy, Resolver and StorageServer kills, partitions.">>),
+        flag(Config, faults, true, <<"Faults: LogServer, Sequencer, Proxy, Resolver and StorageServer kills, partitions, disconnects.">>),
         flag(Config, controller, false, <<"ClusterControllers recruit the roles of each epoch.">>),
         flag(Config, pop, false, <<"LogServers discard records that every StorageServer has stored.">>),
         flag(Config, rate, false, <<"The StorageServers are slow, and their lag limits the commits.">>),
@@ -1120,6 +1093,8 @@ describe_op({kill_coordinator, _R}) ->
     <<"Crash the node of a peace server of the coordinated state">>;
 describe_op({partition, _R1, _R2}) ->
     <<"Partition two nodes">>;
+describe_op({disconnect, _R1, _R2}) ->
+    <<"End the connection between two nodes, which connect again">>;
 describe_op(heal) ->
     <<"Heal all partitions">>.
 
@@ -1175,11 +1150,11 @@ init(Seed, Config) ->
     Late = maps:get(late_watches, Config, false),
     true = not Late orelse (Watches =:= true andalso WatchClears andalso maps:get(controller, Config, false) andalso is_integer(maps:get(last_op, Config, undefined))),
     _ = Late andalso ets:insert(Tab, {late_watches, true}),
-    %% The keys of the workload: `packed' or `mixed'. See "Runs with mixed
+    %% The keys of the workload: `binary' or `mixed'. See "Runs with mixed
     %% keys". A run with mixed keys has no watches, because a read range
     %% of mixed keys contains the keys of the watches.
-    Keys = maps:get(keys, Config, packed),
-    true = Keys =:= packed orelse (Keys =:= mixed andalso Watches =:= false),
+    Keys = maps:get(keys, Config, binary),
+    true = Keys =:= binary orelse (Keys =:= mixed andalso Watches =:= false),
     _ = Keys =:= mixed andalso ets:insert(Tab, {keys, mixed}),
     %% Whether the workers hold sessions. See "Runs with sessions". The
     %% row has the planted defect of the run.
@@ -1393,14 +1368,14 @@ generate(#{n := 0}, Rand) ->
 generate(#{workload := conflict}, Rand) ->
     {{conflict, conflict_r()}, Rand};
 %% In a run with owned keys, while a leader has a session in its list for
-%% the cleanup, 1 operation in 2 takes keys of that session, and 1
-%% operation in 5 kills the node of the leader.
+%% the cleanup, 1 operation in 2 takes keys of that session, and 3
+%% operations in 10 kill the node of the leader.
 generate(State = #{owned := true, tab := Tab, cleaning := true}, Rand0) ->
     {Roll, Rand1} = rand:uniform_s(Rand0),
     {R, Rand} = rand:uniform_s(1000, Rand1),
     case cleaning(Tab) of
         [_ | _] when Roll < 0.5 -> {{owned_take, R}, Rand};
-        [_ | _] when Roll < 0.7 -> {{kill_cleaner, R}, Rand};
+        [_ | _] when Roll < 0.8 -> {{kill_cleaner, R}, Rand};
         _ -> generate(State#{cleaning := false}, Rand)
     end;
 generate(#{faults := Faults, cstate := CState, watches := Watches, coordinator_changes := Changes, second_cluster := Second, sessions := Sessions, owned := Owned, closes := Closes, rate := Rate}, Rand0) ->
@@ -1417,16 +1392,14 @@ generate(#{faults := Faults, cstate := CState, watches := Watches, coordinator_c
             %% In a run with watches, 1 operation in 4 is a watch. Every
             %% kind of run has a transaction for these values of `Roll'.
             Watches =/= false, Roll >= 0.55, Roll < 0.80 -> {watch, R};
-            %% In a run with owned keys, 1 operation in 4 changes owned
-            %% keys, and 1 operation in 20 writes a key of a session.
-            Owned, Roll >= 0.55, Roll < 0.70 -> {owned_write, R};
+            %% In a run with owned keys, 3 operations in 10 change owned
+            %% keys.
+            Owned, Roll >= 0.55, Roll < 0.75 -> {owned_write, R};
             Owned, Roll >= 0.80, Roll < 0.90 -> {owned_write, R};
-            %% In a run with sessions, 1 operation in 5 writes a key of
-            %% a session, and 1 operation in 20 is an audit.
+            %% In a run with sessions, 1 operation in 20 is an audit.
             %% With `closes => true', 1 operation in 25 ends the session
             %% of a worker.
             Closes, Roll >= 0.55, Roll < 0.59 -> {session_close, R};
-            Sessions, Roll >= 0.55, Roll < 0.75 -> {session_write, R};
             Sessions, Roll >= 0.75, Roll < 0.80 -> session_audit;
             %% In a run with sessions and faults, 3 operations in 100 cut
             %% a worker node off from the nodes with a ClusterController
@@ -1444,6 +1417,13 @@ generate(#{faults := Faults, cstate := CState, watches := Watches, coordinator_c
             Faults =:= storage, Roll < 0.08 -> recover;
             Faults =:= storage, Roll < 0.14 -> {kill_storage, R};
             Faults =:= storage -> {transaction, R};
+            %% With `faults => disconnects', the only fault is the
+            %% disconnect. Most operations write without a read, so that
+            %% records are in flight at a disconnect.
+            Faults =:= disconnects, Roll < 0.08 -> recover;
+            Faults =:= disconnects, Roll < 0.16 -> disconnect;
+            Faults =:= disconnects, Roll < 0.90 -> {write, R};
+            Faults =:= disconnects -> {transaction, R};
             %% In a run with a limit of the commit rate, 1 operation in 50 is
             %% a recovery, because a new epoch has no measurements.
             %% 7 operations in 10 write without a read. A transaction with a
@@ -1457,7 +1437,8 @@ generate(#{faults := Faults, cstate := CState, watches := Watches, coordinator_c
             %% commits of its epoch until the next recovery, and only an
             %% acknowledged commit can violate most of the invariants.
             Roll < 0.12 -> recover;
-            Roll < 0.93 -> {transaction, R};
+            Roll < 0.90 -> {transaction, R};
+            Roll < 0.93 -> disconnect;
             Roll < 0.945 -> {kill_log, R};
             Roll < 0.96 -> {kill_sequencer, R};
             Roll < 0.97 -> {kill_proxy, R};
@@ -1473,6 +1454,9 @@ generate(#{faults := Faults, cstate := CState, watches := Watches, coordinator_c
         partition ->
             {R2, Rand3} = rand:uniform_s(1000, Rand2),
             {{partition, R, R2}, Rand3};
+        disconnect ->
+            {R2, Rand3} = rand:uniform_s(1000, Rand2),
+            {{disconnect, R, R2}, Rand3};
         {transaction, R} ->
             {R2, Rand3} = rand:uniform_s(1000, Rand2),
             {{transaction, R, R2}, Rand3};
@@ -1494,16 +1478,13 @@ execute(Op, S0 = #{n := N0}) ->
 
 %% After the last operation of a run with ClusterControllers, the harness
 %% removes every cut, and starts a new worker node for each killed worker
-%% node and a new StorageServer for each place without one. From this
-%% point the network loses no message, because redwall does not send a
-%% message again and a lost message costs the time limit of a call. The
+%% node and a new StorageServer for each place without one. The
 %% system then has the nodes for an epoch, and `check_final/2' checks that
 %% it has one. In a run with the config `late_watches', the harness also
 %% starts the late watches (`late_watches/2').
 repair(N, S00 = #{tab := Tab, cstate := CState, mode := Mode, window := Window}) ->
     ok = eta_net:heal_all(),
     S0 = restart_coordinators(S00),
-    ok = eta_net:set_policy((eta_net:policy())#{drop_p => 0.0}),
     S1 = lists:foldl(
         fun([Slot, Generation], Acc) ->
             true = ets:delete(Tab, {storage_down, Slot}),
@@ -1514,14 +1495,9 @@ repair(N, S00 = #{tab := Tab, cstate := CState, mode := Mode, window := Window})
     ),
     session_auditor(N, second_final_client(N, late_watches(N, replace_workers(N * 100, S1)))).
 
-%% Starts 2 late writes and the audits of the end of a run with sessions,
-%% on the node `clients'.
-session_auditor(N, S0 = #{tab := Tab, sessions := true}) ->
-    S = lists:foldl(
-        fun(I, Acc) -> spawn_op(clients, fun() -> redwall_dst_client:session_late_write(Tab, N * 100 + 90 + I, I) end, Acc) end,
-        S0,
-        [1, 2]
-    ),
+%% Starts the audits of the end of a run with sessions, on the node
+%% `clients', and in a run with owned keys a late write.
+session_auditor(N, S = #{tab := Tab, sessions := true}) ->
     Audited = spawn_op(clients, fun() -> redwall_dst_client:session_auditor(Tab, N * 100 + 98) end, S),
     case S of
         #{owned := true} -> spawn_op(clients, fun() -> redwall_dst_client:owned_late_write(Tab, N * 100 + 97, N) end, Audited);
@@ -1560,7 +1536,7 @@ late_watches(_N, S = #{late_watches := false}) ->
     S;
 late_watches(N, S00 = #{tab := Tab, seed := Seed}) ->
     %% A request for a recovery. The epoch of the time of the faults can
-    %% have a LogServer without a record that the network lost. Such an
+    %% have a LogServer without a record that a disconnect lost. Such an
     %% epoch gives read versions and commits no transaction.
     S0 = spawn_op(clients, fun() -> redwall_dst_client:force_recovery(Tab) end, S00),
     S1 = lists:foldl(
@@ -1721,12 +1697,6 @@ execute({b_transaction, R}, N, S = #{tab := Tab, mode := Mode}) ->
             %% that the final client of the second cluster waits for it.
             true = ets:insert(TabB, {{b_client, N}, lists:last(Ops)}),
             S1
-    end;
-execute({session_write, R}, N, S = #{tab := Tab}) ->
-    %% A client on a worker node whose worker runs.
-    case pick(R, [Node || [Node, Pid] <- lists:sort(ets:match(Tab, {{worker, '$1'}, '$2', '_'})), is_process_alive(Pid)]) of
-        none -> S;
-        Node -> spawn_op(Node, fun() -> redwall_dst_client:session_write(Tab, N, R) end, S)
     end;
 execute({session_close, R}, N, S = #{tab := Tab}) ->
     case pick(R, [Node || [Node, Pid] <- lists:sort(ets:match(Tab, {{worker, '$1'}, '$2', '_'})), is_process_alive(Pid)]) of
@@ -1934,6 +1904,37 @@ execute({partition, R1, R2}, _N, S = #{tab := Tab, partitions := Partitions}) ->
             bump(partitions),
             S
     end;
+execute({disconnect, R1, R2}, _N, S = #{tab := Tab, sessions := true}) ->
+    %% In a run with sessions, each connection of a node has the same
+    %% chance. The end of a session depends on the connections between a
+    %% worker node and the ClusterControllers.
+    case pick(R1, lists:sort([Node || [Node] <- ets:match(Tab, {{node, '$1'}, '_'})])) of
+        none ->
+            S;
+        A ->
+            case pick(R2, connected(A)) of
+                none -> S;
+                B -> disconnect(A, B, S)
+            end
+    end;
+execute({disconnect, R1, R2}, _N, S = #{tab := Tab}) ->
+    %% 3 disconnects in 4 are between the process of an epoch and a
+    %% LogServer. A lost message is then often a record or its answer.
+    Epochs = lists:usort([eta_net:node(Pid) || [Pid] <- ets:match(Tab, {{proxy, '_'}, '$1', '_'}), is_process_alive(Pid)]),
+    LogNodes = lists:usort([eta_net:node(Pid) || {_Id, Pid} <- log_pids(Tab)]),
+    Pairs = [{A, B} || A <- Epochs, B <- connected(A), lists:member(B, LogNodes)],
+    AllPairs = [{A, B} || [A] <- lists:sort(ets:match(Tab, {{node, '$1'}, '_'})), B <- connected(A)],
+    Pair =
+        case R1 rem 4 of
+            0 -> pick(R2, AllPairs);
+            _ when Pairs =:= [] -> pick(R2, AllPairs);
+            _ -> pick(R2, Pairs)
+        end,
+    case Pair of
+        none ->
+            S;
+        {A, B} -> disconnect(A, B, S)
+    end;
 execute(heal, _N, S) ->
     ok = eta_net:heal_all(),
     S.
@@ -1977,7 +1978,6 @@ check_invariants(#{tab := Tab, cstate := CState}) ->
         fun() -> one_leader(Tab) end,
         fun() -> sessions(Tab) end,
         fun() -> select_agrees(Tab) end,
-        fun() -> mapped_range_agrees(Tab) end,
         fun() -> range_options_agree(Tab) end,
         fun() -> own_writes(Tab) end,
         fun() -> coordinators_agree(Tab) end,
@@ -2282,14 +2282,6 @@ range_options_agree(Tab) ->
     case ets:match(Tab, {{range_options_differ, '_'}, '$1'}) of
         [] -> ok;
         [[Detail] | _] -> violation(range_options_agree, Detail)
-    end.
-
-%% A `get_mapped_range/4' of a client returned the rows of `get_range/3'
-%% at the same read version, each with the result of its second read.
-mapped_range_agrees(Tab) ->
-    case ets:match(Tab, {{mapped_differs, '_'}, '$1'}) of
-        [] -> ok;
-        [[Detail] | _] -> violation(mapped_range_agrees, Detail)
     end.
 
 %% The ClusterController processes that run and are the leader, each with
@@ -2601,11 +2593,9 @@ copy_history(#{tab := Tab, history := Table}) ->
     end.
 
 %% The statistics of a run with sessions: the sessions that the leaders
-%% opened and ended, the writes of the clients by their outcome, the
-%% audits that succeeded, the keys of sessions that the audits read, and
-%% the length of the run.
+%% opened and ended, the audits that succeeded, and the length of the
+%% run.
 record_session_stats(Tab) ->
-    Outcomes = [Outcome || [#{outcome := Outcome}] <- ets:match(Tab, {{session_write, '_'}, '$1'})],
     %% The time of the virtual clock at the end of the run.
     bump(session_run_ms, eta_time:now_ms()),
     Closes = [Row || [Row] <- ets:match(Tab, {{session_close, '_'}, '$1'})],
@@ -2615,15 +2605,9 @@ record_session_stats(Tab) ->
     bump(session_closes_fast, length([Ms || #{outcome := ok, ms := Ms} <- Closes, Ms < 500])),
     bump(sessions_opened, length(ets:match(Tab, {{session_opened, '_'}, '_'}))),
     bump(sessions_ended, length(ets:match(Tab, {{session_ended, '_'}, '_'}))),
-    bump(session_writes_acked, length([acked || acked <- Outcomes])),
-    bump(session_writes_ended, length([ended || ended <- Outcomes])),
-    bump(session_writes_failed, length([Code || {error, Code} <- Outcomes])),
-    %% A write that the Resolver rejected. The transaction of the client
-    %% reads the key of the session and no other key.
-    bump(session_writes_conflict, length([conflict || {error, 1020} <- Outcomes])),
     [
         bump(Counter, case ets:lookup(Tab, Counter) of [{Counter, Count}] -> Count; [] -> 0 end)
-     || Counter <- [session_audits, session_audit_keys, session_closes_checked]
+     || Counter <- [session_audits, session_closes_checked]
     ],
     _ = ets:member(Tab, owned) andalso record_owned_stats(Tab),
     ok.
@@ -2764,7 +2748,6 @@ record_stats(Tab) ->
     bump(runs),
     _ = ets:member(Tab, sessions) andalso record_session_stats(Tab),
     bump(selects, case ets:lookup(Tab, selects) of [{selects, Selects}] -> Selects; [] -> 0 end),
-    bump(mapped_reads, case ets:lookup(Tab, mapped_reads) of [{mapped_reads, Mapped}] -> Mapped; [] -> 0 end),
     %% The counters of a run with mixed keys: the reads and the
     %% acknowledged writes of the number key in each of its two forms,
     %% and the rows of a range read with a key in another form than the
@@ -2777,7 +2760,7 @@ record_stats(Tab) ->
     bump(range_option_reads, case ets:lookup(Tab, range_option_reads) of [{range_option_reads, Optioned}] -> Optioned; [] -> 0 end),
     [
         bump(Counter, case ets:lookup(Tab, Counter) of [{Counter, Count}] -> Count; [] -> 0 end)
-     || Counter <- [own_mapped_reads, overlapping_reads, own_write_checks, on_errors]
+     || Counter <- [overlapping_reads, own_write_checks, on_errors]
     ],
     %% The watches: the committed ones, the ready futures, the reads
     %% after a ready future, the futures with the error of a failed
@@ -3454,6 +3437,21 @@ spawn_op(Node, Fun, S = #{ops := Ops}) ->
     S#{ops := Ops ++ [Pid]}.
 
 %% Element `R' of the list, counted in a circle, or `none'.
+%% Ends the connection between the nodes `A' and `B', and counts the
+%% messages that the disconnect lost.
+disconnect(A, B, S) ->
+    Before = maps:get(cancelled, eta_net:stats(), 0),
+    true = eta_net:with_node(A, fun() -> eta_net:disconnect_node(B) end),
+    Lost = maps:get(cancelled, eta_net:stats(), 0) - Before,
+    bump(disconnects),
+    bump(disconnect_messages, Lost),
+    _ = Lost > 0 andalso bump(disconnects_with_loss),
+    S.
+
+%% The nodes that the node `Node' is connected to, in their order.
+connected(Node) ->
+    lists:sort(eta_net:with_node(Node, fun() -> eta_net:nodes() end)).
+
 pick(_R, []) -> none;
 pick(R, List) -> lists:nth(R rem length(List) + 1, List).
 

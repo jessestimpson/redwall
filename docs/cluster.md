@@ -628,9 +628,9 @@ ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, key, value) end).
 
 ## Sessions
 
-A worker can hold a session with the ClusterController. Each session
-has one key range. When a session ends, the ClusterController clears the
-key range of the session, in one transaction. A session is the
+A worker can hold a session with the ClusterController. A session can own
+keys of the application. After the end of a session, the ClusterController
+clears the owned keys of the session. A session is the
 equivalent of the session of an ephemeral node in ZooKeeper, and of a
 lease in etcd. FoundationDB has no such feature. See
 [redwall_session](../src/redwall_session.erl).
@@ -645,10 +645,11 @@ lease in etcd. FoundationDB has no such feature. See
 {ok, {held, Id}} = redwall_session:subscribe(main),
 Db = redwall:open(#{cluster => main}),
 ok = redwall:transactional(Db, fun(Tx) ->
-    redwall_session:set(Tx, Id, [name, alice], self())
+    redwall_session:set_owned(Tx, Id, [name, alice], self())
 end),
-{Begin, End} = redwall_session:range(Id, [name]),
-Names = redwall:transactional(Db, fun(Tx) -> redwall:get_range(Tx, Begin, End) end).
+{Id, Pid} = redwall:transactional(Db, fun(Tx) ->
+    redwall_session:get_owned(Tx, [name, alice])
+end).
 ```
 
 | Function | Meaning |
@@ -657,11 +658,6 @@ Names = redwall:transactional(Db, fun(Tx) -> redwall:get_range(Tx, Begin, End) e
 | `redwall_session:subscribe(Cluster)` | Returns `{ok, State}`. The calling process then receives `{redwall_session, Cluster, Event}` for each change |
 | `redwall_session:unsubscribe(Cluster)` | Ends the subscription |
 | `redwall_session:close(Cluster, Timeout)` | Ends the session of the worker of the node, without the wait for `grace_ms`. Returns `ok` after the end, or `{error, timeout}` |
-| `redwall_session:key(Id, Suffix)` | The key of the session `Id` for the list `Suffix`: `{'$redwall', session_key, [Id \| Suffix]}` |
-| `redwall_session:range(Id)` | The key range `{Begin, End}` of the session: every key of `key/2`, and no other key |
-| `redwall_session:range(Id, Prefix)` | The range of the keys of the session whose suffix starts with the list `Prefix` |
-| `redwall_session:check(Tx, Id)` | Reads the key of the session. Raises `{session_ended, Id}` if the session is not open |
-| `redwall_session:set(Tx, Id, Suffix, Value)` | `check/2`, and then a set of the key of the session |
 | `redwall_session:set_owned(Tx, Id, Key, Value)` | Sets the owned key `Key` of the session. Raises `{session_ended, Id}` if the session is not open. Replaces the value of another owner |
 | `redwall_session:get_owned(Tx, Key)` | Returns `{Id, Value}` for an owned key, or `not_found` |
 | `redwall_session:clear_owned(Tx, Id, Key)` | Clears the owned key if the session `Id` is the owner |
@@ -670,13 +666,13 @@ Names = redwall:transactional(Db, fun(Tx) -> redwall:get_range(Tx, Begin, End) e
 
 | Event | Meaning | Action of the application |
 |---|---|---|
-| `{held, Id}` | The worker has received the session `Id`, or the lease of the session lasts again | Write keys of `Id` |
-| `{lost, Id}` | The lease has ended. The session is open, and it ends `grace_ms - timeout_ms` later at the earliest | Stop the processes that depend on the keys of the session |
-| `{ended, Id}` | The session has ended, and the ClusterController has cleared its key range. Owned keys can remain until the cleanup | None. An event of a new session follows, except after `close/2` |
+| `{held, Id}` | The worker has received the session `Id`, or the lease of the session lasts again | Set owned keys of `Id` |
+| `{lost, Id}` | The lease has ended. The session is open, and it ends `grace_ms - timeout_ms` later at the earliest | Stop the processes that depend on the session |
+| `{ended, Id}` | The session has ended. Owned keys of the session can remain until the cleanup has cleared them | None. An event of a new session follows, except after `close/2` |
 
 Rules of a session:
 
-- The sessions and the keys of the sessions are keys of the database,
+- The sessions are keys of the database,
   of the form `{'$redwall', _, _}`. The ClusterController keeps no session on a disk.
   A new ClusterController reads the sessions from the database, and each
   session has `grace_ms` from that moment.
@@ -705,46 +701,20 @@ To stop a node without the wait for `grace_ms`:
 2. Call `redwall_session:close(Cluster, Timeout)`. The worker ends its
    lease, and then asks the ClusterController for the end of the session.
    The worker receives no new session until it starts again.
-3. Stop the node after the result `ok`. The key range of the session is
-   clear. The cleanup of the owned keys follows.
+3. Stop the node after the result `ok`. The cleanup of the owned keys
+   follows.
 
 After the result `{error, timeout}`, the worker continues to ask for the
 end of the session. A second call waits for the end again. If the worker
 stops first, the session ends at the latest after `grace_ms`.
 
-Rules of the keys of a session:
-
-- redwall requires that the keys of a session are in the key range of
-  the session. The transaction that ends the session clears that range
-  with one mutation, and reads no key of the range.
-- A transaction that writes a key of a session reads the key of the
-  session first, with `set/4` or `check/2`. A transaction that commits
-  after the end of the session then fails with a conflict, and its next
-  attempt raises `{session_ended, Id}`. Without the read, a transaction
-  can write a key after the end of the session, and that key stays in
-  the database.
-- The other functions of `redwall` take a key of a session as any other
-  key, in a database of every kind: `get/2`, `get_range/3`, `clear/2`
-  and `watch/2`.
-- A read of a key by another order, for example by a name across every
-  session, needs a key outside the range. The application uses an owned
-  key.
-
 ### Owned keys
 
 An owned key is a key of the application that belongs to one session. The
-application chooses the key, so the key can be outside the key range of
-the session. The ClusterController clears the owned keys of a session
+application chooses the key. The ClusterController clears the owned keys of a session
 after the end of the session.
 
-```erlang
-ok = redwall:transactional(Db, fun(Tx) ->
-    redwall_session:set_owned(Tx, Id, [name, alice], self())
-end),
-{Id, Pid} = redwall:transactional(Db, fun(Tx) ->
-    redwall_session:get_owned(Tx, [name, alice])
-end).
-```
+The example above sets and reads the owned key `[name, alice]`.
 
 Rules of the owned keys:
 
@@ -752,11 +722,14 @@ Rules of the owned keys:
   `clear_owned/3` only. The ClusterController does not find a key that is
   written in another way.
 - The database has the value `{redwall_owned, Id, Value}` for an owned
-  key. `redwall:get/2`, a match spec and a mapper see that value.
+  key. `redwall:get/2` and a match spec see that value.
 - The end of a session does not clear its owned keys in the same
   transaction. The cleanup clears at most `cleanup_batch` owned keys in
   each transaction. A new ClusterController continues the cleanup of an
   earlier one.
+- A transaction that calls `set_owned/4` or `is_open/2` reads the key of the
+  session. If the session ends before the commit, a transaction that writes
+  fails with a conflict.
 - During the cleanup, `get_owned/2` can return the value of a session
   that has ended. `is_open/2` shows whether the owner is open.
 - A transaction can take an owned key of any other session with
@@ -774,7 +747,7 @@ The decisions on the open questions of the feature request:
 |---|---|
 | The owner of a session | A worker process. redwall has no session for a client process. An application monitors its own processes |
 | A change of the ClusterController | The session stays open. The new ClusterController reads the sessions from the database |
-| The place of the keys of a session | One key range for each session, and the owned keys at any place |
+| The place of the keys of a session | At any place. The application chooses each owned key |
 | The default times | `timeout_ms` 5,000 and `grace_ms` 10,000, with a `poll_ms` of 1,000 |
 
 ## Status
@@ -824,4 +797,5 @@ The options of `status/1`:
   does not examine partitions.
 
 The simulation of etx uses the function for the kills of its runs with
-restarts of different nodes. See the README of etx.
+restarts of different nodes. See
+[layers/etx](../layers/etx).

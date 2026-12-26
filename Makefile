@@ -1,4 +1,4 @@
-.PHONY: all compile test mutations coordinators coordinators-erlfdb layers registry-dst quick dst dst-serial porcupine trace bench tlc tlc-long
+.PHONY: all compile test mutations coordinators coordinators-erlfdb layers registry-dst etx-mutations etx-dst quick dst dst-serial porcupine trace bench tlc tlc-long
 
 all: compile
 
@@ -31,13 +31,26 @@ coordinators-erlfdb:
 	rebar3 as coordinators_erlfdb eunit --dir=coordinators/redwall_erlfdb/test
 
 # The unit tests of the applications in layers/. This target downloads
-# peace, which keeps the coordinated state of the tests.
+# peace, which keeps the coordinated state of the tests. The option
+# `--module' names the test modules of etx, because rebar3 does not find
+# layers/etx/test with `--dir'. For redwall_tuple it runs the tests in the
+# source and redwall_tuple_tests. A test of etx starts three Erlang nodes and
+# needs epmd.
 layers:
-	rebar3 as layers eunit --dir=layers/redwall_registry/test
+	rebar3 as layers eunit --dir=layers/redwall_registry/test --module=redwall_tuple,etx_tests,etx_backend_tests,etx_nodes_tests
 
 # The simulation of layers/redwall_registry. This target needs eta.
 registry-dst:
 	dst/run.sh -s registry
+
+# Shows that the unit test that an entry of layers/etx/VERIFIED.md names can
+# fail. See layers/etx/test/mutations.sh.
+etx-mutations:
+	layers/etx/test/mutations.sh
+
+# The simulation of layers/etx. This target needs eta.
+etx-dst:
+	dst/run.sh -s etx
 
 # The quick form of the simulation, for use during a change: about 1 seed
 # in 10 of each test without a planted defect. `make dst' is the check

@@ -80,7 +80,7 @@ session_cuts_shard(From, To) ->
         report(sweep("session-cuts", lists:seq(From, To), fun(Seed) -> redwall_dst_tests:sessions_cuts(Seed, correct) end))
     end}.
 
-%% Kills, partitions, and lost and delayed messages. 100 seeds in 2 shards.
+%% Kills, partitions, disconnects and delayed messages. 100 seeds in 2 shards.
 session_faults_1_test_() -> session_faults_shard(1, 50).
 session_faults_2_test_() -> session_faults_shard(51, 100).
 
@@ -115,19 +115,6 @@ session_closes(Faults) ->
 %% `Timeout' of 200 ms.
 long_lease_is_rejected_test_() ->
     {timeout, ?TIMEOUT, fun() -> rejected("session-long-lease", session_long_lease, fun redwall_dst_tests:sessions_cuts/2, "\"Receive\"") end}.
-
-%% The transaction of a client does not read the key of the session. The
-%% model allows the commit of a client only for an open session.
-no_check_is_rejected_test_() ->
-    {timeout, ?TIMEOUT, fun() -> rejected("session-no-check", session_no_check, fun redwall_dst_tests:sessions_cuts/2, "\"TxnBegin\"") end}.
-
-%% The end of a session does not clear the key range of the session.
-no_clear_is_rejected_test_() ->
-    {timeout, ?TIMEOUT, fun() -> rejected("session-no-clear", session_no_clear, fun redwall_dst_tests:sessions_cuts/2, "dbKeys") end}.
-
-%% The end of a session clears the key range of every session.
-clear_all_is_rejected_test_() ->
-    {timeout, ?TIMEOUT, fun() -> rejected("session-clear-all", session_clear_all, fun redwall_dst_tests:sessions_cuts/2, "dbKeys") end}.
 
 %% The transaction of a ClusterController does not compare the term of
 %% the database with its term, and a leader does not step down.

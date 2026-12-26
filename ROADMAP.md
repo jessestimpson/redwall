@@ -16,11 +16,11 @@ State on 2026-11-25.
 | Process of an epoch: Sequencer, Resolver and Proxy | Done, as one process |
 | StorageServer | Done, with a copy from another StorageServer. A cluster is configured with a storage engine. The one engine, `ets`, keeps the data in ETS tables in memory |
 | ClusterController and workers | Done: election, recruitment, one LogServer for each worker |
-| Client with the function names of erlfdb | The basic functions, `select`, `get_mapped_range`, the tuple layer, idempotency ids, list keys and binary keys, range options, key selectors and watches |
+| Client with the function names of erlfdb | The basic functions, `select`, idempotency ids, list keys and binary keys, range options, key selectors and watches |
 | Status | Done: the health of a cluster and its fault tolerance in Erlang nodes (`redwall_status`) |
-| Simulation with eta | 82 tests: kills, partitions, lost and delayed messages, a peace cluster with coordinators on the simulated disk, changes and replacements of the coordinators, and two clusters on the same nodes |
+| Simulation with eta | 82 tests: kills, partitions, disconnects and delayed messages, a peace cluster with coordinators on the simulated disk, changes and replacements of the coordinators, and two clusters on the same nodes |
 | Benchmark | Done for one computer with 7 nodes |
-| etx | A separate application with the interface of `ets` on redwall, with its own unit tests and simulation |
+| etx | Done: an application in `layers/etx` with the interface of `ets` on redwall, with its own unit tests and simulation |
 
 Each new part goes into the simulation in the step that adds the part.
 
@@ -185,13 +185,7 @@ functions. The remaining parts, in the planned order:
 
 - [x] `select/4`: evaluate an ETS match spec on a key range in the
       StorageServer with ETS tables. erlfdb has no such function.
-- [x] `get_mapped_range/4,5` with the mapper of FoundationDB, and the
-      tuple layer (`redwall_tuple`). The argument `{term, Term}` is
-      reserved for a mapper that is an Erlang term.
-- [ ] A mapper that is an Erlang term, for `get_mapped_range`. The
-      design is open. FoundationDB has no such mapper.
-- [ ] `get_mapped_range` with key selectors, `reverse`, a database as
-      the first argument, and the fold and iterator forms of erlfdb.
+- [x] The tuple layer, in the application `layers/redwall_tuple`.
 - [ ] `select` for every key with a prefix, with `ets:select/2` and a
       bound prefix of the key, together with `get_range_startswith`.
 - [ ] A count with a match spec, and a continuation for `select` with a
@@ -282,10 +276,8 @@ functions. The remaining parts, in the planned order:
 - [ ] Wait for the stop of the Sequencer of an abandoned attempt before
       the next attempt, so that the recovery of the next attempt does not
       fail on the recovery count.
-- [ ] Send a message again after a lost message, or treat a lost message
-      as a failed connection. Today a lost message costs the time limit
-      of a call, and the simulation stops the loss of messages before its
-      checks at the end of a run.
+- [x] Treat a lost message as a failed connection. The simulation loses
+      messages only with a kill, a cut or a disconnect of two nodes.
 - [ ] Stop the Sequencer, the Resolver and the Proxy of an ended epoch.
 - [x] Start the worker, with its candidate, and the StorageServer of a
       node in the application. `redwall:start_cluster/2` starts them
@@ -300,16 +292,13 @@ functions. The remaining parts, in the planned order:
       state. A StorageServer registers with the worker of its node, and
       the ClusterController records it. `redwall:open/0`, the peers of a
       copy and the status use the list.
-- [x] Sessions of the workers, each with one key range
-      (`redwall_session`). The ClusterController ends a session without
-      a registration for `grace_ms`, and clears its key range in one
-      transaction.
+- [x] Sessions of the workers (`redwall_session`). The ClusterController
+      ends a session without a registration for `grace_ms`.
 - [x] Run sessions in the simulation, with a check that no worker has
       a lease for a session whose end a leader has reported, and with
       cuts between a worker and the ClusterControllers.
 - [x] Model the sessions, in the separate model `formal/Session.tla`,
-      with clocks that differ, a leader of an earlier term, a write of
-      a client at the time of the end of its session, and a
+      with clocks that differ, a leader of an earlier term, and a
       transaction of a leader without a result.
 - [x] Model the owned keys of a session, in the separate model
       `formal/Owned.tla`. [docs/owned-keys.md](docs/owned-keys.md) is the
@@ -433,7 +422,7 @@ functions. The remaining parts, in the planned order:
 
 The goal is a storage backend in memory with low latency and high
 throughput, which an application uses as it uses an ETS table, on every
-node of the cluster. See [etx](https://github.com/jessestimpson/etx).
+node of the cluster. See [etx](layers/etx).
 
 - [x] Keep the keys of the StorageServer in their order, in an ETS table
       of type `ordered_set`.
@@ -442,7 +431,7 @@ node of the cluster. See [etx](https://github.com/jessestimpson/etx).
 - [x] Keep the data of the StorageServer in memory, in ETS tables. This
       is the storage engine `ets`.
 - [x] Write an interface that follows the functions of `ets`: the
-      application etx, in its own repository. Its unit tests compare it
+      application `layers/etx`. Its unit tests compare it
       with an ETS table of the type `ordered_set`.
 - [x] State what a restart of every node loses with the storage engine
       `ets`: the data of every table. The coordinators write to disk,
@@ -495,8 +484,8 @@ node of the cluster. See [etx](https://github.com/jessestimpson/etx).
 - [ ] Extend trace validation to the LogServer that answers a
       confirmation, and to a StorageServer after a copy from a peer.
 - [x] Use keys of several types in the simulation, also keys that are
-      equal and not identical. The keys of the simulation are packed
-      tuples, and the simulation did not find the defect of such keys in
+      equal and not identical. The other keys of the simulation are
+      binaries, and the simulation did not find the defect of such keys in
       the Resolver.
 - [x] Add unit tests for `redwall_status` in redwall. Its tests are in
       etx.

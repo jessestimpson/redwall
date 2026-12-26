@@ -14,6 +14,7 @@
 #                          redwall_dst_session_trace_tests. Needs Java.
 #               registry   The simulation of layers/redwall_registry,
 #                          redwall_registry_dst_tests.
+#               etx        The simulation of layers/etx, etx_dst_tests.
 #   -q        The quick form of the suite `dst'. A test runs about 1 seed
 #             in 10, and does not assert the limits of its statistics. The
 #             script leaves out the tests with a planted defect.
@@ -34,7 +35,7 @@
 # The tests that took longest in the previous run start first. The times of
 # the previous run are in _build/SUITE-logs/times.
 #
-# After the tests of the suite `dst', the script prints the sums of the
+# After the tests of the suites `dst' and `etx', the script prints the sums of the
 # statistics of the shards of the runs without faults and of the runs with
 # faults.
 set -e
@@ -50,7 +51,7 @@ if [ "$1" = "--one" ]; then
     *trace_tests) name=$module.$test ;;
     esac
     paths=
-    for dir in "$PWD/$logs"/lib/redwall/ebin "$PWD/$logs"/lib/redwall/dst "$PWD/$logs"/lib/redwall/test "$PWD/$logs"/lib/eta/ebin "$PWD/$logs"/lib/peace/ebin "$PWD/$logs"/lib/redwall_peace/ebin "$PWD/$logs"/lib/redwall_registry/ebin "$PWD/$logs"/lib/redwall_registry/dst; do
+    for dir in "$PWD/$logs"/lib/redwall/ebin "$PWD/$logs"/lib/redwall/dst "$PWD/$logs"/lib/redwall/test "$PWD/$logs"/lib/eta/ebin "$PWD/$logs"/lib/peace/ebin "$PWD/$logs"/lib/redwall_peace/ebin "$PWD/$logs"/lib/redwall_registry/ebin "$PWD/$logs"/lib/redwall_registry/dst "$PWD/$logs"/lib/etx/ebin "$PWD/$logs"/lib/etx/dst; do
         paths="$paths -pa $dir"
     done
     # The directory of the simulated disk of the test. The tests run at
@@ -95,6 +96,7 @@ dst) modules=redwall_dst_tests ;;
 porcupine) modules=redwall_dst_porcupine_tests ;;
 trace) modules=redwall_dst_trace_tests,redwall_dst_session_trace_tests ;;
 registry) modules=redwall_registry_dst_tests ;;
+etx) modules=etx_dst_tests ;;
 *) usage ;;
 esac
 logs=_build/$suite-logs
@@ -138,10 +140,11 @@ rebar3 as dst,test compile >"$logs/compile.log" 2>&1 || {
 }
 build=_build/dst+test
 rm -rf "${logs:?}/lib"
-mkdir -p "$logs/lib/redwall" "$logs/lib/redwall_peace" "$logs/lib/redwall_registry" "$logs/lib/eta" "$logs/lib/peace"
+mkdir -p "$logs/lib/redwall" "$logs/lib/redwall_peace" "$logs/lib/redwall_registry" "$logs/lib/etx" "$logs/lib/eta" "$logs/lib/peace"
 cp -R "$build/lib/redwall/ebin" "$build/lib/redwall/dst" "$build/lib/redwall/test" "$logs/lib/redwall"
 cp -R "$build/lib/redwall_peace/ebin" "$logs/lib/redwall_peace"
 cp -R "$build/lib/redwall_registry/ebin" "$build/lib/redwall_registry/dst" "$logs/lib/redwall_registry"
+cp -R "$build/lib/etx/ebin" "$build/lib/etx/dst" "$logs/lib/etx"
 for dep in eta peace; do
     if [ -d "$build/checkouts/$dep" ]; then
         cp -R "$build/checkouts/$dep/ebin" "$logs/lib/$dep"
@@ -157,7 +160,7 @@ rm -f "$logs"/*.stats "$logs"/*.log
 : >"$logs/times.new"
 
 # The names of the tests as MODULE:TEST.
-all=$(erl -noshell -pa "$logs/lib/redwall/dst" -pa "$logs/lib/redwall_registry/dst" -eval "
+all=$(erl -noshell -pa "$logs/lib/redwall/dst" -pa "$logs/lib/redwall_registry/dst" -pa "$logs/lib/etx/dst" -eval "
     [io:format(\"~s:~s~n\", [M, F]) || M <- [$modules], {F, 0} <- M:module_info(exports), lists:suffix(\"_test_\", atom_to_list(F))],
     halt().")
 if [ $# -gt 0 ]; then
@@ -198,7 +201,7 @@ seconds=$(($(date +%s) - start))
 
 # The sums of the statistics of the shards. A key that is not an atom is
 # the reason of a failed recovery, and is left out.
-[ "$suite" != dst ] || [ -n "$quick" ] || erl -noshell -eval '
+{ [ "$suite" != dst ] && [ "$suite" != etx ]; } || [ -n "$quick" ] || erl -noshell -eval '
     [Dir] = init:get_plain_arguments(),
     Terms = [T || F <- filelib:wildcard(filename:join(Dir, "*.stats")), {ok, [T]} <- [file:consult(F)]],
     lists:foreach(
@@ -209,12 +212,13 @@ seconds=$(($(date +%s) - start))
             Atoms = lists:sort([{K, V} || {K, V} <- maps:to_list(Sum), is_atom(K)]),
             Maps =:= [] orelse io:format("~s, ~b shards: ~0p~n", [Kind, length(Maps), Atoms])
         end,
-        [calm, faults, controller_calm, controller_faults, controller_partitions,
+        [calm, faults, disconnects, controller_calm, controller_faults, controller_partitions,
          peace_calm, peace_faults, peace_controller_faults, peace_controller_partitions,
          pop_calm, pop_faults, pop_storage_kills,
          sessions_calm, sessions_cuts, sessions_faults, sessions_partitions,
          closes_calm, closes_cuts, closes_faults,
-         owned_cuts, owned_faults]),
+         owned_cuts, owned_faults,
+         rolling, full_restart]),
     halt().' -- "$logs"
 
 if [ "$result" -eq 0 ]; then

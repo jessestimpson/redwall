@@ -4,19 +4,25 @@ Status: implemented. redwall has the owned keys, the end record, the cleanup and
 `redwall_session:close/2`, and `redwall_registry` uses the owned keys. See
 [Changes](#changes).
 
-This document describes keys that belong to a session and that are outside
-the key range of the session. The ClusterController clears these keys after
-the end of the session. The document also describes a function that ends a
-session before `grace_ms`.
+This document describes keys of the application that belong to a session.
+The ClusterController clears these keys after the end of the session. The
+document also describes a function that ends a session before `grace_ms`.
+
+The document was written when each session also had a key range of its own,
+which the transaction at the end of the session cleared. That key range and
+its functions (`key/2`, `range/1,2`, `check/2` and `set/4`) are removed,
+because `redwall_registry`, the only application of this repository that used
+them, uses owned keys. "Problem" describes the state before the owned keys.
 
 [cluster.md](cluster.md#sessions) describes the sessions of redwall.
 
 ## Problem
 
-The end of a session clears one key range: the keys of the form
-`{'$redwall', session_key, [Id | Suffix]}`. The identifier of the session
-comes first in the key. An application that searches by another order needs an
-index outside the range. The ClusterController does not clear the index.
+Before the owned keys, the end of a session cleared one key range: the keys of
+the form `{'$redwall', session_key, [Id | Suffix]}`. The identifier of the
+session came first in the key. An application that searched by another order
+needed an index outside the range. The ClusterController did not clear the
+index.
 
 [redwall_registry](../layers/redwall_registry) had this problem before it used
 owned keys. A client that looks up a name does not know the session of the
@@ -52,15 +58,13 @@ The effects were:
   cleanup.
 - The transaction that ends a session has a constant size.
 - An application reads an owned key with one read.
-- The end of a session, the lease and the present keys of a session keep their
-  rules.
+- The end of a session and the lease keep their rules.
 
 The following are not goals:
 
 - The stop of the processes that depend on a session. The application stops
   them. See [Processes of a session](#processes-of-a-session).
 - An owned key with more than one owner.
-- A mapper from a key of a session to another key.
 
 ## Design
 
@@ -68,8 +72,8 @@ The following are not goals:
 
 1. A transaction sets an owned key with `redwall_session:set_owned/4`. The
    function writes the key and an ownership row.
-2. The transaction that ends the session clears the key of the session and its
-   key range, as today. It also writes an end record.
+2. The transaction that ends the session clears the key of the session, and
+   writes an end record.
 3. The ClusterController starts the cleanup. Each transaction of the cleanup
    clears a limited number of owned keys and their ownership rows.
 4. The last transaction of the cleanup clears the end record.
@@ -84,9 +88,6 @@ The following are not goals:
 
 - The value of an owned key has the owner. The cleanup needs the owner to
   leave a key of another session in place.
-- The ownership rows are not in the range of `session_key`. The transaction
-  that ends a session clears that range, and the cleanup would then have no
-  ownership rows.
 - `redwall_session:sessions/1` reads the keys from `{'$redwall', session, 0}`
   to `{'$redwall', session_end, 0}`. The atoms `session_ended` and
   `session_owned` are above `session_end`, so the new keys are outside that
@@ -106,7 +107,7 @@ The following are not goals:
 
 `set_owned/4` performs these steps in the transaction:
 
-1. Read the key of the session `Id` with `check/2`.
+1. Read the key of the session `Id`. Raise `{session_ended, Id}` if it is absent.
 2. Read `Key`.
 3. If `Key` has another owner, clear the ownership row of that owner.
 4. Set `Key` and the ownership row of `Id`.
@@ -138,8 +139,8 @@ only. See [Limitations](#limitations).
 
 ### End of a session
 
-`redwall_session:manage/3` clears the key of the session and the range of
-`session_key`, as today. It also sets the end record. It reads no ownership
+`redwall_session:manage/3` clears the key of the session and sets the end
+record. It reads no ownership
 row, so the size of the transaction does not depend on the number of owned
 keys.
 
@@ -218,10 +219,8 @@ does not wait for the cleanup.
 
 ### Events
 
-The event `{ended, Id}` states today that the key range of the session is
-cleared. With this design, it states that the session has ended and that its
-range of `session_key` is cleared. Owned keys can remain until the cleanup has
-cleared them.
+The event `{ended, Id}` states that the session has ended. Owned keys can
+remain until the cleanup has cleared them.
 
 ### End of a session by its worker
 
@@ -294,9 +293,9 @@ ClusterController does not wait for that. Two cases need more than the lease:
 | `redwall_registry_sup` stops while its node holds the session | If the lease ends before a new supervisor reads the names, `redwall_registry_lease` does not kill the registered processes | The application starts `redwall_registry_sup` before the registered processes, under a `rest_for_one` supervisor. The registered processes then end with `redwall_registry_sup`. No test covers this case |
 | A node is suspended for longer than `grace_ms - timeout_ms` | Its processes can run after another node has registered their names | Fencing by the application |
 
-For fencing, a process calls `redwall_session:check(Tx, Id)` with the session of
-its registration in each transaction. A transaction then cannot commit after
-the end of the session. `get_owned/2` returns that session. An application that
+For fencing, a process calls `redwall_session:is_open(Tx, Id)` with the session of
+its registration in each transaction, and ends the transaction if the result is
+`false`. A transaction then cannot commit after the end of the session. `get_owned/2` returns that session. An application that
 writes to another system must send the identifier with each write, and that
 system must reject a write of an earlier owner.
 
@@ -453,7 +452,7 @@ records or the cleanup.
   row and leaves a key without the owner in place. An owned key that the
   application writes without its row is abandoned.
 - `redwall:get/2` returns the value `{redwall_owned, Id, Value}`. A match spec
-  of `select/4` and a mapper also see that value.
+  of `select/4` also sees that value.
 - Each owned key uses the memory of two keys, and each StorageServer has both.
 - The time between the end of a session and the clear of its last owned key has
   no bound while the cluster has no epoch or is overloaded.

@@ -194,8 +194,7 @@
 %% the same way when its failure monitor finds that a TLog does not
 %% answer. Erlang distribution loses a message only with its connection,
 %% and the monitor of the request then ends the epoch. The time limit
-%% also ends the epoch when the LogServer runs and does not answer, and
-%% when the simulation drops a message without a signal.
+%% ends the epoch when the LogServer runs and does not answer.
 %%
 %% `commit/2' also returns `{error, commit_unknown_result}' when the
 %% process does not answer in time or is not alive.

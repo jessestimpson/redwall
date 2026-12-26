@@ -1,14 +1,13 @@
-%% @doc Sessions and the keys of a session.
+%% @doc Sessions and the owned keys of a session.
 %%
 %% A worker ({@link redwall_worker}) can hold a session with the
-%% ClusterController ({@link redwall_cluster_controller}). Each session
-%% has one key range. When a session ends, the ClusterController clears
-%% the key range of the session, in one transaction. A
+%% ClusterController ({@link redwall_cluster_controller}). A key of the
+%% application can belong to a session (see "Owned keys"). After the end of
+%% a session, the ClusterController clears the owned keys of the session. A
 %% session is the equivalent of the session of an ephemeral node in
 %% ZooKeeper, and of a lease in etcd. FoundationDB has no such feature.
 %% The design uses the means of FoundationDB: the sessions and their
-%% keys are keys of the database, transactions change them, and one
-%% mutation clears a key range.
+%% keys are keys of the database, and transactions change them.
 %%
 %% == Configuration ==
 %%
@@ -39,9 +38,6 @@
 %%   the node of the worker. An identifier is `{Term, Number}': the term
 %%   of the ClusterController that opened the session, and a number that
 %%   the ClusterController counts.</li>
-%% <li>`{'$redwall', session_key, [Id | Suffix]}': a key of the session
-%%   `Id'. `Suffix' is a list that the application chooses. The keys of
-%%   one session are one key range.</li>
 %% <li>`{'$redwall', session_term, 0}': the term of the ClusterController
 %%   that manages the sessions.</li>
 %% <li>`{'$redwall', session_owned, [Id, Key]}': an ownership row. The key
@@ -64,8 +60,7 @@
 %%   registration means that the earlier session has ended.</li>
 %% <li>The ClusterController ends a session when it has received no
 %%   registration of the session for `grace_ms'. One transaction clears
-%%   the key range of the session and the key of the session, and writes
-%%   an end record. The transaction reads no key of the range.</li>
+%%   the key of the session, and writes an end record.</li>
 %% </ol>
 %%
 %% A session belongs to one worker process. A worker that starts again
@@ -157,50 +152,15 @@
 %% <li>`{held, Id}': the worker has received a new session, or the lease
 %%   of the session lasts again after `{lost, Id}'.</li>
 %% <li>`{lost, Id}': the lease has ended.</li>
-%% <li>`{ended, Id}': the session has ended, and its key range is
-%%   cleared. Owned keys of the session can remain until the cleanup has
-%%   cleared them. The event `{held, NewId}' or `{lost, NewId}' of a new
+%% <li>`{ended, Id}': the session has ended. Owned keys of the session can
+%%   remain until the cleanup has cleared them. The event `{held, NewId}' or `{lost, NewId}' of a new
 %%   session follows.</li>
 %% </ul>
-%%
-%% == Keys of a session ==
-%%
-%% The transaction that ends a session clears the key range of the session.
-%% The cleanup clears the owned keys of the session after that transaction.
-%%
-%% <ul>
-%% <li>`key/2' returns the key of a session for a suffix, and `range/1'
-%%   returns the key range of a session. `range/2' returns the range of
-%%   the keys whose suffix starts with a prefix.</li>
-%% <li>`set/4' sets a key of a session in a transaction. The function
-%%   reads the key of the session first, and raises `{session_ended, Id}'
-%%   if the session is not open.</li>
-%% <li>`check/2' is that read alone. A transaction that writes a key of a
-%%   session with `redwall:set/3' calls `check/2' first. Without the
-%%   read, a transaction can write a key after the end of the session,
-%%   and no transaction of redwall clears that key.</li>
-%% <li>The other functions of `redwall' take a key of a session as any
-%%   other key: `get/2', `get_range/3', `clear/2' and `watch/2'. A key of
-%%   a session is a key of every kind of database
-%%   (`redwall_key:check/2').</li>
-%% <li>A key outside the range is not a key of the session. An
-%%   application that needs another order of its keys uses owned keys.</li>
-%% </ul>
-%%
-%% ```
-%% {held, Id} = redwall_session:state(main),
-%% ok = redwall:transactional(Db, fun(Tx) ->
-%%     redwall_session:set(Tx, Id, [name, alice], self())
-%% end),
-%% {Begin, End} = redwall_session:range(Id, [name]),
-%% Names = redwall:transactional(Db, fun(Tx) -> redwall:get_range(Tx, Begin, End) end).
-%% '''
 %%
 %% == Owned keys ==
 %%
 %% An owned key is a key of the application that belongs to one session,
-%% the owner. The application chooses the key. The key is outside the key
-%% range of the session. The design and its model are in
+%% the owner. The application chooses the key. The design and its model are in
 %% `docs/owned-keys.md' and `formal/Owned.tla'.
 %%
 %% <ul>
@@ -213,6 +173,16 @@
 %% <li>`owned/2' returns the owned keys of a session.</li>
 %% <li>`is_open/2' returns whether a session is open.</li>
 %% </ul>
+%%
+%% ```
+%% {held, Id} = redwall_session:state(main),
+%% ok = redwall:transactional(Db, fun(Tx) ->
+%%     redwall_session:set_owned(Tx, Id, [name, alice], self())
+%% end),
+%% {Id, Pid} = redwall:transactional(Db, fun(Tx) ->
+%%     redwall_session:get_owned(Tx, [name, alice])
+%% end).
+%% '''
 %%
 %% The transaction that ends a session does not clear the owned keys of
 %% the session. The ClusterController clears them later, in the cleanup:
@@ -232,13 +202,6 @@
 %% <li>The lease depends on the clocks of two nodes, and on a worker
 %%   process that runs. A node that is suspended does not report the end
 %%   of its lease in time.</li>
-%% <li>The keys of a session are tuples of the form
-%%   `{'$redwall', session_key, _}'. A database with the kind `list' or
-%%   `binary' has no key selector for them, and the tuple layer does not
-%%   pack them.</li>
-%% <li>A transaction that writes a key of a session without `check/2' or
-%%   `set/4' can write the key after the end of the session. The key then
-%%   stays in the database.</li>
 %% <li>An application must change an owned key with the functions of this
 %%   module only. A key that `redwall:set/3' has changed stays in the
 %%   database, unless its value names the ended session. A key that is
@@ -270,7 +233,7 @@
 
 -export([options/1]).
 -export([state/1, subscribe/1, unsubscribe/1, close/2]).
--export([key/2, range/0, range/1, range/2, check/2, set/4, sessions/1]).
+-export([sessions/1]).
 -export([set_owned/4, get_owned/2, clear_owned/3, owned/2, is_open/2]).
 -export([manage/3, clean/3]).
 -export([owned_row/2, owned_rows/0, ended/1]).
@@ -291,17 +254,14 @@
 
 %% The changes of one transaction of the ClusterController: the sessions
 %% to end, and the sessions to open with the nodes of their workers.
-%% The keys `fence' and `clear' plant defects for the simulation. With
+%% The keys `fence' and `end_record' plant defects for the simulation. With
 %% `fence => false', the transaction does not compare the term of the
-%% database with its term. With `clear => false', the transaction does
-%% not clear the key range of a session that it ends. With
-%% `clear => all', it clears the key range of every session. With
-%% `end_record => false', it writes no end record.
+%% database with its term. With `end_record => false', it writes no end
+%% record.
 -type work() :: #{
     ends := [id()],
     creates := [{id(), node()}],
     fence => boolean(),
-    clear => boolean() | all,
     end_record => boolean()
 }.
 
@@ -379,18 +339,6 @@ close(Cluster, Timeout) ->
 unsubscribe(Cluster) ->
     redwall_worker:unsubscribe(redwall_cluster:worker(Cluster), self()).
 
-%% @doc Returns the key of the session `Id' for the suffix `Suffix', a
-%% list. The key is in the key range of the session.
--spec key(id(), [term()]) -> redwall:key().
-key(Id, Suffix) when is_list(Suffix), length(Suffix) >= 0 ->
-    {'$redwall', session_key, [Id | Suffix]}.
-
-%% @doc Returns the key range `{Begin, End}' of the keys of every
-%% session.
--spec range() -> {redwall:key(), redwall:key()}.
-range() ->
-    {{'$redwall', session_key, []}, {'$redwall', session_key, <<>>}}.
-
 %% @doc Returns the open sessions at the read version of the transaction,
 %% each with the node of its worker, in the order of the identifiers. The
 %% read adds a read conflict range for a transaction.
@@ -402,44 +350,12 @@ sessions(Tx) ->
             redwall:wait(redwall:get_range(Tx, session_key(0), session_end()))
     ].
 
-%% @doc Returns the key range `{Begin, End}' of the session `Id': every
-%% key of `key/2' for the session, and no other key.
--spec range(id()) -> {redwall:key(), redwall:key()}.
-range(Id) ->
-    range(Id, []).
-
-%% @doc Returns the key range of the keys of the session `Id' whose
-%% suffix starts with the elements of the list `Prefix'.
--spec range(id(), [term()]) -> {redwall:key(), redwall:key()}.
-range(Id, Prefix) when is_list(Prefix), length(Prefix) >= 0 ->
-    {Begin, End} = redwall_key:range([Id | Prefix]),
-    {{'$redwall', session_key, Begin}, {'$redwall', session_key, End}}.
-
-%% @doc Reads the key of the session `Id' in the transaction. The call
-%% raises `{session_ended, Id}' if the session is not open at the read
-%% version of the transaction. A transaction that commits after the end
-%% of the session fails with a conflict, and its next attempt raises that
-%% error.
--spec check(redwall:transaction(), id()) -> ok.
-check(Tx, Id) ->
-    case redwall:wait(redwall:get(Tx, session_key(Id))) of
-        not_found ->
-            error({session_ended, Id});
-        _Node ->
-            ok
-    end.
-
-%% @doc Sets the key of the session `Id' for the suffix `Suffix' to
-%% `Value' in the transaction, after `check/2'.
--spec set(redwall:transaction(), id(), [term()], redwall:value()) -> ok.
-set(Tx, Id, Suffix, Value) ->
-    ok = check(Tx, Id),
-    redwall:set(Tx, key(Id, Suffix), Value).
-
 %% @doc Sets the owned key `Key' to `Value' with the owner `Id' in the
 %% transaction. The call raises `{session_ended, Id}' if the session is
-%% not open, as `check/2' does. The call replaces the value of every
-%% owner: an application that must not replace the value of an open session
+%% not open at the read version of the transaction. A transaction that
+%% commits after the end of the session fails with a conflict, and its next
+%% attempt raises that error. The call replaces the value of every owner: an
+%% application that must not replace the value of an open session
 %% reads the key first. See "Owned keys".
 -spec set_owned(redwall:transaction(), id(), redwall:key(), redwall:value()) -> ok.
 set_owned(Tx, Id, Key, Value) ->
@@ -505,7 +421,6 @@ owner(_NotOwned) ->
 -spec manage(redwall:database(), pos_integer(), work()) -> {ok, result()} | superseded.
 manage(Db, Term, Work = #{ends := Ends, creates := Creates}) ->
     Fence = maps:get(fence, Work, true),
-    Clear = maps:get(clear, Work, true),
     EndRecord = maps:get(end_record, Work, true),
     redwall:transactional(Db, fun(Tx) ->
         case redwall:wait(redwall:get(Tx, term_key())) of
@@ -517,7 +432,7 @@ manage(Db, Term, Work = #{ends := Ends, creates := Creates}) ->
                 %% The read is a snapshot read, so that a transaction of
                 %% the cleanup does not conflict with this transaction.
                 Ended = ended(redwall:snapshot(Tx)),
-                ok = lists:foreach(fun(Id) -> end_session(Tx, Id, Clear, EndRecord) end, Ends),
+                ok = lists:foreach(fun(Id) -> end_session(Tx, Id, EndRecord) end, Ends),
                 ok = lists:foreach(
                     fun({Id, Node}) -> redwall:set(Tx, session_key(Id), Node) end, Creates
                 ),
@@ -531,16 +446,9 @@ manage(Db, Term, Work = #{ends := Ends, creates := Creates}) ->
         end
     end).
 
-%% One mutation clears the key range of the session. The transaction
-%% reads no key of the range and no ownership row. The end record names the
-%% session for the cleanup.
-end_session(Tx, Id, Clear, EndRecord) ->
-    ok =
-        case Clear of
-            true -> clear(Tx, range(Id));
-            all -> clear(Tx, range());
-            false -> ok
-        end,
+%% The transaction reads no ownership row. The end record names the session
+%% for the cleanup.
+end_session(Tx, Id, EndRecord) ->
     _ = EndRecord andalso redwall:set(Tx, ended_key(Id), true),
     redwall:clear(Tx, session_key(Id)).
 
@@ -584,9 +492,6 @@ clean(Db, Id, Options = #{batch := Batch}) ->
         _ = (Complete orelse not KeepRecord) andalso redwall:clear(Tx, ended_key(Id)),
         {ok, #{rows => length(Rows), complete => Complete}}
     end).
-
-clear(Tx, {Begin, End}) ->
-    redwall:clear_range(Tx, Begin, End).
 
 session_key(Id) ->
     {'$redwall', session, Id}.

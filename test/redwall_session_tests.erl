@@ -20,36 +20,25 @@ options_test() ->
     ?assertError({badarg, {sessions, _}}, redwall_session:options(true)).
 
 %% ---------------------------------------------------------------------------
-%% The keys of a session, a change of the ClusterController, and the stop
+%% The keys of an open session, a change of the ClusterController, and the stop
 %% of a worker
 %% ---------------------------------------------------------------------------
 
-session_keys_test_() ->
-    {timeout, 60, fun bound_keys/0}.
+open_session_test_() ->
+    {timeout, 60, fun open_session/0}.
 
-bound_keys() ->
+open_session() ->
     with_cluster(fun(Coordinators, A, Db) ->
         Id = await_held(),
         ?assertEqual({1, 1}, Id),
         ?assertEqual({ok, {held, Id}}, redwall_worker:subscribe(?WORKER, self(), ?TAG)),
         ?assertMatch([{Id, _Node}], redwall_cluster_controller:sessions(A)),
-        %% Two keys of the session, one of them with `check/2' and
-        %% `redwall:set/3', and one key outside the key range of the
-        %% session.
+        %% Two owned keys of the session, and one other key.
         ok = redwall:transactional(Db, fun(Tx) ->
-            ok = redwall_session:set(Tx, Id, [name, a], 1),
-            ok = redwall_session:check(Tx, Id),
-            ok = redwall:set(Tx, redwall_session:key(Id, [pid, b]), 2),
+            ok = redwall_session:set_owned(Tx, Id, [name, a], 1),
+            ok = redwall_session:set_owned(Tx, Id, [pid, b], 2),
             redwall:set(Tx, [other], 3)
         end),
-        ?assertEqual([{[name, a], 1}, {[pid, b], 2}], session_rows(Db, Id, [])),
-        ?assertEqual([{[name, a], 1}], session_rows(Db, Id, [name])),
-        ?assertEqual([], session_rows(Db, {7, 7}, [])),
-        %% A session that is not open takes no key.
-        ?assertError(
-            {session_ended, {7, 7}},
-            redwall:transactional(Db, fun(Tx) -> redwall_session:set(Tx, {7, 7}, [name, c], 1) end)
-        ),
         %% The worker registers, so the session stays open for longer
         %% than `grace_ms'.
         timer:sleep(800),
@@ -65,20 +54,16 @@ bound_keys() ->
             ?assertMatch([{Id, _}], redwall_cluster_controller:sessions(B)),
             timer:sleep(800),
             ?assertEqual({held, Id}, redwall_worker:session(?WORKER)),
-            ?assertEqual([1, 2, 3], values(Db, Id)),
+            ?assertEqual([{Id, 1}, {Id, 2}, 3], values(Db)),
             ?assertEqual([], events()),
             %% The worker stops. The leader ends the session after
-            %% `grace_ms', and clears the key range of the session.
+            %% `grace_ms', and clears the owned keys of the session.
             exit(whereis(?WORKER), kill),
             ok = await(fun() -> redwall_cluster_controller:sessions(B) =:= [] end, 400),
             %% The cluster has no worker, so the test reads through the
             %% last Proxy.
-            ?assertEqual([not_found, not_found, 3], values(Db, Id)),
-            ?assertEqual([], session_rows(Db, Id, [])),
-            ?assertError(
-                {session_ended, Id},
-                redwall:transactional(Db, fun(Tx) -> redwall_session:set(Tx, Id, [name, c], 1) end)
-            ),
+            ok = await(fun() -> values(Db) =:= [not_found, not_found, 3] end, 400),
+            ?assertError({session_ended, Id}, set(Db, Id)),
             %% A new worker receives a new session.
             {ok, _} = redwall_worker:start(worker_options(Coordinators)),
             ?assertEqual({2, 1}, await_held()),
@@ -110,10 +95,7 @@ close() ->
     with_cluster(fun(_Coordinators, A, Db) ->
         Id = await_held(),
         {ok, {held, Id}} = redwall_worker:subscribe(?WORKER, self(), ?TAG),
-        ok = redwall:transactional(Db, fun(Tx) ->
-            ok = redwall_session:set(Tx, Id, [name, a], 1),
-            redwall_session:set_owned(Tx, Id, [owned], 2)
-        end),
+        ok = set(Db, Id),
         %% The leader does not answer while its process is suspended. The
         %% lease has ended.
         ok = sys:suspend(A),
@@ -127,14 +109,8 @@ close() ->
         ?assert(erlang:monotonic_time(millisecond) - Start < 500),
         ?assertEqual({ended, Id}, next_event()),
         ?assertEqual([], redwall_cluster_controller:sessions(A)),
-        ?assertEqual([], session_rows(Db, Id, [])),
-        ?assertError(
-            {session_ended, Id},
-            redwall:transactional(Db, fun(Tx) -> redwall_session:set(Tx, Id, [name, b], 1) end)
-        ),
-        ok = await(
-            fun() -> redwall:transactional(Db, fun(Tx) -> redwall_session:get_owned(Tx, [owned]) end) =:= not_found end, 400
-        ),
+        ?assertError({session_ended, Id}, set(Db, Id)),
+        ok = await(fun() -> owner_and_value(Db) =:= not_found end, 400),
         %% The worker registers and receives no new session.
         timer:sleep(300),
         ?assertEqual(ok, redwall_worker:close(?WORKER, 1000)),
@@ -226,14 +202,14 @@ session_events() ->
         {ok, B} = redwall_cluster_controller:start(controller_options(Coordinators)),
         try
             ?assertEqual({held, Id1}, next_event()),
-            ?assertEqual(1, get(Db, Id1)),
+            ?assertEqual({Id1, 1}, owner_and_value(Db)),
             %% The worker does not run for longer than `grace_ms'. The
             %% leader ends the session. The worker then reports the end
             %% of the lease, the end of the session, and a new session.
             Worker = whereis(?WORKER),
             ok = sys:suspend(Worker),
             ok = await(fun() -> redwall_cluster_controller:sessions(B) =:= [] end, 400),
-            ?assertEqual(not_found, get(Db, Id1)),
+            ok = await(fun() -> owner_and_value(Db) =:= not_found end, 400),
             ?assertEqual({lost, Id1}, redwall_worker:session(?WORKER)),
             ok = sys:resume(Worker),
             ?assertEqual({lost, Id1}, next_event()),
@@ -297,9 +273,9 @@ configuration() ->
         ok = await(fun() -> redwall_session:state(session_cluster) =/= none end, 400),
         {ok, {held, Id}} = redwall_session:subscribe(session_cluster),
         Db = redwall:open(#{cluster => session_cluster, keys => binary}),
-        %% A key of a session is a key of a database of every kind.
-        ok = set(Db, Id),
-        ?assertEqual([{[name, a], 1}], session_rows(Db, Id, [])),
+        %% The rows of a session are keys of a database of every kind.
+        ok = redwall:transactional(Db, fun(Tx) -> redwall_session:set_owned(Tx, Id, <<"a">>, 1) end),
+        ?assertEqual([<<"a">>], redwall:transactional(Db, fun(Tx) -> redwall_session:owned(Tx, Id) end)),
         ok = redwall_session:unsubscribe(session_cluster)
     after
         ok = application:stop(redwall),
@@ -361,26 +337,17 @@ proxy(Table) ->
             end
     end.
 
-%% Sets the key of the session `Id' with the suffix `[name, a]' to 1.
+%% Sets the owned key `[name, a]' to 1 for the session `Id'.
 set(Db, Id) ->
-    redwall:transactional(Db, fun(Tx) -> redwall_session:set(Tx, Id, [name, a], 1) end).
+    redwall:transactional(Db, fun(Tx) -> redwall_session:set_owned(Tx, Id, [name, a], 1) end).
 
-get(Db, Id) ->
-    redwall:transactional(Db, fun(Tx) -> redwall:wait(redwall:get(Tx, redwall_session:key(Id, [name, a]))) end).
+owner_and_value(Db) ->
+    redwall:transactional(Db, fun(Tx) -> redwall_session:get_owned(Tx, [name, a]) end).
 
-%% The values of the two keys of the session `Id' and of the key outside
-%% its key range.
-values(Db, Id) ->
+%% The two owned keys with their owners, and the value of the other key.
+values(Db) ->
     redwall:transactional(Db, fun(Tx) ->
-        [redwall:wait(redwall:get(Tx, Key)) || Key <- [redwall_session:key(Id, [name, a]), redwall_session:key(Id, [pid, b]), [other]]]
-    end).
-
-%% The rows of the session `Id' whose suffix starts with `Prefix', each
-%% with its suffix.
-session_rows(Db, Id, Prefix) ->
-    {Begin, End} = redwall_session:range(Id, Prefix),
-    redwall:transactional(Db, fun(Tx) ->
-        [{Suffix, Value} || {{'$redwall', session_key, [_Id | Suffix]}, Value} <- redwall:get_range(Tx, Begin, End)]
+        [redwall_session:get_owned(Tx, [name, a]), redwall_session:get_owned(Tx, [pid, b]), redwall:wait(redwall:get(Tx, [other]))]
     end).
 
 %% Waits until the lease of the worker lasts, and returns the session.

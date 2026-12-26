@@ -10,7 +10,7 @@
 -export([opts/2, calm/1, happy_path/1, conflict/2, run/1, peace/1, rate/2]).
 -export([mixed_controller/1, mixed_pop/1, mixed_peace/1]).
 -export([watch_clear_live/2, watch_clear_faults/2, watch_late/2, watch_late_pop/2]).
--export([preempt_controller/2, preempt_pop/2]).
+-export([preempt_controller/2, preempt_pop/2, disconnects/2]).
 -export([owned/2, owned_cuts/2]).
 -export([sessions/2, sessions_calm/1, sessions_cuts/2, sessions_partitions/2, closes/3]).
 
@@ -45,10 +45,10 @@ opts(Seed, Config) ->
         %% on the real time.
         step_timeout => 30000,
         preload => [redwall, redwall_peace, peace],
-        net => #{policy => #{drop_p => 0.001, delay_p => 0.2, max_delay => 5}}
+        net => #{policy => #{drop_p => 0.0, delay_p => 0.2, max_delay => 5}}
     }.
 
-%% The options for a run without kills, partitions and lost messages.
+%% The options for a run without kills, partitions and disconnects.
 calm(Seed) ->
     (opts(Seed, #{faults => false}))#{net => true}.
 
@@ -207,6 +207,9 @@ faults_shard(Shard) ->
         %% them.
         ?assertCount(maps:get(read_too_old, Stats, 0) > 0, Stats),
         ?assertCount(maps:get(partitions, Stats, 0) > 15, Stats),
+        %% Connections ended, and some of them had a message in flight.
+        ?assertCount(maps:get(disconnects, Stats, 0) > 100, Stats),
+        ?assertCount(maps:get(disconnects_with_loss, Stats, 0) > 3, Stats),
         %% The Resolver rejected transactions for a conflict, and for a
         %% read version of an earlier epoch.
         ?assertCount(maps:get(not_committed, Stats, 0) > 150, Stats),
@@ -238,7 +241,7 @@ controller_calm_test_() ->
         ?assertCount(maps:get(recoveries_failed, Stats, 0) < 5, Stats)
     end}.
 
-%% Runs with kills of worker nodes, partitions, and lost and delayed
+%% Runs with kills of worker nodes, partitions, disconnects and delayed
 %% messages. A kill stops every role on the node, and a ClusterController
 %% if the node has one. 200 seeds in 2 shards.
 controller_faults_1_test_() -> controller_faults_shard(1).
@@ -265,6 +268,9 @@ controller_faults_shard(Shard) ->
         %% role.
         ?assertCount(maps:get(role_failures, Stats, 0) > 80, Stats),
         ?assertCount(maps:get(partitions, Stats, 0) > 15, Stats),
+        %% Connections ended, and some of them had a message in flight.
+        ?assertCount(maps:get(disconnects, Stats, 0) > 100, Stats),
+        ?assertCount(maps:get(disconnects_with_loss, Stats, 0) > 3, Stats),
         ?assertCount(maps:get(rollbacks, Stats, 0) > 20, Stats)
     end}.
 
@@ -322,8 +328,8 @@ pop_calm_test_() ->
         ?assertCount(maps:get(popped_logs, Stats, 0) > 100, Stats)
     end}.
 
-%% Runs with kills of worker nodes and of StorageServers, partitions, and
-%% lost and delayed messages. 100 seeds.
+%% Runs with kills of worker nodes and of StorageServers, partitions,
+%% disconnects and delayed messages. 100 seeds.
 pop_faults_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = redwall_dst:reset_stats(),
@@ -422,7 +428,7 @@ watch_calm_test_() ->
 watch_live(Seed, Mode) ->
     (opts(Seed, #{faults => false, watches => live, mode => Mode}))#{net => true, settle_steps => 20000}.
 
-%% Runs with kills, partitions, and lost and delayed messages. A
+%% Runs with kills, partitions, disconnects and delayed messages. A
 %% StorageServer answers `timed_out' after 300 ms. 150 seeds.
 watch_faults_test_() ->
     {timeout, ?TIMEOUT, fun() ->
@@ -512,12 +518,12 @@ watch_clear_calm_test_() ->
 watch_clear_live(Seed, Mode) ->
     (opts(Seed, #{faults => false, watches => live, watch_clears => true, mode => Mode}))#{net => true, settle_steps => 20000}.
 
-%% Runs with kills, partitions, and lost and delayed messages. A
-%% StorageServer answers `timed_out' after 300 ms. 70 seeds.
+%% Runs with kills, partitions, disconnects and delayed messages. A
+%% StorageServer answers `timed_out' after 300 ms. 140 seeds.
 watch_clear_faults_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = redwall_dst:reset_stats(),
-        sweep(seeds(1, 70), fun(Seed) -> watch_clear_faults(Seed, correct) end),
+        sweep(seeds(1, 140), fun(Seed) -> watch_clear_faults(Seed, correct) end),
         Stats = redwall_dst:stats(),
         ?debugFmt("watch clear faults: ~p", [Stats]),
         ok = write_stats({watch_clear_faults, 1}, Stats),
@@ -538,7 +544,7 @@ watch_clear_faults(Seed, Mode) ->
 
 %% The runs with late watches. See "Runs with late watches" in
 %% `redwall_dst'. A run has ClusterControllers, watches with clears, and
-%% kills, partitions, and lost and delayed messages. After the last
+%% kills, partitions, disconnects and delayed messages. After the last
 %% operation the harness stops the faults, and starts 4 late watches and 2
 %% late changes of the keys of the watches. At the end of a run, the late
 %% clients have committed (`late_commit'), and the futures of the late
@@ -689,15 +695,13 @@ mixed_calm_test_() ->
         ?assertCount(maps:get(float_key_writes, Stats, 0) > 100, Stats),
         %% Range reads returned a key in another form than the form of
         %% the client.
-        ?assertCount(maps:get(other_form_rows, Stats, 0) > 100, Stats),
-        %% No client read a mapped range.
-        ?assertEqual(0, maps:get(mapped_reads, Stats, 0), Stats)
+        ?assertCount(maps:get(other_form_rows, Stats, 0) > 100, Stats)
     end}.
 
 mixed_calm(Seed) ->
     (opts(Seed, #{faults => false, keys => mixed}))#{net => true}.
 
-%% Runs with kills, partitions, and lost and delayed messages. 70 seeds.
+%% Runs with kills, partitions, disconnects and delayed messages. 70 seeds.
 mixed_faults_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = redwall_dst:reset_stats(),
@@ -1044,7 +1048,7 @@ rate(Seed, Config) ->
 rate_calm(Seed, Mode) ->
     (rate(Seed, #{faults => false, mode => Mode}))#{net => true}.
 
-%% Without kills, partitions and lost messages. 60 seeds.
+%% Without kills, partitions and disconnects. 60 seeds.
 rate_calm_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = redwall_dst:reset_stats(),
@@ -1052,7 +1056,7 @@ rate_calm_test_() ->
         rate_stats(rate_calm)
     end}.
 
-%% With kills, partitions, and lost and delayed messages. 100 seeds.
+%% With kills, partitions, disconnects and delayed messages. 100 seeds.
 rate_faults_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = redwall_dst:reset_stats(),
@@ -1258,9 +1262,7 @@ sessions_calm_test_() ->
         ?assertEqual(0, maps:get(sessions_ended, Stats, 0), Stats),
         %% Each of the 8 workers of a run has one session.
         ?assertCount(maps:get(sessions_opened, Stats, 0) =:= 240, Stats),
-        ?assertCount(maps:get(session_writes_acked, Stats, 0) > 150, Stats),
-        ?assertCount(maps:get(session_audits, Stats, 0) > 100, Stats),
-        ?assertCount(maps:get(session_audit_keys, Stats, 0) > 400, Stats)
+        ?assertCount(maps:get(session_audits, Stats, 0) > 100, Stats)
     end}.
 
 %% Runs with sessions in which the only fault is the cut of a worker node
@@ -1276,15 +1278,11 @@ sessions_cuts_shard(Shard) ->
         sweep(shard_seeds(Shard, 50), fun(Seed) -> sessions_cuts(Seed, correct) end),
         Stats = session_stats({sessions_cuts, Shard}),
         ?assertCount(maps:get(session_cuts, Stats, 0) > 200, Stats),
-        %% A leader ended sessions, and clients received the error
-        %% `session_ended'.
-        ?assertCount(maps:get(sessions_ended, Stats, 0) > 25, Stats),
-        ?assertCount(maps:get(session_writes_ended, Stats, 0) > 50, Stats),
-        ?assertCount(maps:get(session_writes_acked, Stats, 0) > 200, Stats)
+        ?assertCount(maps:get(sessions_ended, Stats, 0) > 25, Stats)
     end}.
 
 %% Runs with sessions and with every fault: kills of worker nodes and of
-%% StorageServers, partitions, cuts of worker nodes, and lost and delayed
+%% StorageServers, partitions, cuts of worker nodes, disconnects and delayed
 %% messages. 100 seeds in 2 shards.
 sessions_faults_1_test_() -> sessions_faults_shard(1).
 sessions_faults_2_test_() -> sessions_faults_shard(2).
@@ -1295,8 +1293,7 @@ sessions_faults_shard(Shard) ->
         sweep(shard_seeds(Shard, 50), fun(Seed) -> sessions(Seed, correct) end),
         Stats = session_stats({sessions_faults, Shard}),
         ?assertCount(maps:get(kills_worker, Stats, 0) > 80, Stats),
-        ?assertCount(maps:get(sessions_ended, Stats, 0) > 15, Stats),
-        ?assertCount(maps:get(session_writes_ended, Stats, 0) > 15, Stats)
+        ?assertCount(maps:get(sessions_ended, Stats, 0) > 15, Stats)
     end}.
 
 %% Runs with sessions and kills, in which each partition is between two
@@ -1339,30 +1336,12 @@ sessions_determinism_test_() ->
 session_long_lease_is_found_test_() ->
     session_defect(session_long_lease, fun sessions_cuts/2, session_lease).
 
-%% A planted defect: the transaction of a client does not read the key of
-%% the session. A write after the end of the session then commits, and
-%% the database has a key of a session that is not open
-%% (`session_keys').
-session_no_check_is_found_test_() ->
-    session_defect(session_no_check, fun sessions_cuts/2, session_keys).
-
-%% A planted defect: the end of a session does not clear the key range of
-%% the session (`session_keys').
-session_no_clear_is_found_test_() ->
-    session_defect(session_no_clear, fun sessions_cuts/2, session_keys).
-
 %% A planted defect: the transaction of a ClusterController does not
 %% compare the term of the database with its term, and a leader does not
 %% step down. The leader of an earlier term then ends a session that the
 %% leader of the term renews (`session_lease').
 session_no_fence_is_found_test_() ->
     session_defect(session_no_fence, fun sessions_partitions/2, session_lease).
-
-%% A planted defect: the end of a session clears the key range of every
-%% session. The database then does not have the key of an acknowledged
-%% write of a session that is open (`session_range').
-session_clear_all_is_found_test_() ->
-    session_defect(session_clear_all, fun sessions_cuts/2, session_range).
 
 %% A planted defect: a leader ends no session. At the end of a run, the
 %% session of a killed worker is open (`session_final').
@@ -1371,26 +1350,24 @@ session_no_end_is_found_test_() ->
 
 %% Runs with owned keys, in which the faults are the cut of a worker node
 %% from the ClusterControllers and the kill of a leader during a cleanup.
-%% 100 seeds in 4 shards.
+%% 100 seeds in 2 shards.
 owned_cuts_1_test_() -> owned_cuts_shard(1).
 owned_cuts_2_test_() -> owned_cuts_shard(2).
-owned_cuts_3_test_() -> owned_cuts_shard(3).
-owned_cuts_4_test_() -> owned_cuts_shard(4).
 
 owned_cuts_shard(Shard) ->
     {timeout, ?TIMEOUT, fun() ->
         ok = redwall_dst:reset_stats(),
-        sweep(shard_seeds(Shard, 25), fun(Seed) -> owned_cuts(Seed, correct) end),
+        sweep(shard_seeds(Shard, 50), fun(Seed) -> owned_cuts(Seed, correct) end),
         Stats = session_stats({owned_cuts, Shard}),
-        ?assertCount(maps:get(session_owned_acked, Stats, 0) > 300, Stats),
+        ?assertCount(maps:get(session_owned_acked, Stats, 0) > 600, Stats),
         %% The cleanup of a session had several transactions, two leaders
         %% performed the cleanup of one session, and a client took a key
         %% of an ended session before the cleanup cleared it.
-        ?assertCount(maps:get(session_owned_cleanup_rows, Stats, 0) > 20, Stats),
-        ?assertCount(maps:get(session_owned_cleanups_partial, Stats, 0) > 15, Stats),
-        ?assertCount(maps:get(session_owned_cleanups_two_leaders, Stats, 0) > 0, Stats),
-        ?assertCount(maps:get(session_owned_takes, Stats, 0) > 0, Stats),
-        ?assertCount(maps:get(session_owned_ended, Stats, 0) > 5, Stats)
+        ?assertCount(maps:get(session_owned_cleanup_rows, Stats, 0) > 40, Stats),
+        ?assertCount(maps:get(session_owned_cleanups_partial, Stats, 0) > 30, Stats),
+        ?assertCount(maps:get(session_owned_cleanups_two_leaders, Stats, 0) > 1, Stats),
+        ?assertCount(maps:get(session_owned_takes, Stats, 0) > 1, Stats),
+        ?assertCount(maps:get(session_owned_ended, Stats, 0) > 10, Stats)
     end}.
 
 %% Runs with owned keys and with every fault. 50 seeds in 2 shards.
@@ -1517,12 +1494,31 @@ no_copy_is_found_test_() ->
         ?assert(lists:member(maps:get(property, Violation), [copied, no_loss]), Violation)
     end}.
 
+%% Runs with many writes, in which the only fault is the disconnect of two
+%% nodes. A Proxy can send a record on a new connection before it handles the
+%% end of the connection that lost the previous record.
+disconnects(Seed, Mode) ->
+    (opts(Seed, #{faults => disconnects, last_op => 160, mode => Mode}))#{max_ops => 160, op_p => 0.1}.
+
+%% 100 seeds.
+disconnects_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        ok = redwall_dst:reset_stats(),
+        sweep(seeds(1, 100), fun(Seed) -> disconnects(Seed, correct) end),
+        Stats = redwall_dst:stats(),
+        ?debugFmt("disconnects: ~p", [Stats]),
+        ok = write_stats({disconnects, 1}, Stats),
+        ?assertCount(maps:get(acks, Stats, 0) > 1000, Stats),
+        ?assertCount(maps:get(disconnects, Stats, 0) > 800, Stats),
+        ?assertCount(maps:get(disconnects_with_loss, Stats, 0) > 80, Stats)
+    end}.
+
 %% A planted defect: a LogServer stores a record whose previous record has
 %% not arrived. Two records of one Proxy are on the way at the same time
 %% only when the Proxy has more than one batch in progress.
 no_push_order_is_found_test_() ->
     {timeout, ?TIMEOUT, fun() ->
-        {Seed, Violation} = first_violation(lists:seq(1, 300), fun(Seed) -> opts(Seed, #{mode => no_push_order}) end),
+        {Seed, Violation} = first_violation(lists:seq(1, 300), fun(Seed) -> disconnects(Seed, no_push_order) end),
         ?debugFmt("no_push_order: seed ~p, ~p", [Seed, Violation]),
         ?assertMatch(#{property := chain}, Violation)
     end}.
@@ -1655,13 +1651,12 @@ no_window_check_is_found_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         {Seed, Violation} = first_violation(lists:seq(1, 300), fun(Seed) -> opts(Seed, #{mode => no_window_check}) end),
         ?debugFmt("no_window_check: seed ~p, ~p", [Seed, Violation]),
-        %% A read returns no value for a key that has one, or a select or
-        %% a mapped range read and a read of the same range differ, or a
-        %% read of a transaction with its own writes and a read of the
+        %% A read returns no value for a key that has one, or a select
+        %% and a read of the same range differ, or a read of a transaction with its own writes and a read of the
         %% stored rows differ,
         %% because the two read at two times and the StorageServer removes
         %% versions in between.
-        ?assert(lists:member(maps:get(property, Violation), [read_value, select_agrees, mapped_range_agrees, own_writes]), Violation)
+        ?assert(lists:member(maps:get(property, Violation), [read_value, select_agrees, own_writes]), Violation)
     end}.
 
 %% A planted defect: the StorageServer answers a read at a version that it
@@ -1675,7 +1670,7 @@ no_wait_is_found_test_() ->
         %% transaction, so two reads at one read version can also differ.
         %% The invariants that compare two reads then find the defect.
         ?assert(
-            lists:member(maps:get(property, Violation), [read_value, own_writes, range_options_agree, select_agrees, mapped_range_agrees]),
+            lists:member(maps:get(property, Violation), [read_value, own_writes, range_options_agree, select_agrees]),
             Violation
         ),
         ?assertEqual(ok, maps:get(outcome, run(opts(Seed, #{}))), {seed, Seed})
@@ -1804,7 +1799,7 @@ row_before_history_is_found_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         {Seed, Violation} = first_violation(lists:seq(1, 300), fun(Seed) -> preempt_pop(Seed, row_before_history) end),
         ?debugFmt("row_before_history: seed ~p, ~p", [Seed, Violation]),
-        ?assert(lists:member(maps:get(property, Violation), [read_value, own_writes, select_agrees, range_options_agree, mapped_range_agrees]), Violation),
+        ?assert(lists:member(maps:get(property, Violation), [read_value, own_writes, select_agrees, range_options_agree]), Violation),
         Without = run(maps:remove(preempt, preempt_pop(Seed, row_before_history))),
         ?assertEqual(ok, maps:get(outcome, Without), {seed, Seed, eta_run:summary(Without)}),
         %% Without the option, no run of the first 60 seeds finds the defect.

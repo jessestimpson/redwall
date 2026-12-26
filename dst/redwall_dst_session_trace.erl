@@ -44,7 +44,6 @@
 %% | An answer that a worker handles | `Receive(w, m, keep)' |
 %% | The start of a transaction of a leader | `JobStart(t)' |
 %% | A committed record with the term or with the key of a session | `JobCommit(t)', or `ZombieCommit(z)' for a transaction whose process the leader has stopped |
-%% | A committed record with a key in the key range of a session | `TxnBegin(c, s)' and `TxnCommit(c)' |
 %% | The result of a transaction that wrote nothing | `JobCommit(t)', placed after the last commit at or below the read version of the transaction, and `JobReturn(t)' |
 %% | The result of another transaction | `JobReturn(t)' |
 %% | The end of the process of a transaction without a result | `JobLose(t)' |
@@ -65,14 +64,14 @@
 %%   answer;</li>
 %% <li>the time that a leader records for an answer;</li>
 %% <li>the sessions that a transaction ends and opens;</li>
-%% <li>the term, the open sessions and the sessions with a key in the
-%%   database after each commit;</li>
+%% <li>the term and the open sessions in the database after each
+%%   commit;</li>
 %% <li>the sessions of a leader after a result, each with its time and its
 %%   worker.</li>
 %% </ul>
 %%
-%% TLC also checks the invariants `LeaseSafe', `KeysOfOpen' and
-%% `OneHolder' of the model in each state of the behaviour.
+%% TLC also checks the invariants `LeaseSafe', `OneHolder' and
+%% `ClosedSafe' of the model in each state of the behaviour.
 %%
 %% == Identifiers ==
 %%
@@ -90,11 +89,6 @@
 %%   state took its value. `ReadEnd(w, t)' is placed at the step in which
 %%   the worker handles the result. The model allows each term that the
 %%   coordinated state had since the start of the read.</li>
-%% <li>The trace does not have the read of a client. `TxnBegin' is placed
-%%   directly before `TxnCommit', at the commit of the client. The trace
-%%   therefore validates that the session is open at the commit, and not
-%%   that the commit of a client fails after a clear of the key of its
-%%   session.</li>
 %% <li>A commit is placed at the step after which the harness sees that
 %%   the record is committed. The step is the one in which the last
 %%   LogServer of the epoch stores the record, or the write of the
@@ -106,8 +100,6 @@
 %% <li>A message that is lost stays in flight in the model.</li>
 %% <li>The trace does not follow a run after a reset of the database. The
 %%   model has no reset.</li>
-%% <li>A clear of a key of a session by a client is not converted. No run
-%%   has such a clear.</li>
 %% </ul>
 -module(redwall_dst_session_trace).
 
@@ -169,17 +161,14 @@ remember(Tab, Logs) ->
         Logs
     ).
 
-%% The mutations of one transaction that change the term, the key of a
-%% session, or a key in the key range of a session.
+%% The mutations of one transaction that change the term or the key of a
+%% session.
 relevant(Mutations) ->
     lists:append([relevant_mutation(Mutation) || Mutation <- Mutations]).
 
 relevant_mutation({set, {'$redwall', session_term, 0}, Term}) -> [{term, Term}];
 relevant_mutation({set, {'$redwall', session, Id}, _Node}) -> [{open, Id}];
 relevant_mutation({clear, {'$redwall', session, Id}}) -> [{close, Id}];
-relevant_mutation({set, {'$redwall', session_key, [Id | _] = Key}, _Value}) -> [{key, Id, Key}];
-relevant_mutation({clear, {'$redwall', session_key, [Id | _] = Key}}) -> [{unkey, Id, Key}];
-relevant_mutation({clear_range, Begin = {'$redwall', session_key, _}, End}) -> [{clear_range, Begin, End}];
 relevant_mutation(_Other) -> [].
 
 %% Logs the kept records that are committed, in the order of their LSNs,
@@ -291,11 +280,9 @@ actions(Events, #{timeout_ms := Timeout, grace_ms := Grace}) ->
         %% process has stopped before a commit.
         jobs => #{},
         zombies => [],
-        %% The database: the term, the open sessions, and the keys in the
-        %% key range of each session.
+        %% The database: the term and the open sessions.
         db_term => 0,
         open => [],
-        keys => #{},
         %% The actions, the last one first.
         acts => []
     },
@@ -476,21 +463,9 @@ committed(LSN, Txn, S0) ->
     Opens = lists:sort([Id || {open, Id} <- Txn]),
     Closes = lists:usort([Id || {close, Id} <- Txn]),
     S = apply_txn(Txn, S0),
-    Chk = [{dbTerm, 0, 0, maps:get(db_term, S)}, {dbOpen, 0, 0, {set, [id(Id, S) || Id <- maps:get(open, S)]}}, {dbKeys, 0, 0, db_keys(S)}],
-    case {Terms, Opens, Closes} of
-        {[], [], []} ->
-            lists:foldl(
-                fun(Id, Acc) ->
-                    Begun = act(#{act => "TxnBegin", s => id(Id, Acc)}, Acc),
-                    act(#{act => "TxnCommit", lsn => LSN, chk => [{dbKeys, 0, 0, db_keys(S)}]}, Begun)
-                end,
-                S,
-                lists:usort([Id || {key, Id, _Key} <- Txn])
-            );
-        _ ->
-            Ends = [id(Id, S) || Id <- Closes],
-            leader_commit(LSN, Terms, Opens, lists:usort(Ends), Chk, S)
-    end.
+    Chk = [{dbTerm, 0, 0, maps:get(db_term, S)}, {dbOpen, 0, 0, {set, [id(Id, S) || Id <- maps:get(open, S)]}}],
+    Ends = [id(Id, S) || Id <- Closes],
+    leader_commit(LSN, Terms, Opens, lists:usort(Ends), Chk, S).
 
 %% The leader of a committed transaction: the term that the transaction
 %% wrote, or else the term of a session that it opened, or else the
@@ -527,19 +502,7 @@ mutation({term, Term}, S) ->
 mutation({open, Id}, S = #{open := Open}) ->
     S#{open := lists:usort([Id | Open])};
 mutation({close, Id}, S = #{open := Open}) ->
-    S#{open := Open -- [Id]};
-mutation({key, Id, Key}, S = #{keys := Keys}) ->
-    S#{keys := Keys#{Id => lists:usort([Key | maps:get(Id, Keys, [])])}};
-mutation({unkey, _Id, _Key}, _S) ->
-    throw({invalid, clear_of_a_client});
-mutation({clear_range, Begin, End}, S = #{keys := Keys}) ->
-    case {Begin, End} =:= redwall_session:range() of
-        true -> S#{keys := #{}};
-        false -> S#{keys := maps:filter(fun(Id, _Keys) -> redwall_session:range(Id) =/= {Begin, End} end, Keys)}
-    end.
-
-db_keys(S = #{keys := Keys}) ->
-    {set, [id(Id, S) || Id := [_ | _] <- Keys]}.
+    S#{open := Open -- [Id]}.
 
 %% A worker without a lease has the end 0 in the model.
 lease_end(undefined) -> 0;
@@ -595,7 +558,7 @@ write(Dir, {Constants, Actions}) ->
     Data = [
         "---- MODULE TraceData ----\n",
         "EXTENDS Naturals, Sequences\n",
-        io_lib:format("TraceWorkers == 1..~b~nTraceClients == {\"c\"}~nTraceClient == \"c\"~n", [Workers]),
+        io_lib:format("TraceWorkers == 1..~b~n", [Workers]),
         io_lib:format("TraceMaxTerm == ~b~nTraceMaxNumber == ~b~nTraceMaxClock == ~b~n", [MaxTerm, MaxNumber, MaxClock]),
         io_lib:format("TraceMaxRestarts == ~b~nTraceMaxRegs == ~b~nTraceMaxZombies == ~b~nTraceMaxCloses == ~b~n", [MaxRestarts, length(Actions) + 1, length(Actions) + 1, Workers]),
         io_lib:format("TraceTimeout == ~b~nTraceGrace == ~b~n", [Timeout, Grace]),
