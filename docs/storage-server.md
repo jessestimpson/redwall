@@ -74,8 +74,12 @@ can be on no LogServer. After a pop, the LogServers do not have the discarded
 records either. See [Pop](log-server.md#pop).
 
 **StorageServer that is behind.** A StorageServer that reads an epoch that has
-ended and applies no record in 10 intervals asks its peers. If a peer has a
-copy above its version, it removes its data and copies.
+ended and applies no record in 10 intervals asks its peers. It asks after 1
+interval if no LogServer of that epoch can send a record: each of them does not
+run, has failed to answer the last request, or has sent its last record. If a
+peer has a copy above its version, the StorageServer removes its data and
+copies. At every tenth interval it also sends its requests to the LogServers
+again, because no peer can have a later copy.
 
 **Reads of the coordinated state.** The StorageServer reads the coordinated
 state at every tenth interval and after a failed request to a LogServer of its

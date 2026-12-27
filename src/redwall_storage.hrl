@@ -68,6 +68,8 @@
     %% The LogServers of the epoch that have answered that they are
     %% stopped.
     stopped = [] :: [redwall_log:id()],
+    %% The LogServers of the epoch whose last request has failed.
+    failed = [] :: [redwall_log:id()],
     %% The reads that wait for a version: the caller, the query and the
     %% read version of each.
     waiting = [] :: [{gen_server:from(), redwall_storage:query(), redwall_storage:version()}],
@@ -120,10 +122,11 @@
     %% a reset of the database.
     generation :: non_neg_integer() | undefined,
     resets = 0 :: non_neg_integer(),
-    %% Whether the timer of `poll' runs, and the version at the last tenth
-    %% interval.
+    %% Whether the timer of `poll' runs, the version at the last tenth
+    %% interval, and the version at the last interval.
     polling = false :: boolean(),
     checked = -1 :: integer(),
+    polled = -1 :: integer(),
     %% The copies that other StorageServers read from this one: the
     %% version and the timer of each.
     pins = #{} :: #{reference() => {redwall_storage:version(), reference()}},

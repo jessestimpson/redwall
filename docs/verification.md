@@ -893,8 +893,53 @@ dst/sweep.sh -w WORKLOAD -s SEED
 The workloads `planted_no_check` and `planted_no_cleanup` have a planted defect,
 and run only by name. They show that the sweep and the report can fail.
 
+An Erlang node runs at most 5 seeds, and the order of the pids depends on the
+earlier runs of the node. A failure that a run of one seed does not repeat can
+occur again in a run of the 5 seeds of the node. The first of them is in the
+name of the log file of the run:
+
+```
+dst/sweep.sh -w WORKLOAD -s FIRST -n 5
+```
+
 GitHub disables the schedule of a public repository after 60 days without
 activity in the repository.
+
+#### Failures of 2026-12-27
+
+The first scheduled sweep had 6 failures in 82,786 runs.
+
+**`idle_convergence` in `etx_alone_idle`, 5 seeds.** A node that started on a
+cluster without commits was current after 8 to 10 seconds of the virtual clock.
+The bound is 5 seconds. After a recovery, a StorageServer that had not read the
+end of the ended epoch offered a copy at its Known Committed Version, which was
+below the end version of that epoch. The records between the two versions were
+on no LogServer that ran. The new StorageServer asked for a later copy only at
+the second tenth interval, after 5 to 10 seconds. It now asks at the next
+interval if no LogServer of the ended epoch can send a record. No data was lost.
+The 5 seeds pass with the change. The unit test `copy_without_logs` in
+`test/redwall_storage_tests.erl` fails without it.
+
+**An exception in `etx_full_restart`, seed 275279.** This was a defect of the
+harness. `node_state/1` of `etx_dst` did not handle the result of
+`etx_cluster:storage/1` on a node whose StorageServer has not started. The seed
+alone passed. The 5 seeds from 275275 on repeated the exception before the
+change and pass with it.
+
+A sweep of `etx_alone_idle` on the seeds from 400000 on had 2 failures in 1,451
+runs without the changes, one of each kind, and no failure in 1,500 runs with
+them.
+
+### StorageServer that did not send its requests again
+
+A StorageServer that read an ended epoch and applied no record in 10 intervals
+asked its peers at each tenth interval, and did not send its requests to the
+LogServers again. If the connection to the LogServers then ended, and no peer
+had a later copy, the StorageServer stayed behind after the nodes were connected
+again. A reading of the code found this on 2026-12-27. The StorageServer now
+sends the requests again at each tenth interval. The test
+`lost_connection_test_` in `test/redwall_nodes_tests.erl` repeats the case with
+two Erlang nodes, and fails without the change.
 
 ### Trace validation
 
