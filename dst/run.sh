@@ -2,7 +2,7 @@
 # Runs the suites with simulated runs. Each test runs in an Erlang node of
 # its own, and several nodes run at the same time.
 #
-# Usage: dst/run.sh [-j JOBS] [-s SUITE] [-q] [TEST...]
+# Usage: dst/run.sh [-j JOBS] [-s SUITE] [-q] [-p PART/PARTS] [TEST...]
 #
 #   -j JOBS   The number of nodes that run at the same time. The default is
 #             the number of processors minus 2, and at least 1.
@@ -18,6 +18,11 @@
 #   -q        The quick form of the suite `dst'. A test runs about 1 seed
 #             in 10, and does not assert the limits of its statistics. The
 #             script leaves out the tests with a planted defect.
+#   -p PART/PARTS
+#             Runs one part of the tests, for example 2/4. The script sorts
+#             the names of the tests, and test number I is in part
+#             (I - 1) modulo PARTS, plus 1. Each test is in exactly one
+#             part. The option cannot be used with TEST.
 #   TEST      The name of a test, for example faults_1_test_. The default
 #             is every test of the suite. If two modules of the suite have
 #             the test, the script runs both. MODULE:TEST names one of them.
@@ -33,11 +38,12 @@
 # that run. The script stops if the same suite runs already.
 #
 # The tests that took longest in the previous run start first. The times of
-# the previous run are in _build/SUITE-logs/times.
+# the previous run are in _build/SUITE-logs/times. A run with TEST or with -p
+# does not change that file.
 #
 # After the tests of the suites `dst' and `etx', the script prints the sums of the
 # statistics of the shards of the runs without faults and of the runs with
-# faults.
+# faults. With -p, the sums are the sums of the tests of the part.
 set -e
 cd "$(dirname "$0")/.."
 
@@ -82,15 +88,24 @@ jobs=$(($( (getconf _NPROCESSORS_ONLN || echo 3) 2>/dev/null) - 2))
 [ "$jobs" -ge 1 ] || jobs=1
 suite=dst
 quick=
-while getopts j:s:q option; do
+part=
+while getopts j:s:qp: option; do
     case $option in
     j) jobs=$OPTARG ;;
     s) suite=$OPTARG ;;
     q) quick=1 ;;
+    p) part=$OPTARG ;;
     *) usage ;;
     esac
 done
 shift $((OPTIND - 1))
+if [ -n "$part" ]; then
+    [ $# -eq 0 ] || usage
+    printf '%s\n' "$part" | grep -Eqx '[1-9][0-9]*/[1-9][0-9]*' || usage
+    parts=${part#*/}
+    part=${part%/*}
+    [ "$part" -le "$parts" ] || usage
+fi
 case $suite in
 dst) modules=redwall_dst_tests ;;
 porcupine) modules=redwall_dst_porcupine_tests ;;
@@ -180,6 +195,13 @@ elif [ -n "$quick" ]; then
 else
     tests=$all
 fi
+if [ -n "$part" ]; then
+    tests=$(printf '%s\n' "$tests" | LC_ALL=C sort | awk -v part="$part" -v parts="$parts" '(NR - 1) % parts == part - 1')
+    if [ -z "$tests" ]; then
+        echo "Part $part of $parts has no test." >&2
+        exit 2
+    fi
+fi
 
 # The tests with a time from the previous run come first, longest first. A
 # test without a time comes before them.
@@ -194,7 +216,7 @@ echo "$count tests, $jobs at the same time, output in $logs"
 start=$(date +%s)
 result=0
 printf '%s\n' "$ordered" | xargs -P "$jobs" -n 1 "$0" --one "$logs" || result=1
-if [ $# -eq 0 ]; then
+if [ $# -eq 0 ] && [ -z "$part" ]; then
     mv "$logs/times.new" "$logs/times"
 fi
 seconds=$(($(date +%s) - start))

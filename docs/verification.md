@@ -1040,6 +1040,12 @@ seeds. `dst/run.sh` prints the sums of the statistics of these tests.
 tests a copy of the compiled code, so several suites can run at the same
 time, and the source can change while they run.
 
+`dst/run.sh -p 2/4` runs the second of 4 parts of a suite. The script sorts
+the names of the tests and gives them to the parts in turn, so each test is in
+exactly one part. GitHub Actions runs the simulation in 4 parts, with one
+runner for each part. Each part prints the sums of the statistics of its own
+tests.
+
 | Command | Suite |
 |---|---|
 | `make quick` | About 1 seed in 10 of each simulation test without a planted defect. The tests assert the invariants, and not the limits of the statistics. The command does not find a defect that needs one of the other seeds |

@@ -137,9 +137,15 @@ jobs:
             _build/etx-logs/*.log
 
   simulation:
-    name: Deterministic simulation
+    name: Deterministic simulation (part ${{ matrix.part }})
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
+    # Each runner runs one part of the tests. The number of parts is the
+    # length of the list. A failure in one part does not stop the others.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
 
@@ -151,13 +157,13 @@ jobs:
       # Each test runs in an Erlang node of its own with one scheduler
       # thread. The job runs one node for each processor of the runner.
       - name: Simulation suite
-        run: dst/run.sh -j "$(nproc)"
+        run: dst/run.sh -j "$(nproc)" -p "${{ matrix.part }}/${{ strategy.job-total }}"
 
       - name: Upload the output of the tests
         if: ${{ failure() }}
         uses: actions/upload-artifact@v4
         with:
-          name: dst-logs
+          name: dst-logs-${{ matrix.part }}
           path: |
             _build/dst-logs/*.log
             _build/dst-logs/times*
