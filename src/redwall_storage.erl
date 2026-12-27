@@ -269,11 +269,28 @@
 %%
 %% A StorageServer that reads the log can also need a copy later. It reads
 %% an epoch that has ended, and the LogServers with the records that it
-%% needs do not run, or it is cut off from them. At every tenth interval,
-%% a StorageServer with peers that reads an ended epoch and has applied no
-%% record since the tenth interval before asks its peers. If a peer has a
-%% copy above its version, it removes its data and copies. A read of its
-%% old data is then answered with `transaction_too_old'.
+%% needs do not run, or it is cut off from them. A StorageServer with peers
+%% that reads an ended epoch asks its peers in two cases:
+%%
+%% <ul>
+%% <li>At an interval of `poll_ms', if it has applied no record since the
+%%   interval before, and no LogServer of the epoch can send a record: each
+%%   of them does not run, has failed to answer the last request, or has
+%%   sent its last record.</li>
+%% <li>At every tenth interval, if it has applied no record since the tenth
+%%   interval before.</li>
+%% </ul>
+%%
+%% If a peer has a copy above its version, the StorageServer removes its
+%% data and copies. A read of its old data is then answered with
+%% `transaction_too_old'.
+%%
+%% The first case occurs after a recovery. A peer that has not read the end
+%% of the ended epoch offers a copy at its Known Committed Version, which
+%% can be below the end version of that epoch. The records between the two
+%% versions are on no LogServer if the LogServers of that epoch have
+%% stopped. The peer reads the next epoch shortly after that, and then
+%% offers a later copy.
 %%
 %% A StorageServer that copies does not answer a read, and answers
 %% `not_ready' to the start of a copy. The peer ends a copy without a
@@ -1089,6 +1106,7 @@ finish_copy(Rows, State = #state{copy = #{peer := Peer, ref := Ref, version := V
         oldest = Version,
         kcv = Version,
         checked = -1,
+        polled = -1,
         waiting = Waiting
     },
     {noreply, answer_waiting(start_polling(Copied))}.
@@ -1274,8 +1292,9 @@ refresh_at_poll(State = #state{ticks = Ticks}) ->
 %% again: the worker of the node can have started after this StorageServer.
 %%
 %% A stalled StorageServer asks its peers for a copy. Its epoch has ended,
-%% and it has applied no record in 10 intervals. The records that it needs
-%% can be on no LogServer.
+%% and it has applied no record in 10 intervals, or in 1 interval if no
+%% LogServer of the epoch can send a record. The records that it needs can
+%% be on no LogServer.
 tail_at_poll(State = #state{ticks = Ticks, version = Version}) when
     Ticks rem ?RESEND_TICKS =:= 0
 ->
@@ -1286,14 +1305,29 @@ tail_at_poll(State = #state{ticks = Ticks, version = Version}) when
         false ->
             {noreply, schedule_refresh((tail_all(State))#state{checked = Version})}
     end;
-tail_at_poll(State) ->
-    {noreply, schedule_refresh(tail_new(State))}.
+tail_at_poll(State = #state{version = Version, polled = Polled}) ->
+    Polling = State#state{polled = Version},
+    case Version =:= Polled andalso reads_ended_epoch(State) andalso has_no_log(State) of
+        true ->
+            {noreply, Polling#state{copy = reprobe}, {continue, copy}};
+        false ->
+            {noreply, schedule_refresh(tail_new(Polling))}
+    end.
 
-%% Whether the StorageServer has peers, reads an epoch that has ended, and
-%% has the version of the last tenth interval.
-is_stalled(#state{peers = Peers, system = System, version = Version, checked = Checked}) ->
-    Peers =/= [] andalso is_map(System) andalso is_map_key(end_version, System) andalso
-        Version =:= Checked.
+%% Whether the StorageServer has the version of the last tenth interval,
+%% and reads an epoch that has ended.
+is_stalled(State = #state{version = Version, checked = Checked}) ->
+    Version =:= Checked andalso reads_ended_epoch(State).
+
+%% Whether the StorageServer has peers, and reads an epoch that has ended.
+reads_ended_epoch(#state{peers = Peers, system = System}) ->
+    Peers =/= [] andalso is_map(System) andalso is_map_key(end_version, System).
+
+%% Whether no LogServer of the epoch can send a record: each of them does
+%% not run, has failed to answer the last request, or has sent its last
+%% record.
+has_no_log(#state{system = #{logs := Logs}, stopped = Stopped, failed = Failed}) ->
+    lists:all(fun(Log) -> redwall_log:ref(Log) =:= undefined end, (Logs -- Stopped) -- Failed).
 
 %% Sends a request to every LogServer of the epoch that runs and has
 %% received no request.
@@ -1321,14 +1355,23 @@ log_answer(Message, State = #state{requests = Requests}) ->
             {noreply, schedule_refresh(advance_oldest(received(Label, Records, Stopped, State1)))};
         {{reply, {popped, Popped}}, Label, Rest} ->
             popped(Label, Popped, State#state{requests = Rest});
-        {{error, _Reason}, {Epoch, _Log, _Number}, Rest} when
+        {{error, _Reason}, Label = {Epoch, _Log, _Number}, Rest} when
             Epoch =:= map_get(epoch, State#state.system)
         ->
-            {noreply, schedule_refresh(refresh(State#state{requests = Rest}))};
+            Failed = request_failed(Label, State#state{requests = Rest}),
+            {noreply, schedule_refresh(refresh(Failed))};
         {_ErrorOrOtherReply, _Label, Rest} ->
             {noreply, State#state{requests = Rest}};
         _NoRequestOrNoReply ->
             {noreply, State}
+    end.
+
+%% Records that the last request to a LogServer has failed. The next request
+%% to the LogServer removes it from the list (`tail/2').
+request_failed(Label = {_Epoch, Log, _Number}, State = #state{failed = Failed}) ->
+    case is_last_request(Label, State) of
+        true -> State#state{failed = lists:usort([Log | Failed])};
+        false -> State
     end.
 
 %% The answer of the LogServer `Log' of `Epoch' to the request `Number'.
@@ -1568,6 +1611,7 @@ remove_data_after_reset(Generation, State = #state{published = Published}) ->
         oldest = 0,
         kcv = 0,
         checked = -1,
+        polled = -1,
         systems = [],
         waiting = []
     }.
@@ -1629,7 +1673,12 @@ kcv_at_epoch_end(_End, #state{committed_at_epoch_end = false, kcv = KCV}) ->
 %% Starts to read the log system `System'.
 start_epoch(System, State) ->
     tail_all(State#state{
-        system = System, buffer = gb_trees:empty(), sent = #{}, cursors = #{}, stopped = []
+        system = System,
+        buffer = gb_trees:empty(),
+        sent = #{},
+        cursors = #{},
+        stopped = [],
+        failed = []
     }).
 
 %% Removes every write above `End'. A removed write can be the reason that
@@ -1665,7 +1714,8 @@ tail(Log, State = #state{system = #{epoch := Epoch}, version = Version}) ->
             Label = {Epoch, Log, Number},
             State#state{
                 requests = gen_server:send_request(Pid, {tail, After}, Label, Requests),
-                sent = Sent#{Log => Number}
+                sent = Sent#{Log => Number},
+                failed = lists:delete(Log, State#state.failed)
             }
     end.
 
@@ -1776,7 +1826,8 @@ without_log_system(State) ->
         requests = gen_server:reqids_new(),
         sent = #{},
         cursors = #{},
-        stopped = []
+        stopped = [],
+        failed = []
     }.
 
 %% Starts the timer of `poll', if it does not run.

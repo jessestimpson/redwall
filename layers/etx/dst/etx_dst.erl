@@ -865,6 +865,9 @@ record_stats(Tab) ->
 %% The state of the processes of etx on a node, for the detail of a
 %% violation: the information of the worker about the database, and the
 %% version of the StorageServer. The read sends no message.
+%%
+%% While the StorageServer of the node has not started,
+%% `etx_cluster:storage/1' returns the StorageServers of the other nodes.
 node_state(Node) ->
     eta_net:with_node(Node, fun() ->
         Storage =
@@ -874,6 +877,8 @@ node_state(Node) ->
                         #{version := Version} -> {Pid, Version};
                         Other -> {Pid, Other}
                     end;
+                Others when is_list(Others) ->
+                    {not_started, Others};
                 undefined ->
                     none
             catch
