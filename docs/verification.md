@@ -930,6 +930,17 @@ A sweep of `etx_alone_idle` on the seeds from 400000 on had 2 failures in 1,451
 runs without the changes, one of each kind, and no failure in 1,500 runs with
 them.
 
+### StorageServer that did not send its requests again
+
+A StorageServer that read an ended epoch and applied no record in 10 intervals
+asked its peers at each tenth interval, and did not send its requests to the
+LogServers again. If the connection to the LogServers then ended, and no peer
+had a later copy, the StorageServer stayed behind after the nodes were connected
+again. A reading of the code found this on 2026-12-27. The StorageServer now
+sends the requests again at each tenth interval. The test
+`lost_connection_test_` in `test/redwall_nodes_tests.erl` repeats the case with
+two Erlang nodes, and fails without the change.
+
 ### Trace validation
 
 `make trace` checks with TLC that each of 220 simulation runs is a

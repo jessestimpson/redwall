@@ -69,6 +69,47 @@ two_nodes() ->
         _ = net_kernel:stop()
     end.
 
+%% A StorageServer on the second node reads an epoch that has ended, and
+%% no peer has a later copy. The connection to the node of the LogServers
+%% ends after more than two tenth intervals without an answer, so every
+%% request fails. The StorageServer sends the requests again after the
+%% nodes are connected again.
+lost_connection_test_() ->
+    {timeout, 60, fun lost_connection/0}.
+
+lost_connection() ->
+    ok = distribute(),
+    {ok, _} = application:ensure_all_started(redwall),
+    {ok, CState} = redwall_cstate_local:start(#{}),
+    Servers = {local, CState},
+    Options = #{coordinators => Servers, logs => 3, replication => 2, lock_timeout_ms => 200, versions_per_second => 0},
+    {ok, Ended} = redwall_epoch:start(Options),
+    {ok, 2} = redwall_epoch:commit(Ended, #{writes => [{x, 1}]}),
+    Logs = log_pids(Servers),
+    {ok, Proxy} = redwall_epoch:start(Options),
+    {ok, Version} = redwall_epoch:read_version(Proxy),
+    Args = ["-setcookie", atom_to_list(erlang:get_cookie()), "-kernel", "logger_level", "none", "-pa" | [Path || Path <- code:get_path(), filelib:is_dir(Path)]],
+    {ok, Peer, Node} = peer:start_link(#{name => peer:random_name(), connection => standard_io, args => Args}),
+    true = net_kernel:connect_node(Node),
+    try
+        {ok, _} = peer:call(Peer, application, ensure_all_started, [redwall]),
+        %% The LogServers of the ended epoch do not answer.
+        [ok = sys:suspend(Log) || Log <- Logs],
+        {ok, Storage} = peer:call(Peer, redwall_storage, start, [#{coordinators => Servers, poll_ms => 5, peers => fun() -> [] end}]),
+        ok = timer:sleep(500),
+        ?assertMatch(#{version := 0, epoch := 1}, redwall_storage:info(Storage)),
+        true = erlang:disconnect_node(Node),
+        [ok = sys:resume(Log) || Log <- Logs],
+        true = net_kernel:connect_node(Node),
+        ok = await(fun() -> maps:get(version, redwall_storage:info(Storage)) =:= Version end, 300),
+        ?assertEqual({ok, 1}, redwall_storage:read(Storage, x, Version))
+    after
+        catch peer:stop(Peer),
+        ok = application:stop(redwall),
+        ok = redwall_cstate_local:stop(CState),
+        _ = net_kernel:stop()
+    end.
+
 %% The node of the test has the process of the coordinated state, a worker of the class
 %% `stateless' and a candidate for the ClusterController. The second node
 %% has a worker of the class `log' and a second candidate.

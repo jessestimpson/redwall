@@ -1295,13 +1295,17 @@ refresh_at_poll(State = #state{ticks = Ticks}) ->
 %% and it has applied no record in 10 intervals, or in 1 interval if no
 %% LogServer of the epoch can send a record. The records that it needs can
 %% be on no LogServer.
+%%
+%% At every tenth interval, a stalled StorageServer also sends every request
+%% again. No peer can have a later copy, and a LogServer that was cut off can
+%% then answer. A copy removes the answers to these requests.
 tail_at_poll(State = #state{ticks = Ticks, version = Version}) when
     Ticks rem ?RESEND_TICKS =:= 0
 ->
     ok = register_with_worker(State),
     case is_stalled(State) of
         true ->
-            {noreply, State#state{copy = reprobe}, {continue, copy}};
+            {noreply, (tail_all(State))#state{copy = reprobe}, {continue, copy}};
         false ->
             {noreply, schedule_refresh((tail_all(State))#state{checked = Version})}
     end;
