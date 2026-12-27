@@ -177,7 +177,7 @@ behaviour assumed.
 |---|---|---|---|
 | Erlang/OTP: the emulator, `kernel` and `stdlib`, with ETS | 28.3 in GitHub Actions | Processes, distribution, ETS tables and timers | A message between two processes is not altered. An ETS table returns the objects that were written to it. |
 | [eta](https://github.com/jessestimpson/eta) | The commit that the `dst` profile of `rebar.config` fixes. | `SIM` | A run is determined by its seed. The simulated network, clock and disk produce only faults that a real system can produce. One difference is known: eta answers a call to a node that the simulation killed with `noproc`, and real distribution answers with `{nodedown, Node}`. See "Not verified". |
-| [epgsql](https://github.com/epgsql/epgsql), version 4.8, and PostgreSQL | Only the application `redwall_postgres` depends on epgsql. | Example-based tests only. No entry relies on it. | epgsql returns the result of a statement. PostgreSQL performs each `INSERT` and `UPDATE` atomically, does not lose a commit that it has acknowledged, and has at most one server that accepts writes. |
+| [epgsql](https://github.com/epgsql/epgsql), version 4.8, and PostgreSQL | Only the application `redwall_postgres` depends on epgsql. | Example-based tests only. No entry relies on it. | epgsql returns the result of a statement, and the warnings of the statement before its result. PostgreSQL performs each `INSERT` and `UPDATE` atomically, does not lose a commit that it has acknowledged, and has at most one server that accepts writes. With synchronous replication, a commit that PostgreSQL acknowledges without a warning is on the synchronous standby server, with every earlier commit. |
 | [erlfdb](https://github.com/foundationdb-beam/erlfdb), version 1.2, and FoundationDB | Only the application `redwall_erlfdb` depends on erlfdb. | Example-based tests only. No entry relies on it. | The transactions of FoundationDB have strict serializability, and FoundationDB does not lose a commit that it has acknowledged. |
 | [ra](https://github.com/rabbitmq/ra) | The version in `coordinators/redwall_ra/rebar.config`. Only the application `redwall_ra` depends on ra. | Example-based tests only. No entry relies on it. | A command that ra has acknowledged is not lost, and a consistent query is linearizable. |
 | TLC | The jar in `formal/vendor` | `TLC` | TLC visits every reachable state of a model and reports every violation, except for a state that a fingerprint collision hides. |
@@ -479,9 +479,9 @@ this file is also not verified. [docs/verification.md](docs/verification.md),
   ([docs/cluster.md](docs/cluster.md), "Loss of every node").
 - **A backend of the coordinated state other than `redwall_peace`.** Only
   example-based tests cover `redwall_ra`, `redwall_postgres` and
-  `redwall_erlfdb`. No check covers a failover of PostgreSQL, a FoundationDB
-  cluster of several processes, or a partition between redwall and one of
-  these systems. A backend that does not provide the register of `A1` can
+  `redwall_erlfdb`. No check covers a failover of PostgreSQL while a cluster
+  of redwall runs, a FoundationDB cluster of several processes, or a
+  partition between redwall and one of these systems. A backend that does not provide the register of `A1` can
   lose acknowledged transactions.
 - **Real nodes under faults.** redwall has no Jepsen test. Example-based
   tests stop one Erlang node of a cluster on one computer. No test cuts a

@@ -427,20 +427,39 @@ Use the same branch, tag or commit in both entries. On each node:
 ```
 
 **Configuration.** The argument of `coordinators/1` is the name of the
-cluster in the table. Two clusters with one name in one database are the same
+cluster in the table. Two clusters with one name in one table are the same
 cluster. The key `coordinator` has the options of the connection: `host`,
 `username` and `database`, and optionally `port`, `password`, `ssl`,
 `ssl_opts` and `tcp_opts`, as in `epgsql:connect/1`. redwall does not send the
 options to another node. A report of a crash can have the configuration of a
 cluster, so give the password as a function.
 
-**Table.** The application creates the table. A role without that privilege
-needs a table that exists. See
+**Table.** The table is in the schema `public`.
+`redwall_postgres:coordinators(<<"main">>, #{schema => <<"redwall">>})` gives
+another schema, which must exist and be equal on every node. The setting
+`search_path` of a role has no effect. In earlier versions, `search_path`
+selected the schema. If an existing table is in another schema, give that
+schema before the change of the version: a cluster that does not find its row
+starts with an empty coordinated state. The application creates the table. A
+role without that privilege needs a table that exists. See
 [redwall_postgres](../coordinators/redwall_postgres/src/redwall_postgres.erl).
 
 **Stop of PostgreSQL.** A cluster can start while PostgreSQL does not run. It
 has no epoch until PostgreSQL runs. Commits continue while PostgreSQL does not
 run. A recovery and an election wait for PostgreSQL.
+
+**Synchronous replication.** If `synchronous_standby_names` is not empty, each
+read and each change of the coordinated state waits for the standby server. A
+read therefore never returns a change that a failover can lose. A primary
+server that a failover has replaced gives `{error, timeout}`. While no
+synchronous standby server runs, a recovery and an election wait, as after a
+stop of PostgreSQL. On one computer, a read took 0.16 ms with the wait and
+0.05 ms without it.
+
+**Settings.** The connection uses the isolation level `read committed`, and
+raises `synchronous_commit` to `on`. The defaults of the server, the database
+and the role have no effect on them. A server with `fsync` off gives
+`{error, fsync_off}`.
 
 Requirements for PostgreSQL:
 
@@ -448,8 +467,14 @@ Requirements for PostgreSQL:
   `{error, not_primary}`.
 - PostgreSQL does not lose a commit that it has acknowledged. A failover
   to an asynchronous standby can lose a commit, and two epochs can then
-  have one number. Use synchronous replication with a failover.
-- At most one server accepts writes at a time.
+  have one number. Use synchronous replication with a failover, and promote
+  only a synchronous standby server.
+- At most one server accepts writes at a time. Without
+  `synchronous_standby_names`, for example with replication of the disk, stop
+  the earlier primary server before a failover. Its reads would return an old
+  state.
+- The nodes connect directly, or through a connection pool that gives a
+  session to one client. The application changes settings of the session.
 - Only trusted roles write the table, because each node decodes the state
   with `binary_to_term/1`.
 
