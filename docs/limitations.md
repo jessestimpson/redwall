@@ -242,7 +242,7 @@ This needs peace at commit `2cdddf0` or later.
 
 | Backend | Limitation | Section of [cluster.md](cluster.md) |
 |---|---|---|
-| `redwall_postgres` | Needs a PostgreSQL server that does not lose an acknowledged commit. Has one connection for each cluster on a node | "Coordinated state in PostgreSQL" |
+| `redwall_postgres` | Needs a PostgreSQL server that does not lose an acknowledged commit. With synchronous replication, recoveries and elections wait while no synchronous standby server runs. Has one connection for each cluster on a node | "Coordinated state in PostgreSQL" |
 | `redwall_erlfdb` | Keeps the coordinated state in one value, which has at most 100,000 bytes | "Coordinated state in FoundationDB" |
 | `redwall_ra` | Has no function that changes its coordinators. Its machine has one version | "Coordinated state in ra" |
 

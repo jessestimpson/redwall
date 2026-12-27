@@ -18,12 +18,16 @@ postgres_test_() ->
                 {first_use, fun first_use/1},
                 {values, fun values/1},
                 {race, fun race/1},
+                {isolation, fun isolation/1},
+                {schema, fun schema/1},
                 {options, fun options/1},
                 {errors, fun errors/1},
                 {blocked_statement, fun blocked_statement/1},
                 {silent_server, fun silent_server/1},
                 {crash, fun crash/1},
+                {fsync, fun fsync/1},
                 {standby, fun standby/1},
+                {failover, fun failover/1},
                 {one_node, fun one_node/1},
                 {new_node_name, fun new_node_name/1},
                 {three_nodes, fun three_nodes/1}
@@ -108,6 +112,54 @@ lock_loop(C, Tries, Seen, Won) ->
         {ok, Epoch, _State} -> lock_loop(C, Tries - 1, Epoch, [Epoch | Won]);
         {error, {count, Actual}} -> lock_loop(C, Tries - 1, Actual, Won)
     end.
+
+%% As `race', with roles that have another default isolation level. No lock
+%% returns the error `serialization_failure'.
+isolation(Pg) ->
+    lists:foreach(
+        fun({Role, Level}) ->
+            with_connections(Pg, 1, fun([C]) ->
+                {ok, _, _} = sql(C, ["CREATE ROLE ", Role, " SUPERUSER LOGIN PASSWORD '", ?PASSWORD, "'"]),
+                {ok, _, _} = sql(C, ["ALTER ROLE ", Role, " SET default_transaction_isolation = '", Level, "'"])
+            end),
+            with_connections(Pg#{username := Role}, 8, fun(Connections) ->
+                Name = list_to_binary(Role),
+                Won = lists:append(parallel([fun() -> lock_loop(servers(C, Name), 50, 0, []) end || C <- Connections])),
+                {ok, #{count := Count}} = redwall_cstate:read(servers(hd(Connections), Name)),
+                ?assertEqual(lists:seq(1, Count), lists:sort(Won))
+            end)
+        end,
+        [{"repeatable_read", "repeatable read"}, {"serializable", "serializable"}]
+    ).
+
+%% Two roles, each with a schema of its own name, use one table. A cluster
+%% with the option `schema' uses a table of that schema.
+schema(Pg) ->
+    with_connections(Pg, 1, fun([C]) ->
+        [
+            begin
+                {ok, _, _} = sql(C, ["CREATE ROLE ", Role, " SUPERUSER LOGIN PASSWORD '", ?PASSWORD, "'"]),
+                {ok, _, _} = sql(C, ["CREATE SCHEMA ", Role])
+            end
+         || Role <- ["node_a", "node_b"]
+        ],
+        {ok, _, _} = sql(C, "CREATE SCHEMA \"a \"\"quoted\"\" name\"")
+    end),
+    with_connections(Pg#{username := "node_a", database := "template1"}, 1, fun([A]) ->
+        with_connections(Pg#{username := "node_b", database := "template1"}, 1, fun([B]) ->
+            {ok, _, _} = sql(A, "DROP TABLE IF EXISTS public.redwall_coordinated_state"),
+            {ok, _, _} = sql(A, "CREATE SCHEMA node_a"),
+            ?assertMatch({ok, 1, _}, redwall_cstate:lock(servers(A, <<"schema">>), 0, a)),
+            ?assertEqual({error, {count, 1}}, redwall_cstate:lock(servers(B, <<"schema">>), 0, b))
+        end)
+    end),
+    with_connections(Pg, 1, fun([C]) ->
+        {backend, redwall_postgres, Key} = redwall_postgres:coordinators(<<"schema">>, #{schema => <<"a \"quoted\" name">>}),
+        ?assertMatch({ok, 1, _}, redwall_cstate:lock(servers(C, Key), 0, a)),
+        ?assertMatch({ok, #{count := 1}}, redwall_cstate:read(servers(C, Key))),
+        ?assertMatch({ok, #{count := 0}}, redwall_cstate:read(servers(C, <<"schema">>))),
+        ?assertMatch({error, {postgres, invalid_schema_name, _}}, redwall_cstate:read(servers(C, {<<"missing">>, <<"schema">>})))
+    end).
 
 %% ---------------------------------------------------------------------------
 %% Errors of the connection
@@ -199,12 +251,126 @@ crash(Pg) ->
         ?assertMatch({ok, 2, _}, redwall_cstate:lock(C, 1, b))
     end).
 
+%% A server with `fsync' off can lose an acknowledged commit.
+fsync(Pg) ->
+    with_connections(Pg, 1, fun([Connection]) ->
+        C = servers(Connection, <<"fsync">>),
+        Set = fun(Sql) ->
+            {ok, _, _} = sql(Connection, Sql),
+            {ok, _, _} = sql(Connection, "SELECT pg_reload_conf()")
+        end,
+        Set("ALTER SYSTEM SET fsync = off"),
+        try
+            ok = await(fun() -> redwall_cstate:read(C) =:= {error, fsync_off} end, 100),
+            ?assertEqual({error, fsync_off}, redwall_cstate:lock(C, 0, a))
+        after
+            Set("ALTER SYSTEM RESET fsync")
+        end,
+        ok = await(fun() -> redwall_cstate:read(C) =:= {ok, redwall_cstate:initial()} end, 100)
+    end).
+
 standby(Pg = #{standby_port := Port}) ->
     with_connections(Pg#{port := Port}, 1, fun([Connection]) ->
         C = servers(Connection, <<"standby">>),
         ?assertEqual({error, not_primary}, redwall_cstate:read(C)),
         ?assertEqual({error, not_primary}, redwall_cstate:lock(C, 0, a))
     end).
+
+%% A primary server with a synchronous standby server. The wait of a proposal
+%% for the standby server ends early in three ways: a cancel, the end of the
+%% server process, and a crash of the primary server. The primary server then
+%% has a change that the standby server does not have. No read and no
+%% proposal returns that change until the standby server has it. After a
+%% failover, the new primary server has every state that redwall got, and the
+%% earlier primary server returns no state.
+failover(Pg0) ->
+    Pg = Pg0#{port := free_port(), standby_port := free_port()},
+    ok = start_pair(Pg, sync_primary, sync_standby),
+    try
+        %% The setting `client_min_messages' of a server can hide a warning.
+        Settings = "synchronous_standby_names = '*'\nclient_min_messages = error\n",
+        ok = file:write_file(filename:join(data_dir(Pg, sync_primary), "postgresql.conf"), Settings, [append]),
+        ok = pg_ctl(Pg, sync_primary, "reload"),
+        with_connections(Pg, 3, fun(Connections = [Connection, _, Admin]) ->
+            C = servers(Connection, <<"failover">>),
+            ok = await_synchronous(Admin),
+            {ok, 1, _} = redwall_cstate:lock(C, 0, {owner, 0}),
+
+            Canceled = interrupted_lock(Pg, Connections, 1, fun(Backend) -> {ok, _, _} = sql(Admin, ["SELECT pg_cancel_backend(", Backend, ")"]) end),
+            ?assertEqual({error, not_replicated}, Canceled),
+            ok = pg_ctl(Pg, sync_standby, "start"),
+            ok = await_synchronous(Admin),
+            ?assertMatch({ok, #{count := 2}}, redwall_cstate:read(C)),
+            ?assertMatch({ok, 2, _}, redwall_cstate:lock(C, 1, {owner, 1})),
+
+            Terminated = interrupted_lock(Pg, Connections, 2, fun(Backend) -> {ok, _, _} = sql(Admin, ["SELECT pg_terminate_backend(", Backend, ")"]) end),
+            ?assertMatch({error, _}, Terminated),
+            ok = pg_ctl(Pg, sync_standby, "start"),
+            ok = await_synchronous(Admin),
+            ?assertMatch({ok, 3, _}, redwall_cstate:lock(C, 2, {owner, 2})),
+
+            Crashed = interrupted_lock(Pg, Connections, 3, fun(_Backend) ->
+                ok = pg_ctl(Pg, sync_primary, "stop -m immediate"),
+                ok = pg_ctl(Pg, sync_primary, "start")
+            end),
+            ?assertMatch({error, _}, Crashed),
+
+            %% The standby server starts without a connection to the primary
+            %% server, and becomes the primary server.
+            ok = file:write_file(filename:join(data_dir(Pg, sync_standby), "postgresql.auto.conf"), "primary_conninfo = ''\n", [append]),
+            ok = pg_ctl(Pg, sync_standby, "start"),
+            ok = pg_ctl(Pg, sync_standby, "promote"),
+            with_connections(Pg#{port := maps:get(standby_port, Pg)}, 1, fun([New]) ->
+                N = servers(New, <<"failover">>),
+                ?assertMatch({ok, #{count := 3, owner := {owner, 2}}}, redwall_cstate:read(N)),
+                ?assertMatch({ok, 4, _}, redwall_cstate:lock(N, 3, new))
+            end),
+            ?assertEqual({error, timeout}, redwall_cstate:read(C, 500))
+        end)
+    after
+        _ = pg_ctl(Pg, sync_standby, "stop -m immediate"),
+        _ = pg_ctl(Pg, sync_primary, "stop -m immediate")
+    end.
+
+%% Locks the coordinated state from the count `Count'. The standby server
+%% stops between the read and the `UPDATE' of the proposal, and `Interrupt'
+%% ends the wait of the `UPDATE'. Returns the result of the lock. The standby
+%% server is stopped at the end.
+interrupted_lock(Pg, [Connection, Other, Admin], Count, Interrupt) ->
+    C = servers(Connection, <<"failover">>),
+    Lock = fun(Servers, Timeout) -> redwall_cstate:lock(Servers, Count, {owner, Count}, Timeout) end,
+    {ok, _, _} = sql(Admin, "BEGIN"),
+    {ok, _, [_]} = sql(Admin, "SELECT 1 FROM redwall_coordinated_state WHERE cluster = 'failover' FOR UPDATE"),
+    {_Pid, Monitor} = spawn_monitor(fun() -> exit({result, Lock(servers(Other, <<"failover">>), infinity)}) end),
+    %% In a transaction, `pg_stat_activity' does not change after its first read.
+    ok = await(fun() -> length(backends(Connection, "wait_event_type = 'Lock'")) =:= 1 end, 200),
+    ok = pg_ctl(Pg, sync_standby, "stop -m fast"),
+    {ok, _, _} = sql(Admin, "ROLLBACK"),
+    ok = await(fun() -> length(backends(Admin, "wait_event = 'SyncRep'")) =:= 1 end, 200),
+    [Backend] = backends(Admin, "wait_event = 'SyncRep'"),
+    _ = Interrupt(integer_to_list(Backend)),
+    Result =
+        receive
+            {'DOWN', Monitor, process, _, {result, Answer}} -> Answer
+        after 10000 -> error(no_result)
+        end,
+    %% The connection to a server that has started again fails once.
+    _ = sql(Admin, "SELECT 1"),
+    _ = redwall_cstate:read(C, 500),
+    {ok, _, [{Stored}]} = sql(Admin, "SELECT state FROM redwall_coordinated_state WHERE cluster = 'failover'"),
+    ?assertMatch(#{count := Locked} when Locked =:= Count + 1, binary_to_term(Stored)),
+    [?assertEqual({error, timeout}, redwall_cstate:read(C, 200)) || _ <- lists:seq(1, 5)],
+    ?assertEqual({error, timeout}, Lock(C, 200)),
+    %% The calls that ended at their time limit leave no server process.
+    ok = await(fun() -> backends(Admin, "wait_event = 'SyncRep'") =:= [] end, 200),
+    Result.
+
+backends(Connection, Condition) ->
+    {ok, _, Rows} = sql(Connection, ["SELECT pid FROM pg_stat_activity WHERE application_name = 'redwall' AND ", Condition]),
+    [Pid || {Pid} <- Rows].
+
+await_synchronous(Connection) ->
+    await(fun() -> [{<<"sync">>}] =:= element(3, sql(Connection, "SELECT sync_state FROM pg_stat_replication")) end, 200).
 
 %% ---------------------------------------------------------------------------
 %% Clusters of redwall
@@ -365,9 +531,14 @@ setup() ->
     PasswordFile = filename:join(Dir, "password"),
     ok = file:write_file(PasswordFile, ?PASSWORD),
     Pg = #{bin => Bin, dir => Dir, port => free_port(), standby_port => free_port(), username => ?USER_NAME, password => ?PASSWORD, database => "postgres"},
-    #{port := Port, standby_port := StandbyPort} = Pg,
-    Primary = data_dir(Pg, primary),
-    Standby = data_dir(Pg, standby),
+    ok = start_pair(Pg, primary, standby),
+    Pg.
+
+%% Starts a primary server and a standby server of it, on the ports of `Pg'.
+start_pair(Pg = #{port := Port, standby_port := StandbyPort, dir := Dir}, PrimaryName, StandbyName) ->
+    Primary = data_dir(Pg, PrimaryName),
+    Standby = data_dir(Pg, StandbyName),
+    PasswordFile = filename:join(Dir, "password"),
     ok = command(Pg, ["initdb -D '", Primary, "' -U ", ?USER_NAME, " -A scram-sha-256 --pwfile='", PasswordFile, "' --no-sync"]),
     %% `synchronous_commit' is off, and the delay of the WAL writer is the
     %% highest one, so that a commit is lost in a crash if redwall does not
@@ -383,11 +554,10 @@ setup() ->
         ],
         [append]
     ),
-    ok = pg_ctl(Pg, primary, "start"),
+    ok = pg_ctl(Pg, PrimaryName, "start"),
     ok = command(Pg, ["pg_basebackup -h 127.0.0.1 -p ", integer_to_list(Port), " -U ", ?USER_NAME, " -D '", Standby, "' -R -c fast"]),
     ok = file:write_file(filename:join(Standby, "postgresql.conf"), ["port = ", integer_to_list(StandbyPort), "\n"], [append]),
-    ok = pg_ctl(Pg, standby, "start"),
-    Pg.
+    pg_ctl(Pg, StandbyName, "start").
 
 cleanup(Pg = #{dir := Dir}) ->
     _ = pg_ctl(Pg, standby, "stop -m immediate"),

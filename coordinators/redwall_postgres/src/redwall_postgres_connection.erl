@@ -7,8 +7,11 @@
 %%
 %% The functions of epgsql have no time limit for a statement. This process
 %% runs each function in a helper process, and waits until the deadline of
-%% the caller. At the deadline, it closes the connection. PostgreSQL can
-%% still perform the statement after that.
+%% the caller. At the deadline, it asks PostgreSQL to cancel the statement and
+%% closes the connection. PostgreSQL can still perform the statement after
+%% that. Without the request, a statement that waits for a standby server
+%% would keep its server process after the end of the connection, and calls
+%% that are repeated would use every connection of the server.
 -module(redwall_postgres_connection).
 
 -behaviour(gen_server).
@@ -31,6 +34,16 @@
 %% The time limit of epgsql for a connection, for a caller without a
 %% deadline. epgsql does not accept `infinity'.
 -define(CONNECT_TIMEOUT_MS, 60000).
+
+%% The time limit for the request to cancel a statement.
+-define(CANCEL_TIMEOUT_MS, 5000).
+
+%% The settings of a session. PostgreSQL reports the end of a wait for a
+%% standby server as a warning.
+-define(SESSION,
+    "SELECT set_config('default_transaction_isolation', 'read committed', false), "
+    "set_config('client_min_messages', 'warning', false)"
+).
 
 -define(REQUIRED, [host, username, database]).
 -define(OPTIONAL, [port, password, ssl, ssl_opts, tcp_opts]).
@@ -55,7 +68,9 @@ hide_password(Options) ->
     Options.
 
 %% @doc Performs the statement `Sql' with `epgsql:equery/3'. The function
-%% returns an error at the deadline.
+%% returns an error at the deadline. The error `not_replicated' means that
+%% PostgreSQL has performed the statement, and that its commit has not waited
+%% for the standby server.
 -spec query(atom(), iodata(), [term()], deadline()) -> epgsql:reply(tuple()) | {error, term()}.
 query(Name, Sql, Parameters, Deadline) ->
     try
@@ -88,8 +103,9 @@ handle_call({query, Sql, Parameters, Deadline}, _From, State0) ->
         _ ->
             case connect(closed(State0), Deadline) of
                 {ok, State = #state{connection = Connection}} ->
-                    case run(fun() -> epgsql:equery(Connection, Sql, Parameters) end, Deadline) of
+                    case run(fun() -> replicated_query(Connection, Sql, Parameters) end, Deadline) of
                         {ok, Result} -> {reply, Result, State};
+                        {error, timeout} -> {reply, {error, timeout}, cancel(State)};
                         {error, Reason} -> {reply, {error, Reason}, disconnect(State)}
                     end;
                 {error, Reason, State} ->
@@ -134,12 +150,54 @@ connect(State = #state{connection = undefined, options = Options}, Deadline) ->
         application_name => "redwall"
     },
     case run(fun() -> epgsql:connect(Connection, Host, Username, Password, More) end, Deadline) of
-        {ok, {ok, Connection}} -> {ok, Connected};
+        {ok, {ok, Connection}} -> set_session(Connected, Deadline);
         {ok, {error, Reason}} -> {error, Reason, disconnect(Connected)};
         {error, Reason} -> {error, Reason, disconnect(Connected)}
     end;
 connect(State, _Deadline) ->
     {ok, State}.
+
+set_session(State = #state{connection = Connection}, Deadline) ->
+    case run(fun() -> epgsql:equery(Connection, ?SESSION) end, Deadline) of
+        {ok, {ok, _Columns, [_Row]}} -> {ok, State};
+        {ok, {error, Reason}} -> {error, Reason, disconnect(State)};
+        {error, Reason} -> {error, Reason, disconnect(State)}
+    end.
+
+%% Performs the statement, and examines the warnings of its commit. The
+%% process of epgsql sends a warning before the result, so the warning is in
+%% the mailbox of the caller when the result arrives.
+replicated_query(Connection, Sql, Parameters) ->
+    _ = epgsql:set_notice_receiver(Connection, self()),
+    Result = epgsql:equery(Connection, Sql, Parameters),
+    case wait_was_canceled(Connection) of
+        true -> {error, not_replicated};
+        false -> Result
+    end.
+
+%% The name of the function of PostgreSQL that waits for the standby server
+%% identifies the warning. The text depends on the language of the server.
+wait_was_canceled(Connection) ->
+    receive
+        {epgsql, Connection, {notice, #error{extra = Extra}}} ->
+            lists:member({routine, <<"SyncRepWaitForLSN">>}, Extra) orelse wait_was_canceled(Connection)
+    after 0 -> false
+    end.
+
+%% Asks PostgreSQL to cancel the statement, and closes the connection. The
+%% request uses a connection of its own, so another process waits for it.
+cancel(State = #state{connection = undefined}) ->
+    State;
+cancel(State = #state{connection = Connection}) ->
+    unlink(Connection),
+    _ = spawn(fun() ->
+        ok = epgsql:cancel(Connection),
+        %% The answer arrives after the process has sent the request.
+        _ = catch gen_server:call(Connection, get_backend_pid, ?CANCEL_TIMEOUT_MS),
+        exit(Connection, kill)
+    end),
+    closed(State),
+    State#state{connection = undefined}.
 
 disconnect(State = #state{connection = undefined}) ->
     State;
