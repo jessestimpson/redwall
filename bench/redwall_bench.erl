@@ -36,6 +36,10 @@
 %% <li>`read': the read of one key at a read version that the client has.
 %%   The clients are on the node of the benchmark and read by message, or
 %%   on the node of the StorageServer and read the ETS table.</li>
+%% <li>`read_5': as `read' by message, but the client starts the reads of
+%%   5 keys and then waits for the 5 results. One operation is 5 reads, so
+%%   the number of reads per second is 5 times the number of operations
+%%   per second.</li>
 %% <li>`read_after_write': a client commits a write, and reads the key at
 %%   the commit version. The row has the time of the read, which ends
 %%   when the StorageServer has applied the record.</li>
@@ -103,6 +107,7 @@ main(Options) ->
         Versions = [with_stats(Proxy, N, fun() -> row(read_version, N, run(read_version, Db, N, Ms)) end) || N <- Counts],
         [row(read_after_write, N, run(read_after_write, Db, N, Ms)) || N <- [1, 16]],
         [row(read_by_message, N, run(read, Db, N, Ms)) || N <- [1, 16, 64]],
+        [row(read_5_by_message, N, run(read_5, Db, N, Ms)) || N <- [1, 16, 64]],
         Direct = redwall:open(#{proxy => Proxy, storage => Storage}),
         [row(read_direct, N, erpc:call(StorageNode, ?MODULE, run, [read, Direct, N, Ms], infinity)) || N <- [1, 2, 16]],
         ok = preload_select(Db),
@@ -464,7 +469,7 @@ value(Bucket) -> 4096 + (Bucket - 4097) * 100.
 client(Parent, Op, {Db, Histogram}, Measure, End) ->
     Context =
         case Op of
-            read ->
+            Read when Read =:= read; Read =:= read_5 ->
                 %% One read version for every read of the client.
                 Tx = redwall:create_transaction(Db),
                 _ = redwall:wait(redwall:get_read_version(Tx)),
@@ -537,6 +542,10 @@ op(filter, Snapshot) ->
     1;
 op(read, Tx) ->
     _ = redwall:wait(redwall:get(Tx, rand:uniform(10000))),
+    1;
+op(read_5, Tx) ->
+    Futures = [redwall:get(Tx, rand:uniform(10000)) || _ <- lists:seq(1, 5)],
+    _ = redwall:wait_for_all(Futures),
     1.
 
 read_write(Db, Keys) ->
