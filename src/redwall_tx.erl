@@ -975,10 +975,16 @@ read_by_message([Storage | Storages], Query, Version, Timeout, Code) ->
             read_by_message(Storages, Query, Version, Timeout, Code)
     end).
 
-%% The read version of the transaction. The first operation asks the Proxy.
+%% The read version of the transaction. The first operation asks the Proxy,
+%% through the read version batcher of the node if the database has one.
 read_version(Table) ->
     redwall_future:read_version(Table, fun() ->
-        redwall_epoch:read_version_request(proxy(Table))
+        case ets:lookup(Table, db) of
+            [{db, #{version_batcher := Batcher}}] ->
+                redwall_version_batcher:request(Batcher, proxy(Table));
+            _ ->
+                redwall_epoch:read_version_request(proxy(Table))
+        end
     end).
 
 %% The Proxy of the database of the transaction.

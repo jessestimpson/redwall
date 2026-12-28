@@ -33,10 +33,11 @@ run_test() {
 resolver() {
     echo "fun redwall_resolver_tests:$1/0"
 }
+batcher='fun redwall_version_batcher_tests:random_test/0'
 client='{generator, fun redwall_tests:client_test_/0}'
 
 mkdir mutant
-for test in "$(resolver random_test)" "$(resolver random_window_test)" "$(resolver random_backlog_test)" "$(resolver random_batch_test)" "$client"; do
+for test in "$(resolver random_test)" "$(resolver random_window_test)" "$(resolver random_backlog_test)" "$(resolver random_batch_test)" "$batcher" "$client"; do
     if ! run_test "$test"; then
         cat output.log
         echo "BROKEN   $test fails without a mutation"
@@ -114,6 +115,12 @@ mutate "$client" range_options_random src/redwall_storage_ets.erl \
 mutate "$client" range_options_random src/redwall_tx.erl \
     'Count = 1 - Offset,' \
     'Count = max(1, -Offset),'
+
+# X2. The answer to a request for a read version also goes to the transactions
+# that asked after the request.
+mutate "$batcher" random_test src/redwall_version_batcher.erl \
+    'case Late of' \
+    'case not Late of'
 
 # X4. A range read returns a stored key that the transaction has cleared.
 mutate "$client" range_options_random src/redwall_tx.erl \

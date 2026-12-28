@@ -802,6 +802,35 @@ The number of delayed transactions is a lower bound. The harness reads the
 number at each check, and does not count the delays between the last check
 and a kill of the process.
 
+### Runs with a read version batcher
+
+With the config `version_batcher => true`, the clients of a node ask for
+their read versions through one read version batcher on the node
+([transactions.md](transactions.md#read-version-batcher)). The process has a
+`depth` of 1 to 4, from the seed of the run. The clients ask with
+`redwall:get_read_version/1`. With faults, 1 operation in 50 kills the process
+of a node, and the next client of the node starts another one.
+
+The runs have 160 operations. Operations start more often than in the other
+runs, so that several clients of a node ask at the same time. The runs have no
+invariant of their own: `read_version_order` checks each read version.
+
+Results of 2026-12-27:
+
+| Test | Runs | Result |
+|---|---|---|
+| `batcher_calm_test_` | 60 seeds without faults | No violation. 1,184 acknowledged transactions, 242 recoveries, and 8,549 read versions in 7,603 requests to a Proxy |
+| `batcher_faults_test_` | 100 seeds with faults | No violation. 936 acknowledged transactions, 1,016 recoveries, 287 kills of a read version batcher, and 6,632 read versions in 6,425 requests to a Proxy |
+| `batcher_determinism_test_` | 6 seeds with faults, 3 runs each | Pass |
+| Planted defect `late_read_version`: the answer to a request also goes to the clients that asked after the process sent the request | Seeds from 1, runs without faults | Found at seed 12, `read_version_order`. The same seed passes without the defect |
+
+The numbers of read versions and requests are lower bounds. The harness reads
+them after each step, and not at a kill of the process.
+
+The simulation of `layers/redwall_registry` starts its clusters with
+`redwall:start_cluster/2`, so its runs have the read version batcher under the
+supervisor of the cluster.
+
 ### Wider sweep of 2026-12-14
 
 A sweep outside `make dst` ran each test without a planted defect with 10
@@ -859,7 +888,7 @@ The workflow [nightly.yml](../.github/workflows/nightly.yml) runs
 each runner. Each night uses seeds that no earlier night used. A manual start
 of the workflow can set the time and select one workload.
 
-The sweep has 51 workloads without a planted defect: 40 of `make dst`, 7 of
+The sweep has 53 workloads without a planted defect: 42 of `make dst`, 7 of
 `make etx-dst` and 4 of `make registry-dst`. `workloads/0` in
 [dst/redwall_dst_sweep.erl](../dst/redwall_dst_sweep.erl) lists them. A new
 workload of a suite is added to that list by hand.
@@ -1091,14 +1120,14 @@ The unit tests are of two kinds, in the terms of the
 
 | Kind | Tests | Supports an entry of VERIFIED.md |
 |---|---|---|
-| Generated | `random_test`, `random_window_test`, `random_backlog_test` and `random_batch_test` in `test/redwall_resolver_tests.erl`. `select_random`, `range_options_random` and `futures_random` in `test/redwall_tests.erl`. | Yes: `T3`, `C1`, `C2`, `C5` and `X4`, with the method `GEN` |
+| Generated | `random_test`, `random_window_test`, `random_backlog_test` and `random_batch_test` in `test/redwall_resolver_tests.erl`. `select_random`, `range_options_random` and `futures_random` in `test/redwall_tests.erl`. `random_test` in `test/redwall_version_batcher_tests.erl`. | Yes: `T3`, `C1`, `C2`, `C5`, `X2` and `X4`, with the method `GEN` |
 | Generated | `removal_model_test_` in `test/redwall_storage_tests.erl`: 40 seeds of 300 random steps on the tables of a StorageServer | No. No entry names this test, and `test/mutations.sh` has no mutation for it |
 | Example-based | Every other test in `test/`, and every test in `coordinators/` | No |
 
 `make mutations` shows that each test of the method `GEN` can fail.
 [test/mutations.sh](../test/mutations.sh) changes one place of the source in
 a copy of the repository, and the test must fail with the change. The script
-has 9 mutations and takes about 80 seconds.
+has 10 mutations and takes about 80 seconds.
 
 ### Example-based tests
 
@@ -1121,6 +1150,7 @@ VERIFIED.md before the convention excluded example-based tests.
 | A second application of a value of the coordinated state | `U5` | The second application of a value of the coordinated state gives the same reply. It does not change the state for the values `lock`, `write`, `elect`, `storage`, `forget_storage` and `coordinators`. For the value `reset`, it raises the generation again and changes nothing else. | `values_are_idempotent_test`, `elect_is_compare_and_set_test`, `coordinators_is_compare_and_set_test` and `second_application_test` in `test/redwall_cstate_tests.erl`, on the function `redwall_cstate:transition/2`. |
 | `redwall_peace:change/2` and `redwall_peace:replace/2` | `U6` | `redwall_peace:change/2` changes the coordinators from c1, c2 and c3 to c2, c3 and c4. After the change, the peace cluster has the new members, the coordinated state has the new list, and the `persistent_term` of the caller has the new list. The term of another process learns the list with its next read, and a lower number of changes does not replace a higher one. A process that names c1, c2 and c3 reads the coordinated state while c1 runs and after c1 stops. A list without a coordinator of the present list is refused. A second call with the same list changes nothing. A call after a change that stopped between the change of the members of peace and the write of the list completes the change. `redwall_peace:replace/2` makes a coordinator that lost its directory a member again. | `change_test_` and `learn_test` in `coordinators/redwall_peace/test/redwall_peace_tests.erl`: two changes, 3 to 3 coordinators and 3 to 2 coordinators, on a peace cluster of 3 servers on one Erlang node, without faults. The reads of the test are repeated until they succeed. |
 | Futures | None | On one Erlang node with reads by message: the operations that start before the read version use one request to the Proxy, and their reads are at the StorageServer together. The functions for futures return a result, a timeout, 2015 for a future that is not ready, 1101 after a cancel, and 1025 after a reset, a cancel or the end of the transaction. No answer is in the mailbox after the end of a transaction. A read continues with the next StorageServer after a kill of the first one. `watch/2` does not wait for the value. A commit has the read conflict of a `get/2` without a `wait/1`. | `test/redwall_tests.erl`: `futures`, `futures_after_the_end`, `futures_next_storage` and `futures_of_a_watch`. |
+| The read version batcher | None | The transactions that wait while `depth` requests are in progress share the next request. An error of the Proxy goes to each transaction of the request. After the stop of a Proxy, its transactions get an error, and the transactions of another Proxy do not. After a kill of the process, a transaction that waits gets an error. Without the process, the request goes to the Proxy. A cluster on one node starts the process, and its database uses the process. Transactions commit after a kill of the process, and in a cluster with `version_batcher => false`. | `test/redwall_version_batcher_tests.erl`: one Erlang node. |
 | Two clusters on one node | `U7` | The application starts two clusters on one node, `a` with the engine `ets` and `b` with `redwall_storage_test_engine`. Each cluster has its worker and StorageServer under the names of `redwall_cluster`. A write to one cluster is not visible in the other. `redwall_status:status/1` reports the engine and the durability of each cluster. A recovery of one cluster does not change the epoch of the other. `redwall:open/0` raises `{several_clusters, [a, b]}`. After `redwall:stop_cluster(a)`, cluster `b` keeps its epoch and its data, and `redwall:open/0` opens cluster `b`. | `two_clusters_test_` in `test/redwall_cluster_controller_tests.erl`: one Erlang node, each cluster with a `redwall_cstate_local` process as its coordinated state. |
 | The coordinator of the node with `redwall_peace` | `U8` | With `redwall_peace`, `redwall:start_cluster/2` puts the `id` of the key `coordinator` first in the list of the coordinators, also when the key `coordinators` does not have it. With the list `[Down]`, where `Down` is a server on a node that does not run, the list of the node is `[Id, Down]`, and a read of the coordinated state succeeds and replaces the list with the list of the coordinated state. A read through `[Down, Id]` succeeds, and a read through `[Down]` returns `{error, nodedown}`. | `local_coordinator_test_` in `coordinators/redwall_peace/test/redwall_peace_tests.erl`: one Erlang node, a peace cluster of 1 server. The test fails when `start_cluster/2` does not add the coordinator of the node. |
 | A backend of the coordinated state | `U9` | The functions of `redwall_cstate` with `{backend, Module, Arg}` call `read/2` and `propose/3` of `Module`. With a backend that keeps the coordinated state as a binary in an ETS table and replaces it by a compare-and-set, `lock`, `write`, `elect` and `storage` give the replies of `redwall_cstate:transition/2`, a second application does not write, and the list of the coordinators is empty. A cluster with that backend in the key `coordinators` reaches epoch 1, commits and reads a key, and reaches epoch 2 with the key after a kill of the process of the epoch. `redwall:start_cluster/2` raises `badarg` for the key `coordinator` with a backend that starts no coordinators, and for a list in the key `coordinators`. | `backend_test` in `test/redwall_cstate_tests.erl`, and `backend_cluster_test_` in `test/redwall_cluster_controller_tests.erl`: one Erlang node, with `redwall_cstate_test_backend`. |

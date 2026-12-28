@@ -470,6 +470,28 @@
 %% loses a waiting transaction. The statistic `delayed' counts the
 %% transactions that waited, and `process_behind' the rejected ones.
 %%
+%% == Runs with a read version batcher ==
+%%
+%% With the config `version_batcher => true', the clients of a node ask for
+%% their read versions through one process of `redwall_version_batcher' on
+%% the node:
+%%
+%% <ul>
+%% <li>The process has a limit of 1 to 4 requests in progress, from the seed
+%%   of the run.</li>
+%% <li>Operations start more often than in the other runs, so that several
+%%   clients of a node ask at the same time.</li>
+%% <li>With faults, 1 operation in 50 is `{kill_batcher, R}', which kills the
+%%   process of a node. The next client on the node starts another one.</li>
+%% </ul>
+%%
+%% `read_version_order' checks each read version. The planted defect
+%% `late_read_version' gives the answer to a request also to the clients that
+%% asked after the process sent the request. The statistics
+%% `batched_read_versions' and `batched_requests' count the clients and the
+%% requests of the processes. They are lower bounds, because the harness
+%% reads the numbers after each step and not at a kill.
+%%
 %% == Workload ==
 %%
 %% <ul>
@@ -848,6 +870,7 @@
 %% <li>`no_copy_rows' - a StorageServer that copies from another
 %%   StorageServer stores no row of the copy. It then has the version of
 %%   the copy without its data.</li>
+%% <li>`late_read_version' - see "Runs with a read version batcher".</li>
 %% <li>`rate_commit' and `rate_lose' - see "Runs with a limit of the commit
 %%   rate".</li>
 %% <li>`row_before_history' - the storage engine `ets' changes the row of
@@ -1042,6 +1065,7 @@ sentences(Config) ->
         flag(Config, controller, false, <<"ClusterControllers recruit the roles of each epoch.">>),
         flag(Config, pop, false, <<"LogServers discard records that every StorageServer has stored.">>),
         flag(Config, rate, false, <<"The StorageServers are slow, and their lag limits the commits.">>),
+        flag(Config, version_batcher, false, <<"The clients of a node share requests for read versions.">>),
         flag(Config, watches, false, <<"Clients set watches on keys.">>),
         case maps:get(cstate, Config, local) of
             peace -> <<"The coordinated state is a peace cluster of 3 servers.">>;
@@ -1085,6 +1109,8 @@ describe_op({kill_proxy, _R}) ->
     <<"Kill the process of a recovered epoch (Proxy)">>;
 describe_op({kill_resolver, _R}) ->
     <<"Kill the process of a recovered epoch (Resolver)">>;
+describe_op({kill_batcher, _R}) ->
+    <<"Kill the read version batcher of a node">>;
 describe_op({kill_storage, _R}) ->
     <<"Kill a StorageServer and start an empty one">>;
 describe_op({change_coordinators, R}) when R rem 2 =:= 0 ->
@@ -1140,6 +1166,10 @@ init(Seed, Config) ->
         {module, _} = code:ensure_loaded(redwall_dst_slow_engine),
         ets:insert(Tab, {rate, case maps:get(faults, Config, true) of false -> calm; _ -> faults end})
     end,
+    %% Whether the clients of a node share a read version batcher. The row has
+    %% the options of the processes. See "Runs with a read version batcher".
+    Batcher = maps:get(version_batcher, Config, false),
+    _ = Batcher andalso ets:insert(Tab, {version_batcher, #{depth => 1 + Seed div 2 rem 4, late => Mode =:= late_read_version}}),
     %% Whether the workload has watches: `false', `true' or `live'. See
     %% "Runs with watches".
     Watches = maps:get(watches, Config, false),
@@ -1233,6 +1263,7 @@ init(Seed, Config) ->
         faults => maps:get(faults, Config, true),
         watches => Watches,
         rate => maps:get(rate, Config, false),
+        version_batcher => Batcher,
         watch_clears => WatchClears,
         late_watches => Late,
         sessions => Sessions,
@@ -1383,7 +1414,7 @@ generate(State = #{owned := true, tab := Tab, cleaning := true}, Rand0) ->
         [_ | _] when Roll < 0.8 -> {{kill_cleaner, R}, Rand};
         _ -> generate(State#{cleaning := false}, Rand)
     end;
-generate(#{faults := Faults, cstate := CState, watches := Watches, coordinator_changes := Changes, second_cluster := Second, sessions := Sessions, owned := Owned, closes := Closes, rate := Rate}, Rand0) ->
+generate(#{faults := Faults, cstate := CState, watches := Watches, coordinator_changes := Changes, second_cluster := Second, sessions := Sessions, owned := Owned, closes := Closes, rate := Rate, version_batcher := Batcher}, Rand0) ->
     {Roll, Rand1} = rand:uniform_s(Rand0),
     {R, Rand2} = rand:uniform_s(1000, Rand1),
     Op =
@@ -1436,6 +1467,14 @@ generate(#{faults := Faults, cstate := CState, watches := Watches, coordinator_c
             Rate, Roll >= 0.02, Roll < 0.72 -> {write, R};
             Rate, not Faults, Roll < 0.02 -> recover;
             Rate, not Faults -> {transaction, R};
+            %% In a run with a read version batcher, 1 operation in 50 is a
+            %% recovery without faults, and 4 in 50 with faults. With faults,
+            %% 1 operation in 50 kills a batcher.
+            Batcher, Roll < 0.02 -> recover;
+            Batcher, not Faults -> {transaction, R};
+            Batcher, Roll < 0.08 -> recover;
+            Batcher, Roll < 0.10 -> {kill_batcher, R};
+            Batcher, Roll < 0.90 -> {transaction, R};
             not Faults, Roll < 0.08 -> recover;
             not Faults -> {transaction, R};
             %% Faults are rare. A LogServer that is lost or cut off stops the
@@ -1776,6 +1815,15 @@ execute({transaction, R1, R2}, N, S = #{tab := Tab}) ->
                 end,
             spawn_op(Node, fun() -> redwall_dst_client:transaction(Tab, N, Reader, Proxy, R1 + R2) end, S)
     end;
+execute({kill_batcher, R}, _N, S = #{tab := Tab}) ->
+    case pick(R, lists:sort([Pid || [Pid] <- ets:match(Tab, {{version_batcher, '_'}, '$1'}), is_process_alive(Pid)])) of
+        none ->
+            S;
+        Pid ->
+            bump(killed_batchers),
+            exit(Pid, kill),
+            S
+    end;
 execute({conflict, R}, N, S = #{tab := Tab}) ->
     %% Both clients use the Proxy of the highest epoch and run on the node
     %% `clients'. Their numbers are 1 and 2 after the number of the
@@ -1966,6 +2014,7 @@ check_invariants(#{tab := Tab, cstate := CState}) ->
     Logs = logs(Tab),
     _ = ets:member(Tab, pop) andalso remember_written(Tab, Logs),
     _ = ets:member(Tab, rate) andalso remember_delayed(Tab),
+    _ = ets:member(Tab, version_batcher) andalso remember_batched(Tab),
     _ = ets:member(Tab, watch_clears) andalso remember_watch_records(Tab, Logs),
     first_violation([
         fun() -> no_loss(Tab) end,
@@ -2002,6 +2051,20 @@ remember_delayed(Tab) ->
             end
         end,
         ets:match(Tab, {{sequencer, '_'}, '$1'})
+    ).
+
+%% Keeps the numbers of each read version batcher for the statistics.
+remember_batched(Tab) ->
+    lists:foreach(
+        fun([Pid]) ->
+            case is_process_alive(Pid) andalso eta_observe:read(Pid) of
+                #{requests := Requests, read_versions := ReadVersions} ->
+                    ets:insert(Tab, {{batched, Pid}, Requests, ReadVersions});
+                _ ->
+                    true
+            end
+        end,
+        ets:match(Tab, {{version_batcher, '_'}, '$1'})
     ).
 
 %% In a run with a limit of the commit rate, no record of a LogServer has a
@@ -2804,6 +2867,9 @@ record_stats(Tab) ->
     bump(not_committed, length(ets:match(Tab, {{rejected, '_'}, not_committed}))),
     bump(too_old, length(ets:match(Tab, {{rejected, '_'}, transaction_too_old}))),
     ets:member(Tab, rate) andalso record_rate_stats(Tab),
+    Batched = ets:match(Tab, {{batched, '_'}, '$1', '$2'}),
+    bump(batched_requests, lists:sum([Requests || [Requests, _] <- Batched])),
+    bump(batched_read_versions, lists:sum([ReadVersions || [_, ReadVersions] <- Batched])),
     bump(no_read_version, length(ets:match(Tab, {{no_read_version, '_'}, '_'}))),
     bump(no_read, length(ets:match(Tab, {{no_read, '_'}, '_'}))),
     %% The reads below the MVCC window of the StorageServer.

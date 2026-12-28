@@ -120,6 +120,52 @@ The Proxy stops in two cases:
 - More than m - k LogServers of the epoch do not run. The Proxy cannot
   confirm the epoch, and the epoch cannot commit.
 
+### Read version batcher
+
+Each node with a worker of a cluster has one read version batcher for the
+cluster ([redwall_version_batcher](../src/redwall_version_batcher.erl)). The
+transactions of a database that `redwall:open/1` opened with the option
+`cluster` ask this process for their read versions. The process sends one
+request to the Proxy for several transactions, so the node and the Proxy
+exchange fewer messages. The design follows `readVersionBatcher` in
+`fdbclient/NativeAPI.actor.cpp` of FoundationDB 7.3.
+
+1. A transaction that asks for a read version waits in the queue of its
+   Proxy.
+2. If fewer than `depth` requests to the Proxy are in progress, the process
+   reads the messages that are in its mailbox, and then sends one request for
+   the whole queue. The default of `depth` is 4.
+3. Otherwise, the queue waits until the Proxy answers a request.
+
+A request has only the transactions that asked before the process sent the
+request. The rule of the Proxy then holds for each of these transactions: the
+read version is at or above the commit version of every transaction that was
+acknowledged before the transaction asked.
+
+The process has no timer. FoundationDB waits for up to 5 ms for more
+transactions (`GRV_BATCH_TIMEOUT`).
+
+| Event | Result |
+|---|---|
+| The Proxy stops, or the connection to its node ends | Each transaction of a request in progress gets the error 1037, as without the process |
+| A new epoch has another Proxy | Each Proxy has a queue of its own, so the new transactions do not wait for the ended Proxy |
+| The read version batcher stops | The transactions that wait get the error 1037. The supervisor starts the process again. While the process does not run, each transaction asks the Proxy itself |
+
+A commit does not go through the read version batcher.
+
+`bench/redwall_bench.erl` measured transactions with one read and one write
+on 2026-12-27, on a computer with 10 cores and AC power. Each value is the
+median of 3 runs. A message between two nodes has no network delay.
+
+| Nodes with clients | Clients | Transactions per second without the process | Transactions per second with the process | Change |
+|---|---|---|---|---|
+| 1 | 1 | 4,899 | 4,933 | +1% |
+| 1 | 16 | 21,234 | 21,872 | +3% |
+| 1 | 64 | 36,060 | 43,486 | +21% |
+| 1 | 256 | 41,304 | 57,809 | +40% |
+| 4 | 64 | 41,338 | 45,428 | +10% |
+| 4 | 256 | 59,058 | 71,615 | +21% |
+
 ## The Resolver
 
 The Resolver follows Algorithm 1 of the paper (section 2.4.2). It keeps,

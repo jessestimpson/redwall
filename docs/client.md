@@ -31,6 +31,15 @@ several processes can use one transaction, as with erlfdb. A benchmark
 measured 213 ns to create and delete such a table, and 1,915 ns for the state
 of a transaction with 2 reads and 2 writes.
 
+## Read versions
+
+The first operation of a transaction that needs a read version asks for it. A
+database of a cluster asks the read version batcher of the node, which sends
+one request to the Proxy for several transactions. A database with the
+option `proxy` asks the Proxy itself, unless the option `version_batcher` names
+a process of `redwall_version_batcher` on the node. See
+[Read version batcher](transactions.md#read-version-batcher).
+
 ## Reads
 
 A read returns a write of the same transaction (paper, section 2.4.1).

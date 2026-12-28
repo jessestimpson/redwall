@@ -19,6 +19,7 @@
 %% <tr><th>Item</th><th>Name for the cluster `Name'</th></tr>
 %% <tr><td>Worker, and its ETS table</td><td>`redwall_worker_Name' (`worker/1')</td></tr>
 %% <tr><td>StorageServer</td><td>`redwall_storage_Name' (`storage/1')</td></tr>
+%% <tr><td>Read version batcher</td><td>`redwall_version_batcher_Name' (`version_batcher/1')</td></tr>
 %% </table>
 %%
 %% The coordinator of a cluster on a node has the name that its backend
@@ -26,7 +27,7 @@
 -module(redwall_cluster).
 
 -export([names/0, default/0, config/1]).
--export([worker/1, storage/1, servers/1, servers/2]).
+-export([worker/1, storage/1, version_batcher/1, servers/1, servers/2]).
 
 -export_type([name/0, config/0]).
 
@@ -44,6 +45,10 @@
     worker => map(),
     storage => map(),
     storage_engine => redwall_storage_engine:engine(),
+    %% The options of the read version batcher, for example
+    %% `#{depth => 1}'. With `false', the node has no such process. See
+    %% `redwall_version_batcher'.
+    version_batcher => redwall_version_batcher:options() | false,
     %% The sessions of the workers. See `redwall_session'.
     sessions => redwall_session:options()
 }.
@@ -90,6 +95,12 @@ worker(Name) when is_atom(Name) ->
 -spec storage(name()) -> atom().
 storage(Name) when is_atom(Name) ->
     list_to_atom("redwall_storage_" ++ atom_to_list(Name)).
+
+%% @doc The registered name of the read version batcher of the cluster
+%% `Name' on this node.
+-spec version_batcher(name()) -> atom().
+version_batcher(Name) when is_atom(Name) ->
+    list_to_atom("redwall_version_batcher_" ++ atom_to_list(Name)).
 
 %% @doc The servers of the coordinated state of the cluster `Name' on
 %% this node: the value that the worker and the StorageServer of the

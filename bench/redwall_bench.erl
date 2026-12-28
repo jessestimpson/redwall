@@ -22,7 +22,8 @@
 %% The node of the benchmark has the peace cluster of 3 servers with the
 %% coordinated state, and the clients. A client is one process that runs
 %% one operation after another (a closed loop). Every role has its default
-%% options.
+%% options. As on a node of a cluster, the clients of a node share a read
+%% version batcher (`redwall_version_batcher').
 %%
 %% == Measurements ==
 %%
@@ -32,7 +33,8 @@
 %%   one key. The keys are 2 of 1,000,000 keys.</li>
 %% <li>`conflict': `read_write' with 100 keys. The result has the number
 %%   of attempts for each transaction.</li>
-%% <li>`read_version': one read version from the Proxy.</li>
+%% <li>`read_version': one read version from the Proxy, without the client
+%%   library and without the read version batcher.</li>
 %% <li>`read': the read of one key at a read version that the client has.
 %%   The clients are on the node of the benchmark and read by message, or
 %%   on the node of the StorageServer and read the ETS table.</li>
@@ -74,7 +76,7 @@
 -module(redwall_bench).
 
 -export([main/0, main/1, depth/1, conflicts/1, epoch/1]).
--export([run/4, client/5, watch/0, probe/3, scheduler_time/0, hold_scheduler_time/0]).
+-export([start_batcher/1, run/4, client/5, watch/0, probe/3, scheduler_time/0, hold_scheduler_time/0]).
 
 -define(KEYS, 1000000).
 -define(WARMUP_US, 500000).
@@ -82,20 +84,25 @@
 -define(PROXY, {?MODULE, proxy}).
 %% The registered name of the worker of each node.
 -define(WORKER, redwall_bench_worker).
+%% The registered name of the read version batcher of each node with clients.
+-define(BATCHER, redwall_bench_version_batcher).
 
 %% @doc Runs the benchmark with a run time of 3 seconds for each row.
 main() ->
     main(#{}).
 
 %% @doc Runs the benchmark. `seconds' is the run time of each row.
-%% `clients' is the list of the numbers of clients.
+%% `clients' is the list of the numbers of clients. `version_batcher' has the
+%% options of the read version batcher. With `false', each client asks the
+%% Proxy itself.
 main(Options) ->
     Ms = round(1000 * maps:get(seconds, Options, 3)),
     Counts = maps:get(clients, Options, [1, 4, 16, 64, 256]),
     Cluster = #{storage := Storage, storage_node := StorageNode} = start_cluster(#{}),
     try
         #{proxies := [Proxy]} = db_info(Cluster),
-        Db = redwall:open(#{proxy => Proxy, storage => Storage, direct => false}),
+        ok = start_batcher(node(), Options),
+        Db = redwall:open(#{proxy => Proxy, version_batcher => ?BATCHER, storage => Storage, direct => false}),
         io:format("Erlang/OTP ~s, ~b scheduler threads on the node of the benchmark, ~b ms for each row~n~n", [
             erlang:system_info(otp_release), erlang:system_info(schedulers), Ms
         ]),
@@ -131,6 +138,19 @@ main(Options) ->
     after
         stop_cluster(Fast)
     end.
+
+%% Starts the read version batcher of a node with clients. Without the
+%% process, a database with the name of the process asks the Proxy itself.
+start_batcher(Node, Options) ->
+    erpc:call(Node, ?MODULE, start_batcher, [maps:get(version_batcher, Options, #{})]).
+
+%% @private
+start_batcher(false) ->
+    ok;
+start_batcher(Options) ->
+    {ok, Pid} = redwall_version_batcher:start(Options),
+    true = register(?BATCHER, Pid),
+    ok.
 
 %% @doc Measures `write' for several values of the option `batch_depth' of
 %% the Proxy, with the Sequencer, the Resolver and the Proxy on one node
@@ -205,6 +225,7 @@ conflicts(Options) ->
 %% <li>`client_nodes': the number of further Erlang nodes that run the
 %%   clients. The default is 0: the node of the benchmark runs them.</li>
 %% <li>`proxy': further options of the process of the epoch.</li>
+%% <li>`version_batcher': as for `main/1'.</li>
 %% <li>`probe': `run' measures the run time of the process, `calls' also
 %%   measures the time of each function, and `none' measures neither. The
 %%   default is `run'.</li>
@@ -242,7 +263,7 @@ epoch(Options) ->
         Targets = [
             begin
                 #{proxies := [Proxy]} = db_info(Cluster),
-                Db = redwall:open(#{proxy => Proxy, storage => maps:get(storage, Cluster), direct => false}),
+                Db = redwall:open(#{proxy => Proxy, version_batcher => ?BATCHER, storage => maps:get(storage, Cluster), direct => false}),
                 ok = preload(Db),
                 {Proxy, Db}
             end
@@ -254,6 +275,7 @@ epoch(Options) ->
                 [] -> [node()];
                 _ -> [Node || {_Peer, Node} <- ClientPeers]
             end,
+        lists:foreach(fun(Node) -> ok = start_batcher(Node, Options) end, ClientNodes),
         Holders = [spawn_link(Node, ?MODULE, hold_scheduler_time, []) || Node <- Nodes],
         ok = timer:sleep(200),
         io:format("~n~b cluster(s), options of the process of the epoch ~0p, probe `~s`, ~b ms for each row:~n~n", [
