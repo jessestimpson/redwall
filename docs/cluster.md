@@ -97,6 +97,7 @@ The configuration of one cluster has these keys. Each key is optional.
 | `coordinators` | The coordinated state of the cluster, a value of the type `redwall_cstate:servers()`, for example the result of `redwall_peace:coordinators/1`, `redwall_postgres:coordinators/1`, `redwall_erlfdb:coordinators/1` or `redwall_ra:coordinators/1`. Required with `coordinator`, `worker` or `storage`. See [Servers of the coordinated state](#servers-of-the-coordinated-state) | None. The supervisor gives the worker and the StorageServer the option `coordinators` |
 | `worker` | The options of `redwall_worker:start_link/1`: `class`, and `candidate` for a candidate for the ClusterController on the node. The supervisor sets the options `name` and `coordinators` | The worker of the cluster on the node. With `candidate`, the worker starts the candidate, and the two processes stop together |
 | `storage` | The options of `redwall_storage:start_link/1` | The StorageServer of the cluster on the node |
+| `version_batcher` | A map with `depth`, the highest number of requests to one Proxy in progress (default 4), or `false`. See [Read version batcher](transactions.md#read-version-batcher) | The read version batcher of the cluster on the node. The supervisor starts it if the configuration has the key `worker`. With `false`, the supervisor does not start it |
 | `storage_engine` | `ets` (the default), or a module with the behaviour `redwall_storage_engine`. Every node of a cluster has the same value. Two clusters can have two engines. See [The storage engine](storage-server.md#the-storage-engine) | None. The supervisor gives the value to the StorageServer of the cluster |
 | `sessions` | A map with `timeout_ms` (default 5,000), `grace_ms` (default 10,000) and `cleanup_batch` (default 100). `grace_ms` must be above `timeout_ms`. Every node of a cluster has the same value. See [Sessions](#sessions) | None. The supervisor gives the worker the option `session`, and the candidate of the worker the option `sessions` |
 | `coordinator` | With `redwall_peace`, the options of the coordinator on the node, for `redwall_peace:start_link/1`: `id` and `dir`, both required. With `redwall_postgres`, the options of the connection of the node (`redwall_postgres:options()`), required on each node with `worker` or `storage`. With `redwall_erlfdb`, the option `cluster_file`. Not allowed with `redwall_ra` | With `redwall_peace`, one server of the peace cluster with the coordinated state. With `redwall_postgres`, the connection to PostgreSQL. With `redwall_erlfdb`, none. The supervisor starts the process before the worker and the StorageServer |
@@ -109,6 +110,7 @@ cluster:
 |---|---|
 | Worker | `redwall_worker_main` (`redwall_cluster:worker(main)`) |
 | StorageServer | `redwall_storage_main` (`redwall_cluster:storage(main)`) |
+| Read version batcher | `redwall_version_batcher_main` (`redwall_cluster:version_batcher(main)`) |
 | Term of the coordinators, with `redwall_peace` | `{redwall, coordinators, main}` (`redwall_peace:term_key(main)`) |
 | Servers of the coordinated state | `redwall_cluster:servers(main)` |
 

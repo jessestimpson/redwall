@@ -14,6 +14,7 @@
 -export([owned/2, owned_cuts/2]).
 -export([sessions/2, sessions_calm/1, sessions_cuts/2, sessions_partitions/2, closes/3]).
 -export([controller_partitions/2, pop/2, watch_live/2, watch_faults/2, mixed_calm/1, mixed/2]).
+-export([batcher_calm/2, batcher_faults/2]).
 -export([coordinator_changes/2, rate_calm/2, second_cluster/2, peace_second_cluster/1]).
 
 %% The limit for one test, in seconds.
@@ -1108,6 +1109,69 @@ rate_lose_is_found_test_() ->
         ?debugFmt("rate_lose: seed ~p, ~p", [Seed, Violation]),
         ?assertMatch(#{property := commit_answered}, Violation),
         ?assertEqual(ok, maps:get(outcome, run(rate_calm(Seed, correct))), {seed, Seed})
+    end}.
+
+%% Runs in which the clients of a node share a read version batcher. See
+%% "Runs with a read version batcher" in `redwall_dst'.
+batcher(Seed, Config) ->
+    (opts(Seed, Config#{version_batcher => true}))#{max_ops => 160, op_p => 0.05}.
+
+batcher_calm(Seed, Mode) ->
+    (batcher(Seed, #{faults => false, mode => Mode}))#{net => true}.
+
+batcher_faults(Seed, Mode) ->
+    (batcher(Seed, #{mode => Mode}))#{op_p => 0.02}.
+
+%% Without kills, partitions and disconnects. 60 seeds.
+batcher_calm_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        ok = redwall_dst:reset_stats(),
+        sweep(seeds(1, 60), fun(Seed) -> batcher_calm(Seed, correct) end),
+        batcher_stats(batcher_calm, 1000)
+    end}.
+
+%% With kills, partitions, disconnects and delayed messages. 100 seeds.
+batcher_faults_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        ok = redwall_dst:reset_stats(),
+        sweep(seeds(1, 100), fun(Seed) -> batcher_faults(Seed, correct) end),
+        Stats = batcher_stats(batcher_faults, 500),
+        ?assertCount(maps:get(killed_batchers, Stats, 0) > 20, Stats)
+    end}.
+
+batcher_stats(Name, Acks) ->
+    Stats = redwall_dst:stats(),
+    ?debugFmt("~p: ~p", [Name, Stats]),
+    ok = write_stats({Name, 1}, Stats),
+    ?assertCount(maps:get(acks, Stats, 0) > Acks, Stats),
+    %% Transactions shared requests.
+    ?assertCount(maps:get(batched_read_versions, Stats, 0) > maps:get(batched_requests, Stats, 0) + 100, Stats),
+    Stats.
+
+%% The same seed gives the same trace, and the trace replays.
+batcher_determinism_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        lists:foreach(
+            fun(Seed) ->
+                Opts = batcher_faults(Seed, correct),
+                [First | _] = Results = [run(Opts) || _ <- lists:seq(1, 3)],
+                ?assertEqual(1, length(lists:usort([maps:get(trace, R) || R <- Results])), {seed, Seed}),
+                ?assertEqual(ok, eta_run:audit(First), {seed, Seed}),
+                Replayed = eta_run:replay(redwall_dst, maps:get(trace, First), Opts),
+                ?assertEqual({maps:get(outcome, First), 0}, {maps:get(outcome, Replayed), maps:get(skipped, Replayed)}, {seed, Seed})
+            end,
+            seeds(1, 6)
+        )
+    end}.
+
+%% The planted defect `late_read_version': the read version batcher gives
+%% the answer to a request also to the clients that asked after the request.
+late_read_version_is_found_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        {Seed, Violation} = first_violation(lists:seq(1, 300), fun(Seed) -> batcher_calm(Seed, late_read_version) end),
+        ?debugFmt("late_read_version: seed ~p, ~p", [Seed, Violation]),
+        ?assertMatch(#{property := read_version_order}, Violation),
+        ?assertEqual(ok, maps:get(outcome, run(batcher_calm(Seed, correct))), {seed, Seed})
     end}.
 
 %% The options of a run with ClusterControllers and a second cluster on

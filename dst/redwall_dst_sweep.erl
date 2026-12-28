@@ -65,6 +65,8 @@ core() ->
             {peace_coordinator_changes, correct(fun T:coordinator_changes/2)},
             {rate_calm, correct(fun T:rate_calm/2)},
             {rate_faults, fun(Seed) -> T:rate(Seed, #{}) end},
+            {batcher_calm, correct(fun T:batcher_calm/2)},
+            {batcher_faults, correct(fun T:batcher_faults/2)},
             {second_cluster, correct(fun T:second_cluster/2)},
             {peace_second_cluster, fun T:peace_second_cluster/1},
             {preempt_controller_faults, correct(fun T:preempt_controller/2)},

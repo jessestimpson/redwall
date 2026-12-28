@@ -36,6 +36,7 @@ documents state where redwall departs from the two sources.
 | [src/redwall_sequencer.erl](../src/redwall_sequencer.erl) | The rules of the Sequencer for the versions, as functions |
 | [src/redwall_resolver.erl](../src/redwall_resolver.erl) | The conflict check of the Resolver, as functions on two ETS tables |
 | [src/redwall_epoch.erl](../src/redwall_epoch.erl) | The process of an epoch: the Sequencer, the Resolver and the Proxy |
+| [src/redwall_version_batcher.erl](../src/redwall_version_batcher.erl) | The read version batcher: the process of a node that asks the Proxy for the read versions of the transactions of the node |
 | [src/redwall_rate.erl](../src/redwall_rate.erl) | The lag of the StorageServers and the rate that it allows, as functions |
 | [src/redwall_sampler.erl](../src/redwall_sampler.erl) | The process that reads the versions of the StorageServers for the process of an epoch |
 | [src/redwall_storage.erl](../src/redwall_storage.erl) | The StorageServer |

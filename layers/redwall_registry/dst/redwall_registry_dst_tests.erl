@@ -114,21 +114,22 @@ node_stays_down_test_() ->
 %% Runs in which a partition prevents the formation of the coordinators until
 %% the last operation. The victim then runs at the end of the run. Before
 %% 2026-12-26 the harness stopped the victim for the rest of the run, the
-%% coordinators could not form their cluster, and both seeds violated
-%% `final'.
+%% coordinators could not form their cluster, and such a run violated
+%% `final'. A change of the processes of a cluster changes the seeds that
+%% reach this state. The seeds are from a search on 2026-12-27.
 not_formed_test_() ->
     {timeout, ?TIMEOUT, fun() ->
-        Stats = sweep("not formed", [200010, 200020], #{restart_at_end => false}),
+        Stats = sweep("not formed", [31, 35], #{restart_at_end => false}),
         ?assertEqual(2, maps:get(not_formed, Stats, 0), Stats)
     end}.
 
 %% Runs in which the lease of a node with registered processes ends. With
-%% the kill in `redwall_registry_lease' turned off by hand on 2026-12-25,
-%% each of these seeds violated `unique' or `final'. The seeds 14, 23 and 40
-%% of `faults_1_test_' and `faults_2_test_' did so too.
+%% the kill in `redwall_registry_lease' turned off by hand on 2026-12-27,
+%% each of these seeds violated `unique' or `final', and no other seed from 1
+%% to 600 did. A change of the processes of a cluster changes these seeds.
 lease_ends_test_() ->
     {timeout, ?TIMEOUT, fun() ->
-        sweep("lease ends", [104, 107, 263, 273, 297, 348, 378, 407, 427, 440, 441, 450, 502, 565, 624, 647, 649, 697, 712, 719], #{})
+        sweep("lease ends", [42, 125, 130, 142, 162, 165, 197, 255, 304, 317, 323, 326, 329, 332, 354, 430, 474, 542, 554, 557], #{})
     end}.
 
 %% Runs with faults and kills of `redwall_registry_monitor' and

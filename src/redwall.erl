@@ -445,6 +445,9 @@
     %% place of `proxy' and `storage'. See `redwall_cluster'.
     cluster => redwall_cluster:name(),
     proxy => server(),
+    %% The read version batcher of this node. See
+    %% `redwall_version_batcher'.
+    version_batcher => atom() | pid(),
     storage => storage(),
     direct => boolean(),
     retry_delay_ms => number(),
@@ -536,6 +539,11 @@ stop_cluster(Name) ->
 %% is 1,000. FoundationDB has the transaction option `max_retry_delay' for
 %% it. FoundationDB has no option for the first backoff.
 %%
+%% `version_batcher' is a process of {@link redwall_version_batcher} on this
+%% node, which asks the Proxy for the read versions. A database of a cluster
+%% uses the process of the cluster on this node. Without the option, each
+%% transaction of a database with the option `proxy' asks the Proxy itself.
+%%
 %% `profile' is `default' or `ets'. See "Profiles" in the module
 %% documentation. The default is `default'. Each option above replaces the
 %% option of the profile.
@@ -549,6 +557,7 @@ open(Servers = #{proxy := _, storage := _}) ->
     Options = maps:with(
         [
             proxy,
+            version_batcher,
             storage,
             direct,
             retry_delay_ms,
@@ -583,7 +592,11 @@ open() ->
 local(Cluster) ->
     Worker = redwall_cluster:worker(Cluster),
     _ = whereis(Worker) =:= undefined andalso error({no_worker, Cluster}),
-    #{proxy => fun() -> local_proxy(Worker) end, storage => fun() -> local_storages(Worker) end}.
+    #{
+        proxy => fun() -> local_proxy(Worker) end,
+        version_batcher => redwall_cluster:version_batcher(Cluster),
+        storage => fun() -> local_storages(Worker) end
+    }.
 
 local_proxy(Worker) ->
     case redwall_worker:db_info(Worker) of

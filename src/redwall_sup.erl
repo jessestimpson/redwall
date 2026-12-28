@@ -12,6 +12,10 @@
 %% StorageServer of the cluster on this node, if the configuration of the
 %% cluster has the keys `coordinator', `worker' and `storage'.
 %%
+%% A cluster with a worker on this node also has a read version batcher
+%% (`redwall_version_batcher'), with the options of the key
+%% `version_batcher'. With `version_batcher => false', it has none.
+%%
 %% The key `sessions' gives the worker the option `session' and the
 %% candidate of the worker the option `sessions'. See `redwall_session'.
 %%
@@ -77,9 +81,10 @@ init(top) ->
 init({cluster, Name, Config}) ->
     Backend = backend_children(Name, Config),
     Servers = servers(Name, Config),
+    Batcher = version_batcher_children(Name, Config),
     Worker = worker_children(Name, Config, Servers),
     Storage = storage_children(Name, Config, Servers),
-    {ok, {#{strategy => one_for_one}, Backend ++ Worker ++ Storage}}.
+    {ok, {#{strategy => one_for_one}, Backend ++ Batcher ++ Worker ++ Storage}}.
 
 cluster_child(Name, Config) when is_atom(Name), is_map(Config) ->
     ok = check_coordinators(Name, Config),
@@ -122,6 +127,16 @@ servers(Name, #{coordinators := Servers}) ->
     {ok, redwall_cluster:servers(Name, Servers)};
 servers(_Name, #{}) ->
     undefined.
+
+%% A database of the cluster needs the worker of this node, so a node without
+%% a worker needs no read version batcher.
+version_batcher_children(_Name, #{version_batcher := false}) ->
+    [];
+version_batcher_children(Name, Config = #{worker := _}) ->
+    Options = (maps:get(version_batcher, Config, #{}))#{name => redwall_cluster:version_batcher(Name)},
+    [#{id => redwall_version_batcher, start => {redwall_version_batcher, start_link, [Options]}}];
+version_batcher_children(_Name, #{}) ->
+    [].
 
 worker_children(Name, Config = #{worker := Options}, Servers) ->
     WithSessions = with_sessions(Options, Config),

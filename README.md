@@ -253,6 +253,7 @@ the complete interface.
 | ClusterController | Monitors the roles and recruits the Sequencer | [redwall_cluster_controller](src/redwall_cluster_controller.erl), [redwall_worker](src/redwall_worker.erl) |
 | Sequencer | Assigns versions and performs the recovery | [redwall_epoch](src/redwall_epoch.erl), [redwall_sequencer](src/redwall_sequencer.erl), [redwall_recovery](src/redwall_recovery.erl) |
 | Proxy | Gives read versions and commits transactions | [redwall_epoch](src/redwall_epoch.erl) |
+| Read version batcher | Asks the Proxy for the read versions of the transactions of a node, with one request for several transactions | [redwall_version_batcher](src/redwall_version_batcher.erl) |
 | Resolver | Checks a transaction for conflicts | [redwall_epoch](src/redwall_epoch.erl), [redwall_resolver](src/redwall_resolver.erl) |
 | LogServer | Stores the log records of an epoch | [redwall_log](src/redwall_log.erl) |
 | StorageServer | Stores data and answers reads at a version | [redwall_storage](src/redwall_storage.erl), [redwall_storage_watches](src/redwall_storage_watches.erl), with a storage engine: [redwall_storage_engine](src/redwall_storage_engine.erl), [redwall_storage_ets](src/redwall_storage_ets.erl) |
@@ -284,8 +285,8 @@ Each module also has its design in its module documentation.
 
 | Level | What it checks | Command |
 |---|---|---|
-| Unit tests | Each module, and clusters on one node, on two Erlang nodes and on four Erlang nodes. 164 tests | `make test` |
-| Mutations | The 7 unit tests with random inputs that VERIFIED.md names can fail. Each of 9 changes of the source makes one of these tests fail | `make mutations` |
+| Unit tests | Each module, and clusters on one node, on two Erlang nodes and on four Erlang nodes. 174 tests | `make test` |
+| Mutations | The 8 unit tests with random inputs that VERIFIED.md names can fail. Each of 10 changes of the source makes one of these tests fail | `make mutations` |
 | Unit tests of `redwall_peace`, `redwall_ra` and `redwall_postgres` | The coordinated state in a peace cluster, on one node and on two Erlang nodes. The coordinated state in a ra cluster, on one node and on three Erlang nodes. The coordinated state in PostgreSQL, on one node and on three Erlang nodes, and with a failover of PostgreSQL. | `make coordinators` |
 | Unit tests of `redwall_erlfdb` | The coordinated state in FoundationDB, on one node and on three Erlang nodes. | `make coordinators-erlfdb` |
 | Simulation | The whole system under the scheduler and the simulated network of [eta](https://github.com/jessestimpson/eta), with kills, partitions, disconnects and delayed messages, with planted defects. | `make dst` |
@@ -335,12 +336,12 @@ in memory, and a message between two nodes has no network delay.
 
 | Operation | Clients | Operations per second | p50 |
 |---|---|---|---|
-| Transaction with one write | 1 | 11,164 | 89 us |
-| Transaction with one write | 64 | 111,301 | 554 us |
-| Transaction with one read and one write | 64 | 36,304 | 1,738 us |
-| Read of one key by message | 1 | 32,559 | 31 us |
-| 5 async reads by message, as one operation | 1 | 13,878 | 73 us |
-| Read of one key on the node of the StorageServer | 1 | 570,694 | 2 us |
+| Transaction with one write | 1 | 11,356 | 88 us |
+| Transaction with one write | 64 | 104,140 | 595 us |
+| Transaction with one read and one write | 64 | 42,778 | 1,490 us |
+| Read of one key by message | 1 | 35,489 | 28 us |
+| 5 async reads by message, as one operation | 1 | 13,863 | 74 us |
+| Read of one key on the node of the StorageServer | 1 | 559,501 | 2 us |
 
 ## Development
 
