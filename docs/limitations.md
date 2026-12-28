@@ -39,9 +39,11 @@ recruits a new epoch.
 
 ### Batches and the commit rate
 
-A commit waits for the time of a batch, 1 ms by default, also when no other
-transaction arrives. The time does not change with the load. A batch has no
-limit in bytes.
+A transaction that arrives while an earlier batch is in progress waits in the
+open batch. The wait ends when the earlier batch ends, or after the time of a
+batch, 1 ms by default. A transaction at an idle Proxy does not wait. The time
+of a batch does not change with the load. A batch has no limit in bytes. See
+"Batches" in [transactions.md](transactions.md).
 
 The slowest StorageServer limits the commits of the whole cluster. The
 target of its lag is 200 ms. A StorageServer that copies, or that has not
