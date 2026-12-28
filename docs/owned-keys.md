@@ -311,7 +311,7 @@ with 100,000 owned keys and a batch of 100:
 
 | Time of one read | A wait for each read before the next one | Every read of a batch started before the first wait |
 |---|---|---|
-| 25 us, the p50 of a read by message in the benchmark of the README, on one computer | 2.5 s | 0.7 s, from the measurement of 100 reads in [client.md](client.md#futures) |
+| 31 us, the p50 of a read by message in the benchmark of the README, on one computer | 3.1 s | 0.7 s, from the measurement of 100 reads in [client.md](client.md#futures) |
 | 500 us, assumed for a network | 50 s | 0.5 s, and the work of the StorageServer |
 
 Each transaction of the cleanup also reads its ownership rows, gets a read

@@ -27,7 +27,7 @@ some choices being provided within this repository, in [coordinators/](coordinat
 - [redwall_ra](coordinators/redwall_ra): Raft consensus via [ra](https://github.com/rabbitmq/ra)
 
 At its current stage of development, Redwall is focused on in-memory use cases
-embdedded into your application's Erlang and Elixir runtime. Durability is not yet provided.
+embedded into your application's Erlang and Elixir runtime. Durability is not yet provided.
 
 The directory [layers/](layers) has some applications built on Redwall:
 
@@ -63,7 +63,7 @@ VERIFIED.md first.
 | Selection of a storage engine for a cluster | Done: the interface of an engine, and the setting `storage_engine`. Redwall has one engine, `ets`, with the data in memory |
 | Data on disk | Not done. No storage engine writes to disk, and the LogServers do not. Only the Coordinators write to disk |
 | Shards of the key space | Not done |
-| The whole API of erlfdb | In progress. See "Limitations" |
+| The whole API of erlfdb | In progress. See [docs/limitations.md](docs/limitations.md) |
 
 ## Example
 
@@ -75,10 +75,10 @@ can be independently organized across a set of nodes as you see fit.
 In this example, we'll start the cluster `main` on a single node called `a@host`,
 which expects to be one of a cluster of 3 nodes.
 
-The config `coordiator`, `worker`, and `storage` each define a separate role of
+The config `coordinator`, `worker`, and `storage` each define a separate role of
 a process in Redwall. `coordinators` defines the set of nodes expected in the cluster.
 
-This example uses `redwall_peace` for the coordiantors' consensus.
+This example uses `redwall_peace` for the coordinators' consensus.
 
 ```erlang
 {deps, [
@@ -111,7 +111,7 @@ Once the Redwall cluster is created, the cluster can be formed:
 2. Call `redwall_peace:form([{c1, 'a@host'}, {c2, 'b@host'}, {c3, 'c@host'}])`
    once, on one node.
 
-THe cluster is now ready to process transactions:
+The cluster is now ready to process transactions:
 
 ```erlang
 Db = redwall:open(#{cluster => main}),
@@ -283,7 +283,7 @@ Each module also has its design in its module documentation.
 ## Verification
 
 | Level | What it checks | Command |
-|---|---|---|---|
+|---|---|---|
 | Unit tests | Each module, and clusters on one node, on two Erlang nodes and on four Erlang nodes. 164 tests | `make test` |
 | Mutations | The 7 unit tests with random inputs that VERIFIED.md names can fail. Each of 9 changes of the source makes one of these tests fail | `make mutations` |
 | Unit tests of `redwall_peace`, `redwall_ra` and `redwall_postgres` | The coordinated state in a peace cluster, on one node and on two Erlang nodes. The coordinated state in a ra cluster, on one node and on three Erlang nodes. The coordinated state in PostgreSQL, on one node and on three Erlang nodes, and with a failover of PostgreSQL. | `make coordinators` |
@@ -330,17 +330,17 @@ supports no entry of [VERIFIED.md](VERIFIED.md).
 
 `make bench` runs a cluster of 7 Erlang nodes on one computer
 ([bench/redwall_bench.erl](bench/redwall_bench.erl)). Each value is
-the median of 3 runs on 2026-12-27 on a computer with 10 cores. The cluster has the storage engine `ets`, so every node keeps its data
+the median of 3 runs on 2026-12-27 on a computer with 10 cores and AC power. The cluster has the storage engine `ets`, so every node keeps its data
 in memory, and a message between two nodes has no network delay.
 
 | Operation | Clients | Operations per second | p50 |
 |---|---|---|---|
-| Transaction with one write | 1 | 11,329 | 87 us |
-| Transaction with one write | 64 | 102,151 | 611 us |
-| Transaction with one read and one write | 64 | 34,299 | 1,848 us |
-| Read of one key by message | 1 | 33,857 | 30 us |
-| 5 async reads by message, as one operation | 1 | 13,728 | 74 us |
-| Read of one key on the node of the StorageServer | 1 | 563,025 | 2 us |
+| Transaction with one write | 1 | 11,164 | 89 us |
+| Transaction with one write | 64 | 111,301 | 554 us |
+| Transaction with one read and one write | 64 | 36,304 | 1,738 us |
+| Read of one key by message | 1 | 32,559 | 31 us |
+| 5 async reads by message, as one operation | 1 | 13,878 | 73 us |
+| Read of one key on the node of the StorageServer | 1 | 570,694 | 2 us |
 
 ## Development
 
