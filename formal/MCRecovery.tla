@@ -29,6 +29,14 @@ NeverKeep ==
 \* The StorageServer removes a record.
 NeverRollback == ~ssRolled
 
+\* The StorageServer can apply a record that a recovery copied, from a
+\* LogServer of the later epoch: the action SSApply is enabled.
+NeverStoreCopy ==
+    ~(\E l \in Logs, v \in Versions :
+        /\ HasRecord(ssEpoch, l, v)
+        /\ v <= rv[ssEpoch]
+        /\ prevOf[Origin(ssEpoch, v)][v] = ssVersion)
+
 \* A client receives a read version of the second epoch.
 NeverReadSecondEpoch ==
     ~(\E r \in Reads : rVer[r] # 0 /\ rEpoch[r] = 2)

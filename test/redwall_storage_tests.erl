@@ -21,6 +21,7 @@ storage_test_() ->
         fun(Servers) -> {timeout, 30, fun() -> removal_after_window(Servers) end} end,
         fun(Servers) -> {timeout, 60, fun() -> copy(Servers) end} end,
         fun(Servers) -> {timeout, 60, fun() -> copy_without_logs(Servers) end} end,
+        fun(Servers) -> {timeout, 60, fun() -> copied_by_recovery(Servers) end} end,
         fun(Servers) -> {timeout, 60, fun() -> pop(Servers) end} end,
         fun(Servers) -> {timeout, 60, fun() -> reset(Servers) end} end,
         fun(Servers) -> {timeout, 30, fun() -> committed_at_epoch_end(Servers) end} end,
@@ -686,8 +687,8 @@ copy(Servers) ->
     ?assertMatch(#{version := 0, copying := true}, redwall_storage:info(Alone)),
     [exit(Storage, kill) || Storage <- [First, FromLog, Second, Third, Alone]].
 
-%% A StorageServer copies the data at a version below the end version of an
-%% ended epoch, and no LogServer of that epoch runs. It asks its peers again
+%% A StorageServer copies the data at a version below the previous epoch's
+%% end version of the next epoch, and no LogServer of that epoch runs. It asks its peers again
 %% at the next interval, and not at the second tenth interval, which is
 %% after 20 seconds here. The nightly sweep of the simulation found the wait
 %% on 2026-12-27.
@@ -696,19 +697,43 @@ copy_without_logs(Servers) ->
     First = storage(Servers),
     {ok, 2} = redwall_epoch:commit(P1, #{writes => [{x, 1}]}),
     {ok, 3} = redwall_epoch:commit(P1, #{writes => [{x, 2}]}),
+    {ok, 4} = redwall_epoch:commit(P1, #{writes => [{x, 3}]}),
     {P2, _} = epoch(Servers),
-    {ok, 1003} = redwall_epoch:read_version(P2),
-    ok = await_version(First, 1003),
+    {ok, 1004} = redwall_epoch:read_version(P2),
+    ok = await_version(First, 1004),
     [exit(redwall_log:ref(Log), kill) || Log <- Logs],
     %% The first peer offers a copy at the version 2 once. It then has no
     %% data.
     Behind = spawn_link(fun() -> offer_once(2, [{x, 2, 1}]) end),
     {ok, Second} = redwall_storage:start(#{coordinators => Servers, poll_ms => 1000, peers => [Behind, First]}),
-    ok = await_version(Second, 1003),
+    ok = await_version(Second, 1004),
     ?assertMatch(#{copies := 2, copying := false}, redwall_storage:info(Second)),
-    ?assertEqual({ok, 2}, redwall_storage:read(Second, x, 1003)),
+    ?assertEqual({ok, 3}, redwall_storage:read(Second, x, 1004)),
     exit(P2, kill),
     [exit(Storage, kill) || Storage <- [First, Second]].
+
+%% A StorageServer has the previous epoch's end version of the next epoch,
+%% and no LogServer of the ended epoch runs. The recovery has copied the
+%% last record of the ended epoch to the LogServers of the next epoch, and
+%% the StorageServer reads the record there. It has no peer with a later
+%% copy. The nightly sweep of the simulation found on 2026-12-28 that every
+%% StorageServer waited for the ended epoch without an end.
+copied_by_recovery(Servers) ->
+    {P1, Logs} = epoch(Servers),
+    {ok, 2} = redwall_epoch:commit(P1, #{writes => [{x, 1}]}),
+    {ok, 3} = redwall_epoch:commit(P1, #{writes => [{x, 2}]}),
+    {P2, _} = epoch(Servers),
+    {ok, 1003} = redwall_epoch:read_version(P2),
+    [exit(redwall_log:ref(Log), kill) || Log <- Logs],
+    Behind = spawn_link(fun() -> offer_once(2, [{x, 2, 1}]) end),
+    {ok, Storage} = redwall_storage:start(#{coordinators => Servers, poll_ms => 5, peers => [Behind]}),
+    ok = await_version(Storage, 1003),
+    ?assertMatch(#{copies := 1, copying := false, epoch := 2}, redwall_storage:info(Storage)),
+    ?assertEqual({ok, 1}, redwall_storage:read(Storage, x, 2)),
+    ?assertEqual({ok, 2}, redwall_storage:read(Storage, x, 3)),
+    ?assertEqual({ok, 2}, redwall_storage:read(Storage, x, 1003)),
+    exit(P2, kill),
+    exit(Storage, kill).
 
 %% A peer that offers a copy at `Version' with one page.
 offer_once(Version, Rows) ->

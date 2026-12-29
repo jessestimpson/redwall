@@ -196,6 +196,11 @@ it. Two processes that use one transaction at the same time get no error.
 The client raises the error 1037 when the Proxy does not answer. The client
 of FoundationDB waits for a new Proxy.
 
+Only a database that `redwall:open/1` opened with the option `cluster` or
+`version_batcher` uses a read version batcher. The application `etx` opens its
+database with the option `proxy`, so each transaction of `etx` asks the Proxy
+itself.
+
 ### Futures and watches
 
 Only the process that started an operation can wait for its future. A

@@ -29,8 +29,9 @@
 %%   `undefined' before the first epoch.</li>
 %% <li>`old' holds the log systems of the epochs that have ended, newest
 %%   first. Each has `end_version', the Recovery Version that ended the
-%%   epoch. StorageServers read the records up to that version from these
-%%   LogServers.</li>
+%%   epoch. A StorageServer reads the records up to the previous epoch's
+%%   end version of the next epoch from these LogServers. It reads the
+%%   records after that version from the LogServers of the next epoch.</li>
 %% <li>`controller' is `{Term, Pid}': the number of elections of a
 %%   ClusterController, and the process that won the last election. See
 %%   {@link redwall_cluster_controller}.</li>
@@ -125,12 +126,19 @@
     %% Where the LogServers of the epoch keep their records
     %% (`redwall_log:durability/0'). A log system without the key has
     %% LogServers that keep their records in memory.
-    durability => memory | disk
+    durability => memory | disk,
+    %% Each LogServer of the epoch started with the records above this
+    %% version, up to the Recovery Version. A StorageServer with a version
+    %% at or above it does not need the LogServers of the previous epoch. A
+    %% log system of a redwall before 2026-12-28 does not have the key.
+    previous_epoch_end_version => version()
 }.
 
 -type old_log_system() :: #{
     epoch := epoch(),
     logs := [term()],
+    durability => memory | disk,
+    previous_epoch_end_version => version(),
     end_version := version()
 }.
 

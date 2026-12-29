@@ -86,6 +86,7 @@
     max_watches :: non_neg_integer(),
     watch_trigger :: boolean(),
     committed_at_epoch_end :: boolean(),
+    follow_at_pev :: boolean(),
     %% The number of answers `{ok, Version}' and of answers `timed_out' to
     %% a watch.
     watches_fired = 0 :: non_neg_integer(),

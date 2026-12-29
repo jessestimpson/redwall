@@ -191,8 +191,9 @@ behaviour assumed.
 ### Logging protocol and recovery: the model
 
 The model is `Recovery.tla`. Every config has 3 LogServers and a `Gap` of 2. A
-recovery needs the answer of 1 LogServer. The model does not have the copy of
-records to the new LogServers. `K3` to `K5` cover the copy in the code.
+recovery needs the answer of 1 LogServer. In the model, each new LogServer has
+every record that the recovery must copy. `K3` to `K5` cover the copy in the
+code.
 
 | Id | Property | Method | Bound |
 |---|---|---|---|
@@ -283,7 +284,7 @@ rule of the model. `T1` states the rule for the Resolver.
 | Id | Property | Method | Bound |
 |---|---|---|---|
 | `X1` | `no_conflict`. No acknowledged transaction read a key that another acknowledged transaction wrote between the read version and the commit version of the first one. | `SIM` | Every run. Transactions have read keys, read ranges, sets and clears from 4 keys. In `conflict_test_`, 2 transactions read and write one key at the same time: in 20 seeds the run passes, and with the planted defect `no_check` `no_conflict` fails. |
-| `X2` | `read_version_order`. A read version is at or above the commit version of every transaction that was acknowledged before the client asked for it, in any epoch. | `SIM` | Every run. |
+| `X2` | `read_version_order`. A read version is at or above the commit version of every transaction that was acknowledged before the client asked for it, in any epoch. | `SIM`, `GEN` | `SIM`: every run. In 160 runs, 60 without faults and 100 with faults, the clients of a node ask through one `redwall_version_batcher` process with a `depth` of 1 to 4. The runs with faults also kill this process. `GEN`: `random_test` in `test/redwall_version_batcher_tests.erl`, 200 random schedules of 60 steps for one `redwall_version_batcher` process with a `depth` of 1 to 4. The test process is the Proxy, and answers a request with the highest version that was acknowledged when the request arrived. |
 | `X3` | `read_value`. A read of a key at a read version returns the write of the acknowledged transaction with the highest commit version at or below the read version, or a later write at or below the read version whose client received no answer. | `SIM` | Every run. |
 | `X4` | `own_writes`. Before the commit, the reads of a transaction return its sets and its clears. After a failed commit, `on_error/2` leaves a transaction without a read version and without a mutation. | `SIM`, `GEN` | `SIM`: every run. `GEN`: `range_options_random` in `test/redwall_tests.erl`, the range reads of 60 transactions with 0, 4 or 8 random sets, clears and clears of a range. |
 | `X5` | `X1` to `X4`, `G1`, `G2`, `C1` and the options `reverse` and `limit` of `C2` hold with keys of 4 types: a number, an atom, a tuple and a binary. They hold when two clients use two forms of one key that are equal and not identical: `1` and `1.0`, and `{k, 3}` and `{k, 3.0}`. | `SIM` | 210 runs with mixed keys: 40 without faults, 70 with faults, 40 with ClusterControllers and faults, 30 with the pop and kills of StorageServers, and 30 with a peace cluster and faults. These runs have no `redwall:get_key/2` and no watch. No key is a list or a map. |
@@ -374,7 +375,7 @@ rule of the model. `T1` states the rule for the Resolver.
 
 | Id | Property | Method | Bound |
 |---|---|---|---|
-| `N1` | The same seed gives the same trace, the trace replays, and the audit of eta reports nothing. | `SIM` | 131 seeds in 10 tests, 3 runs each: 3 seeds of the runs with preemption points, 16 seeds of the runs with sessions, of which 4 with owned keys and 4 with ends of sessions by `redwall_session:close/2`, 6 with a limit of the commit rate, 20 seeds of the basic runs, 24 with ClusterControllers, of which 6 with two clusters, 18 with a peace cluster, of which 6 with changes of the coordinators, 12 with the pop, 12 with watches, 12 with mixed keys and 8 with clears of the keys of the watches and with late watches. |
+| `N1` | The same seed gives the same trace, the trace replays, and the audit of eta reports nothing. | `SIM` | 137 seeds in 11 tests, 3 runs each: 6 seeds of the runs with a read version batcher, 3 seeds of the runs with preemption points, 16 seeds of the runs with sessions, of which 4 with owned keys and 4 with ends of sessions by `redwall_session:close/2`, 6 with a limit of the commit rate, 20 seeds of the basic runs, 24 with ClusterControllers, of which 6 with two clusters, 18 with a peace cluster, of which 6 with changes of the coordinators, 12 with the pop, 12 with watches, 12 with mixed keys and 8 with clears of the keys of the watches and with late watches. |
 
 ## Simulation runs
 
@@ -402,9 +403,10 @@ name does not contain `is_found`.
 | Sessions with ClusterControllers and the pop: no faults, cuts of a worker node only, every fault, and partitions between ClusterController nodes | 30, 100, 100 and 50 |
 | Owned keys: cuts of a worker node and kills of a leader during a cleanup, and every fault | 100 and 50 |
 | A limit of the commit rate: no faults, and faults | 60 and 100 |
+| A read version batcher on each node with clients: no faults, and faults | 60 and 100 |
 | Sessions in which clients call `redwall_session:close/2`: no faults, cuts of a worker node only, and every fault | 30, 100 and 100 |
 | 3 worker nodes with ClusterControllers and faults (`E4`) | 100 |
-| Determinism | 131 |
+| Determinism | 137 |
 
 A sweep of 24,900 further seeds on 2026-12-14 found no violation after
 the change of `recovered/3`. The sweep is a single run, and the entries
@@ -415,8 +417,9 @@ change.
 
 Every run has:
 
-- 80 operations, and 160 in the runs with a limit of the commit rate and in
-  the runs with owned keys, and in `disconnects_test_`
+- 80 operations, and 160 in the runs with a limit of the commit rate, in
+  the runs with owned keys, in the runs with a read version batcher and in
+  `disconnects_test_`
 - 3 LogServers for each epoch. In the runs with 3 worker nodes, an epoch
   has 1 or 2 LogServers if 1 or 2 workers run at its start
 - 1 LogServer in 2 with one record in each answer to a StorageServer
@@ -439,11 +442,11 @@ Every run has:
 
 | Method | Changes that the method must reject | Count |
 |---|---|---|
-| `TLC` | Configs with a planted bug. Each config produces a counterexample. | 25: 6 of Recovery, 3 of Resolver, 3 of Watch, 7 of Session, 6 of Owned |
-| `TLC` | Reachability configs. Each config reaches a state that the properties depend on. | 33 |
+| `TLC` | Configs with a planted bug. Each config produces a counterexample. | 26: 7 of Recovery, 3 of Resolver, 3 of Watch, 7 of Session, 6 of Owned |
+| `TLC` | Reachability configs. Each config reaches a state that the properties depend on. | 34 |
 | `SIM` | Planted defects in the code or in the harness. Each one is found by an invariant or by a check at the end of a run. `watch_no_trigger` and `watch_no_verify` are also found in the runs with clears, and `watch_no_trigger` in the runs of `H6`. `row_before_history` is found only in a run with preemption points: at seed 13 of the runs with the pop of `G4`, and in none of the 60 runs of seeds 1 to 60 without the option. `version_before_rows` is found in the same way, at seed 17. The 3 planted defects of the sessions are found in the runs of `S1`: `session_long_lease` and `session_no_fence` by `session_lease`, and `session_no_end` by `session_final`. The 6 planted defects of the owned keys are found in the first runs of `S7`, at seed 4 or below: `owned_keep_row` by `owned_rows`, `owned_no_end_record`, `owned_no_check` and `owned_clear_record` by `owned_abandoned`, `owned_clear_foreign` by `owned_kept`, and `owned_no_cleanup` by `owned_final`. The 3 planted defects of `redwall_session:close/2` are found in the runs of `S11` with cuts: `session_close_held` at seed 2 and `session_close_answer` at seed 27 by `session_lease`, and `session_close_early` at seed 2 by `session_closed`. `rate_commit` is found by `rejected_not_in_log`, and `rate_lose` by `commit_answered`. `no_push_order` is found by `chain` at seed 35 of the runs of `disconnects_test_`. `no_widening` is found by `log_copies` of `E4`, at seed 2 of the runs with 3 worker nodes. `ack_early` is found by `kcv_below_dv` of `K6` at seed 1, and by `durable` of `K1`. | 48 |
 | `SIM` | Defects that were planted in the source on 2026-11-23 and are not in the repository. 4 more defects of that day were in the mapped range read, which redwall no longer has | 2 |
-| `GEN` | Mutations of the source ([test/mutations.sh](test/mutations.sh)): 4 for `T3`, one for each test, 1 for `C1`, 2 for `C2`, 1 for `X4` and 1 for `C5` | 9 |
+| `GEN` | Mutations of the source ([test/mutations.sh](test/mutations.sh)): 4 for `T3`, one for each test, 1 for `C1`, 2 for `C2`, 1 for `X2`, 1 for `X4` and 1 for `C5` | 10 |
 | `PORC` | Planted defects of the simulation whose history Porcupine rejects: `no_check`, `no_range_check`, `no_batch_check`, `no_write_range`, `no_equal_keys`, `no_confirm`, `no_report`, `no_clear` and `no_copy_rows`. For each one, Porcupine accepts the history of the same seed without the defect. | 9 |
 | `TRACE` | Planted defects of the simulation whose trace TLC rejects: `ack_early`, `no_cas`, `no_report`, `no_push_order`, `no_confirm` and `no_rollback`. For each one, TLC accepts the trace of the same seed without the defect. | 6 |
 | `TRACE` | Planted defects of the sessions whose trace TLC rejects against `Session.tla`: `session_long_lease` at a `Receive` action of seed 1, `session_no_fence` at a `JobCommit` action of seed 12, `session_close_held` at a `Close` action of seed 2, `session_close_answer` at a `Receive` action of seed 27, and `session_close_early` at a `ReceiveClosed` action of seed 2. For each one, TLC accepts the trace of the same seed without the defect. An invariant of the simulation is also violated in each of the 5 rejected runs. | 5 |
@@ -552,7 +555,7 @@ this file is also not verified. [docs/verification.md](docs/verification.md),
   ranges, with one version for each key.
 - In the simulation, a read that returns no value is accepted when a
   transaction without a known result cleared the key at any version.
-- 104 of the 119 simulation tests replace the peace cluster with one
+- 106 of the 123 simulation tests replace the peace cluster with one
   process.
 - In the runs of `G4`, the harness does not check `G1` and `G2` while a
   StorageServer waits at a preemption point. The tables then have a part

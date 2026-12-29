@@ -10,7 +10,7 @@
 | Simulation | The LogServer, the recovery, the Sequencer, the Resolver, the Proxy and the StorageServer under the scheduler and the simulated network of eta, with kills, partitions, disconnects and delayed messages. Changes and replacements of the coordinators, and two clusters on the same nodes. Sessions and owned keys | `make dst` | about 13 minutes |
 | Model checking | The logging protocol, the recovery, the read versions, the StorageServer and the Resolver, with 3 epochs, the watch, the sessions, and the owned keys of a session | `make tlc` | about 13 minutes |
 
-The models have 25 planted bugs. TLC finds a counterexample for each. See
+The models have 26 planted bugs. TLC finds a counterexample for each. See
 [formal/README.md](../formal/README.md).
 
 ## Dependencies
@@ -282,7 +282,7 @@ operations of the 52 earlier tests are unchanged:
 | The same seed gives the same trace, the trace replays, and the audit of eta reports nothing | 12 seeds with mixed keys and 8 seeds with clears and late watches, 3 runs each | Pass |
 | Planted defect `no_equal_keys`: the Resolver compares the keys and the bounds of its rows with `=:=` | Seeds from 1, mixed keys | Found at seed 1, `no_conflict`. Not found with the packed keys in 300 seeds with faults and 100 seeds without faults |
 | Planted defect `no_push_order`: a LogServer stores a record whose previous record has not arrived | Seeds from 1, runs with faults | Found at seed 48, `chain`. Also found at seed 48 when every Proxy has a `batch_depth` of 1 |
-| Planted defect `no_copy_rows`: a StorageServer stores no row of a copy | Seeds from 1, runs with faults | Found at seed 9, `replicas_agree`, and at seed 15, `read_value` |
+| Planted defect `no_copy_rows`: a StorageServer stores no row of a copy | Seeds from 1, runs with faults | Found at seed 14, `own_writes`, at seed 15, `replicas_agree`, and at seed 27, `read_value` (2026-12-28) |
 | Planted defect `watch_no_trigger` with clears | Seeds from 1, runs without faults | Found at seed 1, `watch_fires` |
 | Planted defect `watch_no_verify` with clears | Seeds from 1, runs with faults | Found at seed 1, `watch_change` |
 | Planted defect `watch_no_trigger` with late watches | Seeds from 1, with and without the pop | Found at seed 1 in both kinds of run, `watch_fires` of a late watch |
@@ -390,7 +390,7 @@ writes does not find the older version.
 
 | Runs with the planted defect | Result |
 |---|---|
-| The pop and kills of StorageServers, with `preempt => 0.3` | Found at seed 55, by `own_writes` |
+| The pop and kills of StorageServers, with `preempt => 0.3` | Found at seed 11, by `read_value` |
 | The same seed without the option | No violation |
 | Seeds 1 to 60 without the option | No violation |
 | ClusterControllers and faults, with `preempt => 0.3`, seeds 1 to 300 (run on 2026-11-27, before the step of a scan was a preemption point) | No violation |
@@ -402,7 +402,7 @@ not find the rows.
 
 | Runs with the planted defect | Result |
 |---|---|
-| The pop and kills of StorageServers, with `preempt => 0.3` | Found at seed 5, by `read_value` |
+| The pop and kills of StorageServers, with `preempt => 0.3` | Found at seed 8, by `read_value` |
 | The same seed without the option | No violation |
 | Seeds 1 to 60 without the option | No violation |
 
@@ -709,12 +709,19 @@ Results of `make dst` on 2026-12-25:
 
 | Test | Runs | Result |
 |---|---|---|
-| `closes_calm_test_` | 30 seeds, no faults | No violation. Each of the 98 calls returned `ok` within 500 ms, which is the `grace_ms`. 65 checks in a transaction. 218 sessions opened, 57 reported ends |
+| `closes_calm_test_` (run on 2026-12-28) | 30 seeds, no faults | No violation. Each of the 98 calls returned `ok`, and 96 of them returned within 500 ms, which is the `grace_ms`. 64 checks in a transaction. 216 sessions opened, 55 reported ends |
 | `closes_cuts_1_test_`, `closes_cuts_2_test_` | 100 seeds, cuts of a worker node only | No violation. 315 calls returned `ok`, 300 of them within 500 ms. 246 checks in a transaction. 812 sessions opened, 288 reported ends |
 | `closes_faults_1_test_`, `closes_faults_2_test_` | 100 seeds, every fault | No violation. 288 calls returned `ok`, 287 of them within 500 ms. No call had another result. 34 checks in a transaction. 654 sessions opened, 85 reported ends, 232 kills of a worker node |
 | Planted defect `session_close_held`: a worker that ends its session keeps its lease | Seeds from 1, cuts only | Found at seed 2, `session_lease` |
 | Planted defect `session_close_answer`: a worker that ends its session accepts an answer with a session | Seeds from 1, cuts only | Found at seed 25, `session_lease` |
 | Planted defect `session_close_early`: a leader answers the request at the start of its transaction | Seeds from 1, cuts only | Found at seed 2, `session_closed` |
+
+A call can take longer than the `grace_ms` in a run without faults. A recovery
+at the start of the run can lose the result of the transaction of the leader,
+and the leader then runs the transaction again. In 720 seeds without faults, 34
+of 2,236 calls took longer than 500 ms, and no call failed. Without the change
+of 2026-12-28, the number was 32 of 2,236. `closes_calm_test_` requires that at
+least 90% of the calls return before the `grace_ms`.
 
 A call can return `ok` without a check in a transaction: the worker had no
 session, or each transaction of the client ended with an error.
@@ -823,6 +830,35 @@ The model `Recovery.tla` has one number of LogServers for all epochs. The
 simulation covers a recovery from an epoch with 1 or 2 LogServers to an epoch
 with 3 LogServers.
 
+### Runs with a read version batcher
+
+With the config `version_batcher => true`, the clients of a node ask for
+their read versions through one read version batcher on the node
+([transactions.md](transactions.md#read-version-batcher)). The process has a
+`depth` of 1 to 4, from the seed of the run. The clients ask with
+`redwall:get_read_version/1`. With faults, 1 operation in 50 kills the process
+of a node, and the next client of the node starts another one.
+
+The runs have 160 operations. Operations start more often than in the other
+runs, so that several clients of a node ask at the same time. The runs have no
+invariant of their own: `read_version_order` checks each read version.
+
+Results of 2026-12-27:
+
+| Test | Runs | Result |
+|---|---|---|
+| `batcher_calm_test_` | 60 seeds without faults | No violation. 1,184 acknowledged transactions, 242 recoveries, and 8,549 read versions in 7,603 requests to a Proxy |
+| `batcher_faults_test_` | 100 seeds with faults | No violation. 936 acknowledged transactions, 1,016 recoveries, 287 kills of a read version batcher, and 6,632 read versions in 6,425 requests to a Proxy |
+| `batcher_determinism_test_` | 6 seeds with faults, 3 runs each | Pass |
+| Planted defect `late_read_version`: the answer to a request also goes to the clients that asked after the process sent the request | Seeds from 1, runs without faults | Found at seed 12, `read_version_order`. The same seed passes without the defect |
+
+The numbers of read versions and requests are lower bounds. The harness reads
+them after each step, and not at a kill of the process.
+
+The simulation of `layers/redwall_registry` starts its clusters with
+`redwall:start_cluster/2`, so its runs have the read version batcher under the
+supervisor of the cluster.
+
 ### Wider sweep of 2026-12-14
 
 A sweep outside `make dst` ran each test without a planted defect with 10
@@ -880,7 +916,7 @@ The workflow [nightly.yml](../.github/workflows/nightly.yml) runs
 each runner. Each night uses seeds that no earlier night used. A manual start
 of the workflow can set the time and select one workload.
 
-The sweep has 56 workloads without a planted defect: 45 of `make dst`, 7 of
+The sweep has 54 workloads without a planted defect: 43 of `make dst`, 7 of
 `make etx-dst` and 4 of `make registry-dst`. `workloads/0` in
 [dst/redwall_dst_sweep.erl](../dst/redwall_dst_sweep.erl) lists them. A new
 workload of a suite is added to that list by hand.
@@ -950,6 +986,37 @@ change and pass with it.
 A sweep of `etx_alone_idle` on the seeds from 400000 on had 2 failures in 1,451
 runs without the changes, one of each kind, and no failure in 1,500 runs with
 them.
+
+#### Failures of 2026-12-28
+
+The sweep had 3 failures of `session_final`: `closes_faults` at seed 325440, and
+`sessions_faults` and `sessions_partitions` at seed 375125. One defect of the
+StorageServer caused the 3 failures.
+
+A StorageServer read an ended epoch up to its end version from the LogServers
+of that epoch. A record above the previous epoch's end version can be on one of
+these LogServers only. After a stop of that LogServer, every StorageServer that
+needed the record waited permanently, although the recovery had copied the
+record to the LogServers of the next epoch. No read at a later version
+completed, so no transaction for the sessions committed. No data was lost. The
+3 runs also failed with a limit of 200,000 steps after the last operation.
+
+The StorageServer now continues with the next epoch when its version is at or
+above the previous epoch's end version. See
+[The StorageServer](storage-server.md), "The end of an epoch". The 3 seeds pass
+with the change. The unit test `copied_by_recovery` in
+`test/redwall_storage_tests.erl` fails without it. `Recovery.tla` has the new
+rule and the invariant `StorageNotStuck`, which the config
+`RecoveryFollowAtEnd` violates with the earlier rule.
+
+A sweep on the seeds from 700001 on had no failure with the change: 868 runs of
+`sessions_faults`, 879 of `sessions_partitions`, 660 of `closes_faults`, 297 of
+`etx_alone_idle`, and 2,593 of all 53 workloads from seed 710001 on.
+
+The change has an effect on the planted defect `no_epoch_end` of `make etx-dst`.
+With the new rule, a StorageServer leaves an ended epoch at the version of the
+copy, and no seed from 1 to 60 found the defect. The planted defect now also
+disables the new rule (`follow_at_pev => false`), and seed 1 finds it.
 
 ### StorageServer that did not send its requests again
 
@@ -1111,14 +1178,14 @@ The unit tests are of two kinds, in the terms of the
 
 | Kind | Tests | Supports an entry of VERIFIED.md |
 |---|---|---|
-| Generated | `random_test`, `random_window_test`, `random_backlog_test` and `random_batch_test` in `test/redwall_resolver_tests.erl`. `select_random`, `range_options_random` and `futures_random` in `test/redwall_tests.erl`. | Yes: `T3`, `C1`, `C2`, `C5` and `X4`, with the method `GEN` |
+| Generated | `random_test`, `random_window_test`, `random_backlog_test` and `random_batch_test` in `test/redwall_resolver_tests.erl`. `select_random`, `range_options_random` and `futures_random` in `test/redwall_tests.erl`. `random_test` in `test/redwall_version_batcher_tests.erl`. | Yes: `T3`, `C1`, `C2`, `C5`, `X2` and `X4`, with the method `GEN` |
 | Generated | `removal_model_test_` in `test/redwall_storage_tests.erl`: 40 seeds of 300 random steps on the tables of a StorageServer | No. No entry names this test, and `test/mutations.sh` has no mutation for it |
 | Example-based | Every other test in `test/`, and every test in `coordinators/` | No |
 
 `make mutations` shows that each test of the method `GEN` can fail.
 [test/mutations.sh](../test/mutations.sh) changes one place of the source in
 a copy of the repository, and the test must fail with the change. The script
-has 9 mutations and takes about 80 seconds.
+has 10 mutations and takes about 80 seconds.
 
 ### Example-based tests
 
@@ -1143,6 +1210,7 @@ VERIFIED.md before the convention excluded example-based tests.
 | A second application of a value of the coordinated state | `U5` | The second application of a value of the coordinated state gives the same reply. It does not change the state for the values `lock`, `write`, `elect`, `storage`, `forget_storage` and `coordinators`. For the value `reset`, it raises the generation again and changes nothing else. | `values_are_idempotent_test`, `elect_is_compare_and_set_test`, `coordinators_is_compare_and_set_test` and `second_application_test` in `test/redwall_cstate_tests.erl`, on the function `redwall_cstate:transition/2`. |
 | `redwall_peace:change/2` and `redwall_peace:replace/2` | `U6` | `redwall_peace:change/2` changes the coordinators from c1, c2 and c3 to c2, c3 and c4. After the change, the peace cluster has the new members, the coordinated state has the new list, and the `persistent_term` of the caller has the new list. The term of another process learns the list with its next read, and a lower number of changes does not replace a higher one. A process that names c1, c2 and c3 reads the coordinated state while c1 runs and after c1 stops. A list without a coordinator of the present list is refused. A second call with the same list changes nothing. A call after a change that stopped between the change of the members of peace and the write of the list completes the change. `redwall_peace:replace/2` makes a coordinator that lost its directory a member again. | `change_test_` and `learn_test` in `coordinators/redwall_peace/test/redwall_peace_tests.erl`: two changes, 3 to 3 coordinators and 3 to 2 coordinators, on a peace cluster of 3 servers on one Erlang node, without faults. The reads of the test are repeated until they succeed. |
 | Futures | None | On one Erlang node with reads by message: the operations that start before the read version use one request to the Proxy, and their reads are at the StorageServer together. The functions for futures return a result, a timeout, 2015 for a future that is not ready, 1101 after a cancel, and 1025 after a reset, a cancel or the end of the transaction. No answer is in the mailbox after the end of a transaction. A read continues with the next StorageServer after a kill of the first one. `watch/2` does not wait for the value. A commit has the read conflict of a `get/2` without a `wait/1`. | `test/redwall_tests.erl`: `futures`, `futures_after_the_end`, `futures_next_storage` and `futures_of_a_watch`. |
+| The read version batcher | None | The transactions that wait while `depth` requests are in progress share the next request. An error of the Proxy goes to each transaction of the request. After the stop of a Proxy, its transactions get an error, and the transactions of another Proxy do not. After a kill of the process, a transaction that waits gets an error. Without the process, the request goes to the Proxy. A cluster on one node starts the process, and its database uses the process. Transactions commit after a kill of the process, and in a cluster with `version_batcher => false`. | `test/redwall_version_batcher_tests.erl`: one Erlang node. |
 | Two clusters on one node | `U7` | The application starts two clusters on one node, `a` with the engine `ets` and `b` with `redwall_storage_test_engine`. Each cluster has its worker and StorageServer under the names of `redwall_cluster`. A write to one cluster is not visible in the other. `redwall_status:status/1` reports the engine and the durability of each cluster. A recovery of one cluster does not change the epoch of the other. `redwall:open/0` raises `{several_clusters, [a, b]}`. After `redwall:stop_cluster(a)`, cluster `b` keeps its epoch and its data, and `redwall:open/0` opens cluster `b`. | `two_clusters_test_` in `test/redwall_cluster_controller_tests.erl`: one Erlang node, each cluster with a `redwall_cstate_local` process as its coordinated state. |
 | The coordinator of the node with `redwall_peace` | `U8` | With `redwall_peace`, `redwall:start_cluster/2` puts the `id` of the key `coordinator` first in the list of the coordinators, also when the key `coordinators` does not have it. With the list `[Down]`, where `Down` is a server on a node that does not run, the list of the node is `[Id, Down]`, and a read of the coordinated state succeeds and replaces the list with the list of the coordinated state. A read through `[Down, Id]` succeeds, and a read through `[Down]` returns `{error, nodedown}`. | `local_coordinator_test_` in `coordinators/redwall_peace/test/redwall_peace_tests.erl`: one Erlang node, a peace cluster of 1 server. The test fails when `start_cluster/2` does not add the coordinator of the node. |
 | A backend of the coordinated state | `U9` | The functions of `redwall_cstate` with `{backend, Module, Arg}` call `read/2` and `propose/3` of `Module`. With a backend that keeps the coordinated state as a binary in an ETS table and replaces it by a compare-and-set, `lock`, `write`, `elect` and `storage` give the replies of `redwall_cstate:transition/2`, a second application does not write, and the list of the coordinators is empty. A cluster with that backend in the key `coordinators` reaches epoch 1, commits and reads a key, and reaches epoch 2 with the key after a kill of the process of the epoch. `redwall:start_cluster/2` raises `badarg` for the key `coordinator` with a backend that starts no coordinators, and for a list in the key `coordinators`. | `backend_test` in `test/redwall_cstate_tests.erl`, and `backend_cluster_test_` in `test/redwall_cluster_controller_tests.erl`: one Erlang node, with `redwall_cstate_test_backend`. |
@@ -1330,8 +1398,8 @@ and `V4`.
 **End of a session with `close/2`.** No check covers `redwall_session:close/2`
 with a ClusterController of an earlier version of redwall, which ends the
 session after `grace_ms`. No property states that `redwall_session:close/2`
-returns `ok` within a time. The runs without faults check that each call
-returns before `grace_ms`. No run has both `redwall_session:close/2` and owned
+returns `ok` within a time. The runs without faults check that at least
+90% of the calls return before `grace_ms`. No run has both `redwall_session:close/2` and owned
 keys. One example-based test has both. No config of `Session.tla` has a worker
 that ends its session together with a second worker, or with clocks that
 differ.

@@ -15,7 +15,10 @@ section 2.4.4):
    LogServer that answered.
 5. The Sequencer recruits the LogServers of the new epoch. Each new
    LogServer starts with the DV RV, the KCV PEV and the records of step 4.
-6. The Sequencer writes the new log system to the coordinated state.
+6. The Sequencer writes the new log system to the coordinated state. The log
+   system has the PEV. A StorageServer reads the records above the PEV from
+   the new LogServers. See
+   [The StorageServer](storage-server.md), "The end of an epoch".
 
 If the coordinated state refuses the write of step 6, the recovery stops
 the new LogServers. If the write has no answer, the recovery fails and

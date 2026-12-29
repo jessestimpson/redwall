@@ -40,8 +40,8 @@ session only, and not on the lease. `Owned.tla` has no workers and no clocks.
 | Request for a read version | One for each element of `Reads`. The Sequencer answers, and LogServers confirm that the epoch is live, in any order |
 | StorageServer | One. It applies the records of one epoch at a time, and removes the records above the end version of an ended epoch |
 
-The model does not contain Resolvers, keys and values, tags, the copy of
-records to new LogServers, the content of the recovery transaction, the clock, the election of a
+The model does not contain Resolvers, keys and values, tags, a failure of the
+copy of records to new LogServers, the content of the recovery transaction, the clock, the election of a
 ClusterController or the removal of old LogServers.
 
 ### Recovery
@@ -83,10 +83,12 @@ model one request. The Proxy answers when the Sequencer has answered and
 
 - `SSApply(v)`: the StorageServer applies a record that a LogServer has
   persisted, if the previous LSN of the record is the version of the
-  StorageServer.
+  StorageServer. The record can be a copy that a recovery made from an earlier epoch.
 - `SSFollow`: the StorageServer learns that its epoch has ended. It removes
   the records above the end version (`Rollback`), or continues with the
-  next epoch.
+  next epoch. It continues when its version is at or above the previous
+  epoch's end version of the next epoch (`FollowAtPev`), and reads the later
+  records of the ended epoch from the copies.
 
 ## Contents of Resolver.tla
 
@@ -375,8 +377,7 @@ All Recovery configs have 3 LogServers and a `Gap` of 2, and `Acks = 3` and
 `Confirms = 3` unless the config plants a bug. All Resolver configs have 2 keys, 3 transactions, a window of 3
 versions and a `MaxStep` of 2. All Watch configs have 2 values. All
 Session configs have a `Timeout` of 1. The results are from one machine
-with 10 processors, on 2026-12-29 for Recovery, on
-2026-11-22 for Resolver, on
+with 10 processors, on 2026-12-29 for Recovery, on 2026-11-22 for Resolver, on
 2026-11-24 for Watch, on 2026-12-25 for Session, and on 2026-12-24 for
 Owned.
 
@@ -384,8 +385,8 @@ Owned.
 
 | Config | Bounds | Invariants | Distinct states | Time |
 |---|---|---|---|---|
-| `RecoverySafe` | 3 epochs, 7 versions, 1 StorageServer | `Durable`, `UniqueVersions`, `KcvSound`, `BelowNextEpoch`, `StorageSafe`, `StorageComplete` | 4,049,219 | 45 s |
-| `RecoveryReads` | 3 epochs, 5 versions, 1 request | `ReadVersionOrder` | 5,725,725 | 44 s |
+| `RecoverySafe` | 3 epochs, 7 versions, 1 StorageServer | `Durable`, `UniqueVersions`, `KcvSound`, `BelowNextEpoch`, `StorageSafe`, `StorageComplete`, `StorageNotStuck`, `CopiesFollowPev` | 4,635,703 | 1 min 7 s |
+| `RecoveryReads` | 3 epochs, 5 versions, 1 request | `ReadVersionOrder` | 5,725,725 | 45 s |
 | `ResolverSafe` | 3 epochs, 15 versions, `Gap` 3 | `NoConflict`, `BlindWritesCommit` | 4,445,361 | 14 s |
 | `ResolverSmallestGap` | 2 epochs, 10 versions, `Gap` 2 | As `ResolverSafe` | 970,557 | 3 s |
 | `WatchSafe` | 6 LSNs, 2 recoveries | `ReadySound`, and the temporal property `Fires` | 1,591,146 | 22 s |
@@ -420,6 +421,7 @@ Each config must produce a counterexample.
 | `RecoveryFewConfirms` | `Confirms = 2` | `ReadVersionOrder` | under 1 s |
 | `RecoveryNoRollback` | `Rollback = FALSE` | `StorageSafe` | under 1 s |
 | `RecoveryNoInFlightLimit` | `LimitInFlight = FALSE` | `StorageSafe` | under 1 s |
+| `RecoveryFollowAtEnd` | `FollowAtPev = FALSE` | `StorageNotStuck` | under 1 s |
 | `ResolverNoCheck` | `Check = FALSE` | `NoConflict` | under 1 s |
 | `ResolverNoBatchCheck` | `CheckBatch = FALSE` | `NoConflict` | under 1 s |
 | `ResolverNoGap` | `Gap = 1` with a window of 3 | `NoConflict` | under 1 s |
@@ -471,6 +473,13 @@ the Recovery Version 1, so the first LSN of epoch 2 is
 3. The StorageServer has the discarded record 3 of epoch 1 at the read
 version 3 of epoch 2. The unit tests of the StorageServer found this
 defect before the model had a StorageServer.
+
+**`RecoveryFollowAtEnd`**. The StorageServer reads the ended epoch up to its end
+version. A record above the previous epoch's end version is on one LogServer
+of the ended epoch. The StorageServer needs that record, and the stop of that
+LogServer stops the StorageServer. The nightly sweep of 2026-12-28 found this
+defect in the code. The model did not have the invariant `StorageNotStuck`
+before.
 
 #### Defects of Resolver
 
@@ -584,6 +593,7 @@ Each config must reach the state that its invariant says is never reached.
 | `RecoveryReachRollback` | The StorageServer removes a record |
 | `RecoveryReachReadSecondEpoch` | A client receives a read version of the second epoch |
 | `RecoveryReachStoreSecondEpoch` | The StorageServer applies a record of a client of the second epoch |
+| `RecoveryReachStoreCopy` | The StorageServer can apply a record that a recovery copied to the LogServers of its epoch |
 | `ResolverReachConflict` | The Resolver rejects a transaction for a conflict |
 | `ResolverReachTooOldInEpoch` | The Resolver rejects a transaction as too old in the epoch of its read version |
 | `ResolverReachTooOldAcrossEpochs` | The Resolver of a later epoch rejects a transaction with a read version of an earlier epoch as too old |
@@ -612,7 +622,7 @@ Each config must reach the state that its invariant says is never reached.
 | `OwnedReachSecondBatch` | The cleanup of a session needs more than one transaction |
 | `OwnedReachRecordAgain` | A session has an end record after a second end, and has no ownership row |
 
-All 33 configs reach their state in 2 s or less, except
+All 34 configs reach their state in 2 s or less, except
 `SessionReachSwitch`, which takes 10 s, and `SessionReachClosedTakeover`,
 which takes 3 s.
 

@@ -216,6 +216,8 @@ functions. The remaining parts, in the planned order:
 
 #### Done
 
+- The read version batcher: the transactions of a node share the requests
+  for a read version (`readVersionBatcher` of FoundationDB).
 - `select/4`: evaluate an ETS match spec on a key range in the StorageServer
   with ETS tables. erlfdb has no such function.
 - The tuple layer, in the application `layers/redwall_tuple`.

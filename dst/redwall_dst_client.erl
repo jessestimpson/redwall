@@ -978,7 +978,7 @@ transaction(Tab, C, {Reader, ReaderEpoch}, Chosen, R) ->
     Start = ets:update_counter(Tab, stamp, 1, {stamp, 0}),
     %% The client asks the Proxy `Reader' for the read version itself,
     %% because the Proxy of the commit can be another one.
-    case redwall_epoch:read_version(Reader) of
+    case read_version(Tab, Reader) of
         {ok, ReadVersion} ->
             ok = redwall:set_read_version(Tx, ReadVersion),
             Read = #{read_version => ReadVersion, reader_epoch => ReaderEpoch, start => Start},
@@ -1001,6 +1001,41 @@ transaction(Tab, C, {Reader, ReaderEpoch}, Chosen, R) ->
             end;
         {error, _Reason} ->
             true = ets:insert(Tab, {{no_read_version, C}, ReaderEpoch})
+    end.
+
+%% Gets a read version from the Proxy `Reader'. In a run with a read version
+%% batcher, the client library asks through the process of this node.
+read_version(Tab, Reader) ->
+    case ets:lookup(Tab, version_batcher) of
+        [] ->
+            redwall_epoch:read_version(Reader);
+        [{version_batcher, Options}] ->
+            Db = redwall:open(#{proxy => Reader, version_batcher => version_batcher(Tab, Options), storage => []}),
+            try
+                {ok, redwall:wait(redwall:get_read_version(redwall:create_transaction(Db)))}
+            catch
+                error:{redwall_error, Code} -> {error, Code}
+            end
+    end.
+
+%% The read version batcher of this node. The first client of the node, and
+%% the first client after a kill, starts it.
+version_batcher(Tab, Options) ->
+    Row = {version_batcher, node()},
+    case ets:lookup(Tab, Row) of
+        [{Row, Pid}] ->
+            case is_process_alive(Pid) of
+                true ->
+                    Pid;
+                false ->
+                    true = ets:delete(Tab, Row),
+                    version_batcher(Tab, Options)
+            end;
+        [] ->
+            {ok, New} = redwall_version_batcher:start(Options),
+            %% Another client can have started a process at the same time.
+            _ = ets:insert_new(Tab, {Row, New}) orelse exit(New, kill),
+            version_batcher(Tab, Options)
     end.
 
 %% Runs a transaction that reads nothing and writes 1 or 2 keys, through the

@@ -59,7 +59,7 @@ second_recovery(Servers) ->
     [
         begin
             ?assertMatch(#{epoch := 2, dv := 3, kcv := 1, stopped_by := undefined}, redwall_log:info(redwall_log:ref(L))),
-            ?assertEqual({ok, [{2, 0, {1, 2}}, {3, 2, {1, 3}}]}, redwall_log:peek(redwall_log:ref(L), 0, infinity))
+            ?assertEqual({ok, [{2, 1, {1, 2}}, {3, 2, {1, 3}}]}, redwall_log:peek(redwall_log:ref(L), 0, infinity))
         end
      || L <- NewLogs
     ],
@@ -81,7 +81,7 @@ one_log_left(Servers) ->
     ok = redwall_log:stop(redwall_log:ref(L2)),
     {ok, Result} = redwall_recovery:recover(options(Servers)),
     #{epoch := 2, log_system := #{logs := [N1 | _]}, recovery_version := 2, previous_epoch_end_version := 1} = Result,
-    ?assertEqual({ok, [{2, 0, {1, 2}}]}, redwall_log:peek(redwall_log:ref(N1), 0, infinity)).
+    ?assertEqual({ok, [{2, 1, {1, 2}}]}, redwall_log:peek(redwall_log:ref(N1), 0, infinity)).
 
 %% No LogServer runs. With the option `reset_after_log_loss => false', the
 %% recovery fails. The failed recovery has raised the recovery count.

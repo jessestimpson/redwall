@@ -33,7 +33,7 @@
 %% | The Known Committed Version of the process of an epoch rises | `Ack(e, v)' for each assigned LSN up to the new value |
 %% | The process of an epoch has a new confirmation | `ReadStart(r, e)', then `ReadConfirm(r, l)' for each answer that the process counts later, then `ReadSeq(r)' |
 %% | The process of an epoch has removed a confirmation | `ReadDone(r)' |
-%% | The version of a StorageServer rises | `SSApply(v)' for each record between the two versions |
+%% | The version of a StorageServer rises | `SSApply(v)' for each record between the two versions, also for a record that a recovery copied |
 %% | The version of a StorageServer falls, or the StorageServer reads a later epoch | `SSFollow' |
 %%
 %% Any other change is `Invalid', which the model never allows. Examples
@@ -318,6 +318,9 @@ actions(States) ->
                 %% The records of each epoch that a LogServer has stored:
                 %% the previous LSN of each LSN.
                 recs => #{},
+                %% For each epoch that wrote the coordinated state: the epoch
+                %% that it ended, and the Recovery Version.
+                ended => #{},
                 %% The number of the model for each confirmation of the
                 %% process of an epoch. For each number: the LogServers
                 %% of the epoch that no `LockLog' action had stopped at
@@ -430,7 +433,7 @@ step_cstate(#{count := C0, current := U0, ends := Ends0}, CS = #{count := C1, cu
 
 %% The write of the epoch `N': the `LockLog' actions, `Recruit' and
 %% `WriteCState'.
-write_cstate(N, #{ends := Ends}, S0 = #{locked := Locked, m := M, rv := RVs, pev := PEVs}) ->
+write_cstate(N, #{ends := Ends}, S0 = #{locked := Locked, m := M, rv := RVs, pev := PEVs, ended := Ended}) ->
     %% The epoch that this write ended, and its end version.
     case [{O, End} || {O, End} <- maps:to_list(Ends), O < N, not lists:any(fun(Other) -> Other > O andalso Other < N end, maps:keys(Ends))] of
         [{Old, RV}] when is_map_key(RV, M) ->
@@ -445,7 +448,7 @@ write_cstate(N, #{ends := Ends}, S0 = #{locked := Locked, m := M, rv := RVs, pev
                     S2 = add(#{act => "Recruit", e => E, chk => Recruit}, S1),
                     S3 = add(#{act => "WriteCState", e => E, chk => [{"csCur", [], E}, {"csEnd", [me(Old, S0)], maps:get(RV, M)}]}, S2),
                     Stopped = maps:get(stopped, S3),
-                    S3#{rv := RVs#{N => RV}, stopped := maps:merge(Stopped, #{{Old, L} => true || L <- Replied})}
+                    S3#{rv := RVs#{N => RV}, ended := Ended#{N => {Old, RV}}, stopped := maps:merge(Stopped, #{{Old, L} => true || L <- Replied})}
             end;
         _ ->
             add(#{act => "Invalid", what => "end of the previous epoch"}, S0)
@@ -771,8 +774,10 @@ unseen_assign(Epoch, Prev, LSN, S0 = #{m := M, first := Firsts, assigned := Assi
 %%   of the epoch that has the body.</li>
 %% <li>A lower version gives `SSFollow': the rollback.</li>
 %% <li>A later epoch gives, for each epoch between: `SSApply' up to the
-%%   end version of the epoch or `SSFollow' down to it, and then `SSFollow'
-%%   to the next epoch.</li>
+%%   end version of the epoch or up to the version after the change, or
+%%   `SSFollow' down to the end version, and then `SSFollow' to the next
+%%   epoch. The model allows the last action only at or above the previous
+%%   epoch's end version of the next epoch.</li>
 %% </ul>
 %%
 %% The last action carries the epoch and the version of the StorageServer,
@@ -836,21 +841,24 @@ path(Id, E, V, Et, Vt, Ends, S0 = #{rv := RVs}) when E < Et ->
     %% The epochs that have written the coordinated state after `E'.
     case {Ends, [N || N <- maps:keys(RVs), N > E]} of
         {#{E := End}, Later = [_ | _]} ->
+            %% The records up to `Vt' at the most: the StorageServer can
+            %% leave the epoch below its end version.
+            UpTo = min(End, max(V, Vt)),
             S1 =
                 if
-                    V < End -> applies(Id, E, V, End, S0);
+                    V < UpTo -> applies(Id, E, V, UpTo, S0);
                     V > End -> storage(Id, #{act => "SSFollow"}, S0);
                     true -> S0
                 end,
-            path(Id, lists:min(Later), End, Et, Vt, Ends, storage(Id, #{act => "SSFollow"}, S1));
+            path(Id, lists:min(Later), UpTo, Et, Vt, Ends, storage(Id, #{act => "SSFollow"}, S1));
         _ ->
             add(#{act => "Invalid", what => "a StorageServer leaves an epoch that has not ended"}, S0)
     end;
 path(_Id, _E, _V, _Et, _Vt, _Ends, S) ->
     add(#{act => "Invalid", what => "a StorageServer reads an earlier epoch"}, S).
 
-applies(Id, Epoch, V, Vt, S0 = #{recs := Recs}) ->
-    case chain(Vt, V, maps:get(Epoch, Recs, #{}), []) of
+applies(Id, Epoch, V, Vt, S0) ->
+    case chain(Vt, V, records_of(Epoch, S0), []) of
         invalid ->
             add(#{act => "Invalid", what => "a StorageServer has a version without a chain of records of its epoch"}, S0);
         Chain ->
@@ -864,6 +872,18 @@ applies(Id, Epoch, V, Vt, S0 = #{recs := Recs}) ->
                 S0,
                 Chain
             )
+    end.
+
+%% The previous LSN of each record of the LogServers of an epoch: the
+%% records that the epoch assigned, and the records of the epochs before it
+%% that a recovery can have copied.
+records_of(Epoch, S = #{recs := Recs, ended := Ended}) ->
+    Own = maps:get(Epoch, Recs, #{}),
+    case Ended of
+        #{Epoch := {Old, RV}} ->
+            maps:merge(#{LSN => Prev || LSN := Prev <- records_of(Old, S), LSN =< RV}, Own);
+        _ ->
+            Own
     end.
 
 %% Adds an action of the StorageServer `Id'. The model has the variables
