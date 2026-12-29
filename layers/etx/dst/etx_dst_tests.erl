@@ -336,7 +336,10 @@ alone_idle(Seed, Config) ->
     alone(Seed, Config#{idle => true}).
 
 %% A planted defect: a StorageServer does not treat the end version of an
-%% ended epoch as committed. The epoch between the two kills has no
+%% ended epoch as committed, and reads an ended epoch up to its end version
+%% (`follow_at_pev => false'). Without the second part, no seed from 1 to 60
+%% finds the defect, because the StorageServer continues with the next epoch
+%% at the version of the copy. The epoch between the two kills has no
 %% commit, so the StorageServer that runs alone offers a copy at a
 %% version of the first epoch. When no LogServer of that epoch runs, the
 %% StorageServers of the nodes that start again stay behind. This is the

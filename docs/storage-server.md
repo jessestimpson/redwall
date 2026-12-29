@@ -16,6 +16,22 @@ StorageServer sends each request again, because a message can be lost. The
 StorageServer reads the log systems of all epochs from the coordinated state,
 at its start and when a LogServer answers that it is stopped.
 
+**The end of an epoch.** The StorageServer does not read an ended epoch up to
+its end version. The previous epoch's end version (PEV) of the next epoch is
+the highest Known Committed Version that the recovery received. Each record
+at or below the PEV is on every LogServer that must have it. A record above
+the PEV can be on one LogServer only, and the recovery copies that record to
+the LogServers of the next epoch. The StorageServer therefore continues with
+the next epoch when its version is at or above the PEV, and reads the later
+records of the ended epoch from the LogServers of the next epoch. The log
+system has the PEV under the key `previous_epoch_end_version`. In a log system
+without this key, which an earlier version of redwall wrote, the StorageServer
+uses the end version of the ended epoch in place of the PEV.
+
+Before 2026-12-28, the StorageServer read each ended epoch up to its end
+version. If the only LogServer with a record above the PEV stopped, every
+StorageServer that needed the record stayed behind permanently.
+
 **Order of the keys.** The StorageServer keeps the keys in their order, which
 is the order of Erlang terms. A read or a clear of a key range examines only
 the keys of the range. See [The engine `ets`](#the-engine-ets).

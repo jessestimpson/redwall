@@ -133,7 +133,7 @@ test does not reject the mutation.
 | `SIM` | `no_reset`: no reset of the database after the loss of the LogServers of an epoch | `final` | `T5` |
 | `SIM` | `no_idempotency`: no idempotency ids | `at_most_once` | `T6` |
 | `SIM` | `no_copy`: a StorageServer that starts does not copy the data of another StorageServer | `final` | `T7`, `T8` |
-| `SIM` | `no_epoch_end`: a StorageServer does not use the end version of an ended epoch | `final` | `T7` |
+| `SIM` | `no_epoch_end`: a StorageServer does not use the end version of an ended epoch as its Known Committed Version, and reads an ended epoch up to that version | `final` | `T7` |
 | `SIM` | `early_note`: a client records the end of an `insert/2` before the call | `durable` | `T7` |
 | `SIM` | `no_status`: a node stops without a question to `etx:status/0` | `final` | `T8` |
 | `SIM` | `alone_no_wait`: a second node stops without a wait for the new epoch | `conservation` | `T7` |

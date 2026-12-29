@@ -84,9 +84,12 @@ model one request. The Proxy answers when the Sequencer has answered and
 - `SSApply(l, v)`: the StorageServer applies a record whose body is on
   LogServer `l`, if the previous LSN of the record is the version of the
   StorageServer.
+  The record can be a copy that a recovery made from an earlier epoch.
 - `SSFollow`: the StorageServer learns that its epoch has ended. It removes
   the records above the end version (`Rollback`), or continues with the
-  next epoch.
+  next epoch. It continues when its version is at or above the previous
+  epoch's end version of the next epoch (`FollowAtPev`), and reads the later
+  records of the ended epoch from the copies.
 
 ## Contents of Resolver.tla
 
@@ -215,16 +218,16 @@ Trace validation checks that a run of the code is a behaviour of
 4. `check_trace.sh <dir>` runs TLC. If TLC cannot take every action, the
    script prints the first action that the model did not permit.
 
-`make trace` validates 220 runs. Results of 2026-12-25:
+`make trace` validates 220 runs. Results of 2026-12-28:
 
 | Runs | Seeds | Actions of the model | Confirmations | StorageServers followed | `SSApply` | `SSFollow` |
 |---|---|---|---|---|---|---|
-| No faults | 40 | 31,256 | 2,804 | 80 | 4,538 | 461 |
-| Faults | 100 | 34,143 | 3,278 | 237 | 3,719 | 1,554 |
-| ClusterControllers and faults | 40 | 11,220 | 1,135 | 111 | 1,060 | 479 |
-| A peace cluster and faults | 40 | 12,955 | 1,258 | 95 | 1,385 | 532 |
+| No faults | 40 | 30,832 | 2,819 | 80 | 4,360 | 473 |
+| Faults | 100 | 33,616 | 3,235 | 235 | 3,830 | 1,486 |
+| ClusterControllers and faults | 40 | 11,452 | 1,198 | 95 | 1,114 | 489 |
+| A peace cluster and faults | 40 | 12,486 | 1,164 | 105 | 1,486 | 553 |
 
-The traces also have 7,260 `Switch` steps, which are not actions of the
+The traces also have 7,464 `Switch` steps, which are not actions of the
 model.
 
 `Recovery.tla` has one StorageServer. A run has 1 to 3 StorageServers,
@@ -244,10 +247,10 @@ defects, which TLC must reject:
 | `ack_replicas` | 1 | `Ack`: not every LogServer of the epoch has persisted the LSN |
 | `no_cas` | 1 | A write of the coordinated state that lowers the recovery count |
 | `no_report` | 1 | `Ack`: the read version of the code is not the read version of the model |
-| `no_push_order`, in the runs of `disconnects_test_` | 48 | `Persist`: the previous LSN is not the Durable Version of the LogServer |
+| `no_push_order`, in the runs of `disconnects_test_` | 94 | `Persist`: the previous LSN is not the Durable Version of the LogServer |
 | `no_copy` | 1 | The first `Persist` of a new LogServer: the LogServer does not have a record that the model copied |
 | `no_confirm` | 1 | `ReadDone`: fewer than `Confirms` LogServers have confirmed the epoch |
-| `no_rollback` | 7 | `SSApply`: the store has a write whose record the StorageServer of the model has removed |
+| `no_rollback` | 3 | `SSApply`: the store has a write whose record the StorageServer of the model has removed |
 
 Because trace validation checks the code against the model, the long TLC
 configs do not need a new run when only the code changes.
@@ -263,7 +266,7 @@ action is placed at the start of the confirmation, for a LogServer that no
 that answered was not stopped.
 
 **StorageServer.** The trace follows a StorageServer from its start without
-data. It does not follow a StorageServer after a copy from a peer: 54
+data. It does not follow a StorageServer after a copy from a peer: 36
 StorageServers in the 220 runs. The model has no copy and no pop. The trace
 compares the LSNs of the writes of a store with the records that the
 StorageServer of the model has applied. It does not compare keys and values.
@@ -307,33 +310,33 @@ The trace spec has the times of the simulation: a `Timeout` of 200, a
 `Grace` of 500 and a `Drift` of 0. A `Clock` step sets every clock of the
 model to the time of the virtual clock.
 
-`make trace` validates 380 runs with sessions. Results of 2026-12-25:
+`make trace` validates 380 runs with sessions. Results of 2026-12-28:
 
 | Runs | Seeds | Actions of the model | `Receive` | `JobCommit` | Transactions that end a session |
 |---|---|---|---|---|---|
-| No faults | 30 | 25,642 | 3,433 | 60 | 0 |
-| Cuts of a worker node | 100 | 248,655 | 24,187 | 369 | 76 |
-| Every fault | 100 | 83,784 | 6,298 | 289 | 34 |
-| Partitions between ClusterController nodes | 50 | 42,345 | 3,039 | 134 | 12 |
-| Cuts of a worker node, and calls of `redwall_session:close/2` | 50 | 116,252 | 9,988 | 265 | 120 |
-| Every fault, and calls of `redwall_session:close/2` | 50 | 40,906 | 2,490 | 152 | 25 |
+| No faults | 30 | 24,236 | 3,098 | 60 | 0 |
+| Cuts of a worker node | 100 | 238,159 | 22,651 | 368 | 72 |
+| Every fault | 100 | 83,636 | 6,193 | 296 | 37 |
+| Partitions between ClusterController nodes | 50 | 40,492 | 2,840 | 147 | 17 |
+| Cuts of a worker node, and calls of `redwall_session:close/2` | 50 | 119,506 | 9,425 | 288 | 137 |
+| Every fault, and calls of `redwall_session:close/2` | 50 | 42,059 | 2,538 | 170 | 35 |
 
-The last two rows have 243 `Close` actions and 234 `ReceiveClosed` actions.
+The last two rows have 265 `Close` actions and 246 `ReceiveClosed` actions.
 
-A trace has 277 to 4,100 actions. TLC takes under 2 seconds for one
+A trace has 293 to 3,753 actions. TLC takes under 2 seconds for one
 run. The runs also have 5 planted defects, which TLC must reject. The
-seeds are the results of 2026-12-25:
+seeds are the results of 2026-12-28:
 
 | Planted defect | First seed that TLC rejects | Rejected action |
 |---|---|---|
 | `session_long_lease` | 1 | `Receive`: the end of the lease of the code is not the start time of the read plus `Timeout` |
-| `session_no_fence` | 2 | `JobCommit` of a leader, after the database has a higher term |
-| `session_close_held` | 2 | `Close`: the lease of the code does not end |
-| `session_close_answer` | 25 | `Receive`: the worker of the code has the lease of an answer after its request for the end |
-| `session_close_early` | 1 | `ReceiveClosed`: the leader of the model has not answered the request |
+| `session_no_fence` | 11 | `JobCommit` of a leader, after the database has a higher term |
+| `session_close_held` | 3 | `Close`: the lease of the code does not end |
+| `session_close_answer` | 10 | `Receive`: the worker of the code has the lease of an answer after its request for the end |
+| `session_close_early` | 2 | `ReceiveClosed`: the leader of the model has not answered the request |
 
-No invariant of the simulation is violated in the rejected runs of
-`session_long_lease` and `session_close_early`.
+An invariant of the simulation is also violated in each of the 5 rejected
+runs.
 
 Limitations:
 
@@ -381,7 +384,7 @@ All Recovery configs have 3 LogServers, a replication degree of 2 and a
 `Gap` of 2. All Resolver configs have 2 keys, 3 transactions, a window of 3
 versions and a `MaxStep` of 2. All Watch configs have 2 values. All
 Session configs have a `Timeout` of 1. The results are from one machine
-with 10 processors, on 2026-11-22 for Recovery and Resolver, on
+with 10 processors, on 2026-12-28 for Recovery, on 2026-11-22 for Resolver, on
 2026-11-24 for Watch, on 2026-12-25 for Session, and on 2026-12-24 for
 Owned.
 
@@ -391,9 +394,10 @@ Owned.
 |---|---|---|---|---|
 | `RecoverySafe` | 2 epochs, 7 versions | `Durable`, `NoLoss`, `UniqueVersions`, `KcvSound`, `BelowNextEpoch` | 1,107,907 | 9 s |
 | `RecoveryReads` | 2 epochs, 5 versions, 1 request | `ReadVersionOrder` | 10,135,698 | 1 min 23 s |
-| `RecoveryStorage` | 2 epochs, 6 versions | `StorageSafe`, `StorageComplete`, `BelowNextEpoch` | 3,580,158 | 37 s |
-| `RecoverySafeThreeEpochs` | 3 epochs, 6 versions | As `RecoverySafe` | 48,258,908 | 19 min 5 s |
-| `RecoveryStorageThreeEpochs` | 3 epochs, 6 versions | As `RecoveryStorage` | 713,242,009 | 3 h 34 min |
+| `RecoveryStorage` | 2 epochs, 6 versions | `StorageSafe`, `StorageComplete`, `StorageNotStuck`, `CopiesFollowPev`, `BelowNextEpoch` | 3,691,165 | 35 s |
+| `RecoverySafeThreeEpochs` | 3 epochs, 6 versions | As `RecoverySafe` | 48,258,908 | 7 min 55 s |
+| `RecoveryStorageThreeEpochs`, with a `MaxVersion` of 5 | 3 epochs, 5 versions | As `RecoveryStorage` | 178,708,869 | 1 h 36 min, with other programs on the machine |
+| `RecoveryStorageThreeEpochs` | 3 epochs, 6 versions | Not checked since the change of `Recovery.tla` of 2026-12-28. The model before the change passed on 2026-11-22 | 713,242,009 before the change | 3 h 34 min before the change |
 | `ResolverSafe` | 2 epochs, 11 versions, `Gap` 3 | `NoConflict`, `BlindWritesCommit` | 970,557 | 3 s |
 | `ResolverSafeThreeEpochs` | 3 epochs, 15 versions, `Gap` 3 | As `ResolverSafe` | 4,445,361 | 14 s |
 | `ResolverSmallestGap` | 2 epochs, 10 versions, `Gap` 2 | As `ResolverSafe` | 970,557 | 3 s |
@@ -430,6 +434,7 @@ Each config must produce a counterexample.
 | `RecoveryFewConfirms` | `Confirms = 1` | `ReadVersionOrder` | 5 s |
 | `RecoveryNoRollback` | `Rollback = FALSE` | `StorageSafe` | 1 s |
 | `RecoveryNoInFlightLimit` | `LimitInFlight = FALSE` | `StorageSafe` | 5 s |
+| `RecoveryFollowAtEnd` | `FollowAtPev = FALSE` | `StorageNotStuck` | under 1 s |
 | `ResolverNoCheck` | `Check = FALSE` | `NoConflict` | under 1 s |
 | `ResolverNoBatchCheck` | `CheckBatch = FALSE` | `NoConflict` | under 1 s |
 | `ResolverNoGap` | `Gap = 1` with a window of 3 | `NoConflict` | under 1 s |
@@ -486,6 +491,13 @@ the Recovery Version 1, so the first LSN of epoch 2 is
 3. The StorageServer has the discarded record 3 of epoch 1 at the read
 version 3 of epoch 2. The unit tests of the StorageServer found this
 defect before the model had a StorageServer.
+
+**`RecoveryFollowAtEnd`**. The StorageServer reads the ended epoch up to its end
+version. A record above the previous epoch's end version is on one LogServer
+of the ended epoch. The StorageServer needs that record, and the stop of that
+LogServer stops the StorageServer. The nightly sweep of 2026-12-28 found this
+defect in the code. The model did not have the invariant `StorageNotStuck`
+before.
 
 #### Defects of Resolver
 
@@ -599,6 +611,7 @@ Each config must reach the state that its invariant says is never reached.
 | `RecoveryReachRollback` | The StorageServer removes a record |
 | `RecoveryReachReadSecondEpoch` | A client receives a read version of the second epoch |
 | `RecoveryReachStoreSecondEpoch` | The StorageServer applies a record of a client of the second epoch |
+| `RecoveryReachStoreCopy` | The StorageServer can apply a record that a recovery copied to the LogServers of its epoch |
 | `ResolverReachConflict` | The Resolver rejects a transaction for a conflict |
 | `ResolverReachTooOldInEpoch` | The Resolver rejects a transaction as too old in the epoch of its read version |
 | `ResolverReachTooOldAcrossEpochs` | The Resolver of a later epoch rejects a transaction with a read version of an earlier epoch as too old |
@@ -627,7 +640,7 @@ Each config must reach the state that its invariant says is never reached.
 | `OwnedReachSecondBatch` | The cleanup of a session needs more than one transaction |
 | `OwnedReachRecordAgain` | A session has an end record after a second end, and has no ownership row |
 
-All 33 configs reach their state in 2 s or less, except
+All 34 configs reach their state in 2 s or less, except
 `SessionReachSwitch`, which takes 10 s, and `SessionReachClosedTakeover`,
 which takes 3 s.
 
@@ -681,8 +694,8 @@ every config. The rule is:
 | `Recovery.tla`, before the end of a milestone or before a release | `./check_all.sh long`, as a background job | about 4 hours |
 
 A change of the code that changes a rule of a model changes the model in
-the same step. The configs with 3 epochs last passed for the commit
-`1b56582`. A later change of `Recovery.tla` is recorded in the table of
+the same step. On 2026-12-28, `RecoverySafeThreeEpochs` passed, and
+`RecoveryStorageThreeEpochs` passed with 5 versions in place of 6. A later change of `Recovery.tla` is recorded in the table of
 results as not checked with 3 epochs until the long configs have passed
 again.
 

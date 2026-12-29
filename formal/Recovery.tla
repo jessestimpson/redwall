@@ -75,8 +75,14 @@ CONSTANTS
                  \*   The rule is K. A lower number is unsafe.
     Reads,       \* the ids of the requests for a read version
     Storage,     \* TRUE: the model has the StorageServer
-    Rollback     \* TRUE: the StorageServer removes the records above the
+    Rollback,    \* TRUE: the StorageServer removes the records above the
                  \*   end version of an epoch. FALSE is unsafe.
+    FollowAtPev  \* TRUE: the StorageServer continues with the next epoch
+                 \*   at the previous epoch's end version, and reads the
+                 \*   later records from the copies of the recovery.
+                 \*   FALSE: it reads the ended epoch up to the end version
+                 \*   of the epoch. The stop of one LogServer can then stop
+                 \*   the StorageServer.
 
 ASSUME K \in 1..Cardinality(Logs)
 ASSUME MinReplies \in 1..Cardinality(Logs)
@@ -353,24 +359,37 @@ ReadDone(r) ==
 -----------------------------------------------------------------------------
 (* The StorageServer. Paper, sections 2.4.3 and 2.4.4.                     *)
 
-\* The StorageServer applies LSN v of the epoch that it reads. It has
-\* received the body from LogServer l. The previous LSN of the record is
-\* the version of the StorageServer. The StorageServer does not wait until
-\* every LogServer has persisted the record.
+\* The epoch whose Sequencer assigned the record LSN v of the LogServers of
+\* epoch e. A record at or below the Recovery Version of epoch e is a copy
+\* of a record of the epoch that e recovered.
+RECURSIVE Origin(_, _)
+Origin(e, v) == IF v <= rv[e] THEN Origin(old[e], v) ELSE e
+
+\* The StorageServer applies LSN v from the LogServers of the epoch that it
+\* reads. It has received the body from LogServer l. The previous LSN of
+\* the record is the version of the StorageServer. The StorageServer does
+\* not wait until every LogServer has persisted the record.
 SSApply(l, v) ==
     /\ Storage
-    /\ rep[ssEpoch][v] # {}
     /\ v \in data[ssEpoch][l]
-    /\ prevOf[ssEpoch][v] = ssVersion
+    /\ LET o == Origin(ssEpoch, v) IN
+        /\ prevOf[o][v] = ssVersion
+        /\ ssApplied' = ssApplied \cup {<<o, v>>}
     /\ ssVersion' = v
-    /\ ssApplied' = ssApplied \cup {<<ssEpoch, v>>}
     /\ UNCHANGED <<csVars, logVars, seqVars, pkcv, acked, lost, readVars,
                    ssEpoch, ssRolled>>
 
+\* The lowest version at which the StorageServer continues with the epoch
+\* after the ended epoch e.
+FollowFrom(e) == IF FollowAtPev THEN pev[succ[e]] ELSE csEnd[e]
+
 \* The StorageServer learns from the coordinated state that the epoch that
 \* it reads has ended. If its version is above the end version, it removes
-\* the records above the end version (the rollback). If its version is the
-\* end version, it continues with the next epoch.
+\* the records above the end version (the rollback). If its version is at or
+\* above the previous epoch's end version of the next epoch, and not above
+\* the end version, it continues with the next epoch. The LogServers of the
+\* next epoch have the records between the two versions, because the
+\* recovery copied them.
 SSFollow ==
     /\ Storage
     /\ ssEpoch \in csEnded
@@ -382,7 +401,8 @@ SSFollow ==
                             ELSE ssApplied
            /\ ssRolled' = (ssRolled \/ \E a \in ssApplied : a[1] = ssEpoch /\ a[2] > end)
            /\ UNCHANGED ssEpoch
-        \/ /\ ssVersion = end
+        \/ /\ ssVersion <= end
+           /\ ssVersion >= FollowFrom(ssEpoch)
            /\ ssEpoch' = succ[ssEpoch]
            /\ UNCHANGED <<ssVersion, ssApplied, ssRolled>>
     /\ UNCHANGED <<csVars, logVars, seqVars, pkcv, acked, lost, readVars>>
@@ -524,6 +544,25 @@ StorageSafe ==
 StorageComplete ==
     \A R \in given :
         ssVersion >= R => \A a \in acked : a[2] <= R => a \in ssApplied
+
+\* The stop of K - 1 LogServers does not stop a StorageServer that reads an
+\* ended epoch: the StorageServer rolls back, or continues with the next
+\* epoch, or K LogServers of the epoch have the body of the record that
+\* the StorageServer needs.
+StorageNotStuck ==
+    (Storage /\ ssEpoch \in csEnded /\ ssVersion < FollowFrom(ssEpoch)) =>
+        \E v \in Versions :
+            /\ v > ssVersion
+            /\ Cardinality({l \in Logs : v \in data[ssEpoch][l]}) >= K
+            /\ prevOf[Origin(ssEpoch, v)][v] = ssVersion
+
+\* The previous LSN of the first record that a recovery copies is the
+\* previous epoch's end version. A new LogServer of redwall depends on this
+\* property (table_of_copied_records of redwall_log).
+CopiesFollowPev ==
+    \A n \in Epochs :
+        LET copies == {v \in Versions : v <= rv[n] /\ \E l \in Logs : v \in data[n][l]}
+        IN copies # {} => prevOf[Origin(n, Min(copies))][Min(copies)] = pev[n]
 
 \* No LogServer persists a record of a client at or above the first LSN of
 \* the next epoch. The StorageServer depends on this property. It holds

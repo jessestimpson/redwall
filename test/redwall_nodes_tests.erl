@@ -84,7 +84,11 @@ lost_connection() ->
     Servers = {local, CState},
     Options = #{coordinators => Servers, logs => 3, replication => 2, lock_timeout_ms => 200, versions_per_second => 0},
     {ok, Ended} = redwall_epoch:start(Options),
+    %% The second commit raises the previous epoch's end version to 2. The
+    %% StorageServer needs the records up to that version from the ended
+    %% epoch.
     {ok, 2} = redwall_epoch:commit(Ended, #{writes => [{x, 1}]}),
+    {ok, 3} = redwall_epoch:commit(Ended, #{writes => [{y, 1}]}),
     Logs = log_pids(Servers),
     {ok, Proxy} = redwall_epoch:start(Options),
     {ok, Version} = redwall_epoch:read_version(Proxy),

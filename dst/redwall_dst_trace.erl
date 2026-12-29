@@ -33,7 +33,7 @@
 %% | The Known Committed Version of the process of an epoch rises | `Ack(e, v)' for each assigned LSN up to the new value |
 %% | The process of an epoch has a new confirmation | `ReadStart(r, e)', then `ReadConfirm(r, l)' for each answer that the process counts later, then `ReadSeq(r)' |
 %% | The process of an epoch has removed a confirmation | `ReadDone(r)' |
-%% | The version of a StorageServer rises | `SSApply(l, v)' for each record between the two versions |
+%% | The version of a StorageServer rises | `SSApply(l, v)' for each record between the two versions, also for a record that a recovery copied |
 %% | The version of a StorageServer falls, or the StorageServer reads a later epoch | `SSFollow' |
 %%
 %% Any other change is `Invalid', which the model never allows. Examples
@@ -810,8 +810,10 @@ unseen_assign(Epoch, Prev, LSN, S0 = #{m := M, first := Firsts, assigned := Assi
 %%   of the epoch that has the body.</li>
 %% <li>A lower version gives `SSFollow': the rollback.</li>
 %% <li>A later epoch gives, for each epoch between: `SSApply' up to the
-%%   end version of the epoch or `SSFollow' down to it, and then `SSFollow'
-%%   to the next epoch.</li>
+%%   end version of the epoch or up to the version after the change, or
+%%   `SSFollow' down to the end version, and then `SSFollow' to the next
+%%   epoch. The model allows the last action only at or above the previous
+%%   epoch's end version of the next epoch.</li>
 %% </ul>
 %%
 %% The last action carries the epoch and the version of the StorageServer,
@@ -875,27 +877,30 @@ path(Id, E, V, Et, Vt, Ends, S0 = #{rv := RVs}) when E < Et ->
     %% The epochs that have written the coordinated state after `E'.
     case {Ends, [N || N <- maps:keys(RVs), N > E]} of
         {#{E := End}, Later = [_ | _]} ->
+            %% The records up to `Vt' at the most: the StorageServer can
+            %% leave the epoch below its end version.
+            UpTo = min(End, max(V, Vt)),
             S1 =
                 if
-                    V < End -> applies(Id, E, V, End, S0);
+                    V < UpTo -> applies(Id, E, V, UpTo, S0);
                     V > End -> storage(Id, #{act => "SSFollow"}, S0);
                     true -> S0
                 end,
-            path(Id, lists:min(Later), End, Et, Vt, Ends, storage(Id, #{act => "SSFollow"}, S1));
+            path(Id, lists:min(Later), UpTo, Et, Vt, Ends, storage(Id, #{act => "SSFollow"}, S1));
         _ ->
             add(#{act => "Invalid", what => "a StorageServer leaves an epoch that has not ended"}, S0)
     end;
 path(_Id, _E, _V, _Et, _Vt, _Ends, S) ->
     add(#{act => "Invalid", what => "a StorageServer reads an earlier epoch"}, S).
 
-applies(Id, Epoch, V, Vt, S0 = #{recs := Recs}) ->
-    case chain(Vt, V, maps:get(Epoch, Recs, #{}), []) of
+applies(Id, Epoch, V, Vt, S0) ->
+    case chain(Vt, V, records_of(Epoch, S0), []) of
         invalid ->
             add(#{act => "Invalid", what => "a StorageServer has a version without a chain of records of its epoch"}, S0);
         Chain ->
             lists:foldl(
                 fun({_Prev, LSN}, S = #{m := M, bodies := Bodies}) ->
-                    case {M, maps:get({Epoch, LSN}, Bodies, [])} of
+                    case {M, with_body(Epoch, LSN, Bodies, S)} of
                         {#{LSN := Number}, [L | _]} -> storage(Id, #{act => "SSApply", l => L, v => Number}, S);
                         _ -> add(#{act => "Invalid", what => "a StorageServer applied a record whose body no LogServer has"}, S)
                     end
@@ -903,6 +908,27 @@ applies(Id, Epoch, V, Vt, S0 = #{recs := Recs}) ->
                 S0,
                 Chain
             )
+    end.
+
+%% The previous LSN of each record of the LogServers of an epoch: the
+%% records that the epoch assigned, and the records of the epochs before it
+%% that a recovery can have copied.
+records_of(Epoch, S = #{recs := Recs, ended := Ended}) ->
+    Own = maps:get(Epoch, Recs, #{}),
+    case Ended of
+        #{Epoch := {Old, _PEV, RV}} ->
+            maps:merge(#{LSN => Prev || LSN := Prev <- records_of(Old, S), LSN =< RV}, Own);
+        _ ->
+            Own
+    end.
+
+%% The LogServers of an epoch with the body of an LSN. A recovery copies a
+%% record to every LogServer of its epoch. The model does not allow the
+%% action if the recovery did not copy the record.
+with_body(Epoch, LSN, Bodies, #{rv := RVs}) ->
+    case maps:get(Epoch, RVs, 0) of
+        RV when LSN =< RV -> [1];
+        _ -> maps:get({Epoch, LSN}, Bodies, [])
     end.
 
 %% Adds an action of the StorageServer `Id'. The model has the variables

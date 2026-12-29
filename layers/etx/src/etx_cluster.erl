@@ -311,14 +311,14 @@ storage_children(Name, Options) ->
 %% ClusterController has it in the list of the StorageServers of the
 %% cluster. A StorageServer that starts without data copies the data
 %% from another StorageServer of that list, if one of them has data.
-%% `committed_at_epoch_end => false' plants a defect of the
-%% StorageServer for the simulation. `poll_ms' is the interval at which
+%% `committed_at_epoch_end => false' and `follow_at_pev => false' plant
+%% defects of the StorageServer for the simulation. `poll_ms' is the interval at which
 %% the StorageServer asks for records. A high value is another planted
 %% defect.
 storage_options(Name, Options = #{coordinators := Coordinators}) ->
     StorageOptions = maps:merge(
         #{coordinators => Coordinators, worker => process_name(Name, worker)},
-        maps:with([committed_at_epoch_end, poll_ms], Options)
+        maps:with([committed_at_epoch_end, follow_at_pev, poll_ms], Options)
     ),
     case maps:get(storage_copy, Options) of
         true ->

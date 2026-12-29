@@ -111,7 +111,7 @@ lock_test() ->
 recruited_test() ->
     Log = start(#{epoch => 2, start => 5, kcv => 3, records => [{5, {body, e}}, {4, empty}]}),
     ?assertMatch(#{epoch := 2, dv := 5, kcv := 3}, redwall_log:info(Log)),
-    ?assertEqual({ok, [{4, 0, empty}, {5, 4, {body, e}}]}, redwall_log:peek(Log, 3, infinity)),
+    ?assertEqual({ok, [{4, 3, empty}, {5, 4, {body, e}}]}, redwall_log:peek(Log, 3, infinity)),
     ?assertEqual({ok, 6}, redwall_log:push(Log, 2, 5, 6, 3, {body, f})),
     redwall_log:stop(Log).
 
