@@ -66,11 +66,23 @@
 %%   StorageServer has applied records that the recovery discarded. The
 %%   StorageServer removes every write above `End', and sets its version to
 %%   `End'. This is the rollback of the paper (section 2.4.4).</li>
-%% <li>If the version is `End', the StorageServer continues with the next
-%%   epoch.</li>
-%% <li>If the version is below `End', the StorageServer reads the records
-%%   up to `End' from the LogServers of the ended epoch.</li>
+%% <li>If the version is at or above the previous epoch's end version (PEV)
+%%   of the next epoch, and not above `End', the StorageServer continues with
+%%   the next epoch. The recovery has copied every record above the PEV, up
+%%   to `End', to each LogServer of the next epoch.</li>
+%% <li>If the version is below the PEV, the StorageServer reads the records
+%%   up to the PEV from the LogServers of the ended epoch. Each of these
+%%   records has its body on `k' LogServers of that epoch, because every
+%%   LogServer has stored it.</li>
 %% </ul>
+%%
+%% A record above the PEV can have its body on one LogServer of the ended
+%% epoch only, because the Proxy did not receive the answer of every
+%% LogServer. Until 2026-12-28, the StorageServer read the records up to
+%% `End' from the ended epoch. After a stop of that LogServer, no
+%% StorageServer reached the next epoch, although its LogServers had the
+%% record. A log system without a PEV is from that time, and the
+%% StorageServer then uses `End' as the PEV.
 %%
 %% == Reads ==
 %%
@@ -532,6 +544,10 @@
     %% ended epoch is not a Known Committed Version. See "Known Committed
     %% Version" in the module documentation.
     committed_at_epoch_end => boolean(),
+    %% `false' plants a defect for the simulation: the StorageServer reads an
+    %% ended epoch up to its end version. See "Epochs" in the module
+    %% documentation.
+    follow_at_pev => boolean(),
     %% The storage engine: `ets' (the default), or a module with the
     %% behaviour `redwall_storage_engine'. Every StorageServer of a
     %% cluster has the same engine. See "Storage engine" in the module
@@ -963,6 +979,7 @@ init(Options = #{coordinators := Coordinators}) ->
         max_watches = maps:get(max_watches, Options, ?MAX_WATCHES),
         watch_trigger = maps:get(watch_trigger, Options, true),
         committed_at_epoch_end = maps:get(committed_at_epoch_end, Options, true),
+        follow_at_pev = maps:get(follow_at_pev, Options, true),
         buffer = gb_trees:empty(),
         published = atomics:new(3, [{signed, true}]),
         requests = gen_server:reqids_new(),
@@ -1652,15 +1669,25 @@ ends_at_or_above(_SystemWithoutEnd, _Version) ->
 %% The StorageServer has learned that the epoch that it reads has ended
 %% with the end version `End'. See "Epochs" in the module documentation.
 %% The coordinated state has the next epoch, because the epoch has an end
-%% version.
+%% version. `Start' is the previous epoch's end version of the next epoch.
+%% With the planted defect `follow_at_pev => false', `Start' is `End'.
 follow_ended_epoch(Ended, End, State = #state{version = Version}) when Version > End ->
     follow(rollback(End, State#state{system = Ended}));
-follow_ended_epoch(#{epoch := Epoch}, End, State = #state{version = Version}) when
-    Version =:= End
-->
+follow_ended_epoch(Ended = #{epoch := Epoch}, End, State = #state{version = Version}) ->
     [Next | _] = [System || System = #{epoch := Later} <- State#state.systems, Later > Epoch],
-    follow(start_epoch(Next, State#state{kcv = kcv_at_epoch_end(End, State)}));
-follow_ended_epoch(Ended, End, State = #state{buffer = Buffer}) ->
+    case follow_from(Next, End, State) of
+        Start when Version >= Start ->
+            follow(start_epoch(Next, State#state{kcv = kcv_at_epoch_end(Version, State)}));
+        _AboveVersion ->
+            read_ended_epoch(Ended, End, State)
+    end.
+
+follow_from(Next, End, #state{follow_at_pev = true}) ->
+    maps:get(previous_epoch_end_version, Next, End);
+follow_from(_Next, End, #state{follow_at_pev = false}) ->
+    End.
+
+read_ended_epoch(Ended, End, State = #state{buffer = Buffer}) ->
     UpToEnd = [Record || Record = {LSN, _} <- gb_trees:to_list(Buffer), LSN =< End],
     State#state{system = Ended, buffer = gb_trees:from_orddict(UpToEnd)}.
 
@@ -1669,9 +1696,9 @@ follow_ended_epoch(Ended, End, State = #state{buffer = Buffer}) ->
 %% Committed Version" in the module documentation. With the planted defect
 %% `committed_at_epoch_end => false', the Known Committed Version does not
 %% change.
-kcv_at_epoch_end(End, #state{committed_at_epoch_end = true, kcv = KCV}) ->
-    max(KCV, End);
-kcv_at_epoch_end(_End, #state{committed_at_epoch_end = false, kcv = KCV}) ->
+kcv_at_epoch_end(Version, #state{committed_at_epoch_end = true, kcv = KCV}) ->
+    max(KCV, Version);
+kcv_at_epoch_end(_Version, #state{committed_at_epoch_end = false, kcv = KCV}) ->
     KCV.
 
 %% Starts to read the log system `System'.

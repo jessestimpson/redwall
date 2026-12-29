@@ -191,7 +191,8 @@
 %%   cluster has no epoch after the restart of every node, and a run ends
 %%   with nodes that do not answer.</li>
 %% <li>`no_epoch_end' - a StorageServer does not treat the end version of
-%%   an ended epoch as committed. With the configs `alone' and `idle', a
+%%   an ended epoch as committed, and reads an ended epoch up to its end
+%%   version. With the configs `alone' and `idle', a
 %%   StorageServer that starts on a cluster without commits copies the
 %%   data at a version of an epoch whose LogServers do not run, and stays
 %%   behind. A run ends with nodes whose StorageServers are not
@@ -272,7 +273,8 @@ init(Seed, Config) ->
             %% The planted defect `no_reset'.
             reset_after_log_loss => maps:get(mode, Config, correct) =/= no_reset,
             %% The planted defect `no_epoch_end'.
-            committed_at_epoch_end => maps:get(mode, Config, correct) =/= no_epoch_end
+            committed_at_epoch_end => maps:get(mode, Config, correct) =/= no_epoch_end,
+            follow_at_pev => maps:get(mode, Config, correct) =/= no_epoch_end
         }
     }),
     [ok = eta_net:place(Node, []) || Node <- ?NODES],

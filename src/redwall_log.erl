@@ -470,7 +470,7 @@ init(Options = #{epoch := Epoch}) ->
                 kcv = maps:get(kcv, Options, 0),
                 order = maps:get(order, Options, true),
                 tail_bytes = maps:get(tail_bytes, Options, ?TAIL_BYTES),
-                records = table_of_copied_records(Copied)
+                records = table_of_copied_records(Copied, maps:get(kcv, Options, 0))
             }};
         Above ->
             {stop, {records_above_start, Above}}
@@ -479,9 +479,9 @@ init(Options = #{epoch := Epoch}) ->
 sort_by_lsn(Copied) ->
     lists:keysort(1, Copied).
 
-table_of_copied_records(Copied) ->
+table_of_copied_records(Copied, KCV) ->
     Table = ets:new(redwall_log_records, [ordered_set, protected]),
-    ok = insert_copied_records(Copied, 0, Table),
+    ok = insert_copied_records(Copied, KCV, Table),
     Table.
 
 %% Each copied record has the LSN of the copied record before it as the

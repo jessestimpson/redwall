@@ -23,8 +23,11 @@
 %%   answered.</li>
 %% <li>Recruit the LogServers of the new epoch. Each new LogServer starts
 %%   with the DV `RV', the KCV `PEV' and the records of step 4.</li>
-%% <li>Write the new log system to the coordinated state. The write succeeds
-%%   only if the recovery count is still the epoch of the Sequencer.</li>
+%% <li>Write the new log system to the coordinated state, with the PEV. The
+%%   write succeeds only if the recovery count is still the epoch of the
+%%   Sequencer. A StorageServer with a version at or above the PEV reads the
+%%   records of step 4 from the new LogServers. See "Epochs" in {@link
+%%   redwall_storage}.</li>
 %% </ol>
 %%
 %% The first recovery finds no log system in the coordinated state. It skips
@@ -194,7 +197,8 @@ recover(
             epoch => Epoch,
             logs => Logs,
             replication => Replication,
-            durability => redwall_log:durability()
+            durability => redwall_log:durability(),
+            previous_epoch_end_version => maps:get(previous_epoch_end_version, Ended)
         },
         write_log_system(LogSystem, Ended, Owner, Options)
     end.

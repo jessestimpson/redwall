@@ -1280,9 +1280,12 @@ closes_calm_test_() ->
         ok = redwall_dst:reset_stats(),
         sweep(seeds(1, 30), fun(Seed) -> closes(calm, Seed, correct) end),
         Stats = session_stats(closes_calm),
-        %% Each call returned `ok' before `grace_ms'.
+        %% Each call returned `ok', and at least 90% of the calls returned
+        %% before `grace_ms'. A call takes longer when a recovery at the
+        %% start of the run loses the result of the transaction of the
+        %% leader, because the leader then runs the transaction again.
         ?assertEqual(0, maps:get(session_closes_failed, Stats, 0), Stats),
-        ?assertEqual(maps:get(session_closes_ok, Stats), maps:get(session_closes_fast, Stats), Stats),
+        ?assertCount(10 * maps:get(session_closes_fast, Stats, 0) >= 9 * maps:get(session_closes_ok, Stats), Stats),
         ?assertCount(maps:get(session_closes_fast, Stats, 0) > 40, Stats),
         ?assertCount(maps:get(session_closes_checked, Stats, 0) > 40, Stats),
         ?assertCount(maps:get(sessions_ended, Stats, 0) > 40, Stats)
@@ -1594,9 +1597,11 @@ no_push_order_is_found_test_() ->
 
 %% A planted defect: a StorageServer that copies from another
 %% StorageServer stores no row of the copy. A client then reads a key from
-%% it that an earlier transaction wrote. `replicas_agree' can find the
-%% defect at an earlier seed: a clear of a key adds no version to a
-%% StorageServer without the row of the key.
+%% it that an earlier transaction wrote. Two other invariants can find the
+%% defect at an earlier seed. `replicas_agree': a clear of a key adds no
+%% version to a StorageServer without the row of the key. `own_writes': two
+%% reads at one read version go to different StorageServers, and only one of
+%% them has the row.
 no_copy_rows_is_found_test_() ->
     {timeout, ?TIMEOUT, fun() -> no_copy_rows_is_found(lists:seq(1, 300)) end}.
 
@@ -1605,7 +1610,8 @@ no_copy_rows_is_found(Seeds) ->
     ?debugFmt("no_copy_rows: seed ~p, ~p", [Seed, Violation]),
     case Property of
         read_value -> ok;
-        replicas_agree -> no_copy_rows_is_found([Later || Later <- Seeds, Later > Seed])
+        Other when Other =:= replicas_agree; Other =:= own_writes ->
+            no_copy_rows_is_found([Later || Later <- Seeds, Later > Seed])
     end.
 
 %% The workload `conflict': 2 clients read and write key 1 at the same time.
