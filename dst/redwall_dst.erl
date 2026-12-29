@@ -10,24 +10,29 @@
 %%   which is the register with atomic operations of
 %%   `formal/Recovery.tla'.</li>
 %% <li>The process of an epoch, a recovery and a StorageServer read the
-%%   process of each LogServer from the coordinated state. Two simulated
+%%   processes of the members of an epoch from the coordinated state. Two simulated
 %%   nodes connect with the first message between them.</li>
 %% <li>A `recover' operation starts the process of a new epoch
 %%   (`redwall_epoch'), which does the work of the Sequencer, of the
 %%   Resolver and of the Proxy. This is the work of a ClusterController. In these runs the harness does
 %%   this work at times that the seed selects, so two recoveries overlap
 %%   more often than with a ClusterController.</li>
-%% <li>A recovery recruits 3 LogServers with a replication degree of
-%%   2.</li>
-%% <li>A run has 1, 2 or 3 StorageServers. Each one sends each request
-%%   to a LogServer again every 1 s of the virtual clock.</li>
+%% <li>A run has 3, 4 or 5 StorageServers, or 4 with ClusterControllers. A
+%%   recovery selects up to 3 of them as the members of the new epoch. The
+%%   other StorageServers are followers.</li>
+%% <li>The harness kills a StorageServer only if another member of the current
+%%   epoch runs, and another StorageServer that has joined the same later epoch
+%%   (`may_kill/3'). The data is in memory, so the kill of every member loses
+%%   the data by design. The statistic `epochs_with_two_killed_members' has the
+%%   number of the epochs with 2 killed members.</li>
+%% <li>The StorageServers of the places 2 and 4 remove each record at or below
+%%   their Known Committed Version from the log. A follower that is behind the
+%%   log of a member copies the data of the member.</li>
 %% <li>The run has the simulated network of eta. The coordinated state,
-%%   the StorageServer, each Sequencer, each Proxy, each Resolver and each
-%%   LogServer run on a simulated node of their own. All clients share one node. The network
+%%   each process of an epoch and each StorageServer run on a simulated node
+%%   of their own. All clients share one node. The network
 %%   policy of the run delays messages between two nodes. A message is lost
 %%   only when the connection between its two nodes ends.</li>
-%% <li>A LogServer starts on its own node, through `erpc' from the node
-%%   of the process of the epoch.</li>
 %% </ul>
 %%
 %% == Runs with a peace cluster ==
@@ -128,16 +133,16 @@
 %% <ul>
 %% <li>The first `recover' operation starts 8 worker nodes: 4 of the class
 %%   `stateless', of which 3 have a candidate for the ClusterController,
-%%   and 4 of the class `log'. Each worker has `poll_ms' of 200 ms. A
+%%   and 4 of the class `storage', each with a StorageServer. Each worker has `poll_ms' of 200 ms. A
 %%   ClusterController recruits with at least 3 workers.</li>
 %% <li>Each later `recover' operation starts a new worker node for each
 %%   killed worker node, and asks the ClusterController for a recovery
 %%   (`redwall_cluster_controller:force_recovery/1').</li>
-%% <li>`kill_log', `kill_sequencer', `kill_proxy' and `kill_resolver' kill
+%% <li>`kill_member', `kill_sequencer', `kill_proxy' and `kill_resolver' kill
 %%   the worker node of one role of that kind that runs. The kill stops
 %%   every role on the node, and the candidate if the node has one.</li>
-%% <li>The harness kills a worker node only if no epoch then has 2 killed
-%%   LogServers.</li>
+%% <li>The harness kills a worker node with a StorageServer only if
+%%   `may_kill/3' allows the kill of the StorageServer.</li>
 %% <li>The ClusterController recruits again after the failure of a role,
 %%   and a candidate wins an election after the failure of the
 %%   leader.</li>
@@ -162,42 +167,20 @@
 %%   state, and the process of the epoch runs.</li>
 %% <li>`worker_db_info' - each worker that runs has the information of
 %%   the leader about the database.</li>
+%% <li>`member_copies' - the number of members of the current epoch that run
+%%   is 3, or the number of the StorageServers that run if it is lower.</li>
 %% <li>`late_commit' and `watch_fires' - in a run with the config
 %%   `late_watches'. See "Runs with late watches".</li>
 %% </ul>
 %%
-%% == Runs with the pop ==
+%% == Runs with three worker nodes ==
 %%
-%% With the config keys `controller' and `pop', the LogServers discard
-%% records (see "Pop" in `redwall_cluster_controller'):
-%%
-%% <ul>
-%% <li>The harness records each StorageServer in the list of the
-%%   coordinated state, under the name of its place. A new StorageServer
-%%   of a place replaces the killed one in the list, as the StorageServer
-%%   of a node that starts again does.</li>
-%% <li>The ClusterController sends a pop when the list has 2
-%%   StorageServers or more. A run with 1 StorageServer has no pop.</li>
-%% <li>The StorageServer of the place 3 is not in the list. The
-%%   LogServers can discard a record that it has not stored. It then
-%%   copies the data from another StorageServer.</li>
-%% <li>A StorageServer of the place 3 that starts after a kill finds no
-%%   peer at its first question, and reads the log from the start. A
-%%   LogServer answers that it has discarded the first records, and the
-%%   StorageServer then copies from a peer.</li>
-%% <li>The harness kills a StorageServer only if another StorageServer
-%%   runs with a version above 0 that is at or above the version of the
-%%   first one. A StorageServer keeps its data in memory, so the
-%%   discarded records are lost when every StorageServer with them
-%%   stops.</li>
-%% <li>The harness keeps the LSN of the record of each client from the
-%%   records of the LogServers at each check, because a LogServer does
-%%   not keep a discarded record.</li>
-%% <li>In a run with the config `watch_clears', the harness also keeps
-%%   the changes of the keys of the watches from the records of the
-%%   LogServers at each check. See "Runs with clears of the keys of the
-%%   watches".</li>
-%% </ul>
+%% With the config `workers => three', the first `recover' operation starts
+%% 3 worker nodes of the class `unset', each with a candidate and a
+%% StorageServer, and a ClusterController recruits with 1 worker. An epoch can
+%% have fewer members than the workers allow. The ClusterController
+%% widens the epoch after 300 ms (see "Widening" in `redwall_cluster_controller').
+%% The statistic `widenings' has the number of these recoveries.
 %%
 %% == Runs with watches ==
 %%
@@ -260,16 +243,15 @@
 %%   the key before the client has read the key. See the guarantees in
 %%   "Watches" in `redwall'.</li>
 %% <li>The harness keeps the changes of the 2 keys of the watches from
-%%   the records of the LogServers at each check
+%%   the records of the StorageServers at each check
 %%   (`remember_watch_records/2'). A kept change has the LSN of the
-%%   record, the epoch of the LogServer, and the value of the key after
+%%   record, the epoch of the record, and the value of the key after
 %%   the record. The value of the key after a record is the result of the
 %%   mutations of the transactions of the record, in their order.</li>
 %% <li>The harness does not use a kept change of a record that a recovery
 %%   discarded (`watch_history/3'). The harness treats a record as
-%%   discarded in two cases. In the first case, the record is on a
-%%   LogServer of an ended epoch, and its LSN is above the end version of
-%%   that epoch. In the second case, the LSN is above the end version of
+%%   discarded in two cases. In the first case, the record is of an
+%%   ended epoch, and its LSN is above the end version of that epoch. In the second case, the LSN is above the end version of
 %%   an ended epoch and below the first version of the next epoch.</li>
 %% <li>The value of a key at a version `X' is the value after the kept
 %%   change with the highest LSN at or below `X' that the harness uses.
@@ -322,7 +304,6 @@
 %% With the config `late_watches => true', the harness starts watches
 %% after it has stopped the faults. The config needs the configs
 %% `controller', `last_op', `watches => true' and `watch_clears => true'.
-%% A run with late watches can have the config `pop'.
 %%
 %% <ul>
 %% <li>Until the last operation, the run is a run with ClusterControllers
@@ -337,7 +318,7 @@
 %%   check then finds the planted defect `watch_no_trigger'.</li>
 %% <li>After the last operation, `repair/2' also asks the
 %%   ClusterControllers for a recovery. The epoch of the time of the
-%%   faults can have a LogServer without a record that a disconnect lost.
+%%   faults can have a member without a record that a disconnect lost.
 %%   Such an epoch gives read versions and commits no transaction.</li>
 %% <li>`repair/2' then starts 4 clients with a late watch
 %%   (`redwall_dst_client:late_watch/3'). 2 of them use the first key of
@@ -458,7 +439,7 @@
 %% The invariants of these runs:
 %%
 %% <ul>
-%% <li>`rejected_not_in_log' - no record of a LogServer that runs has a
+%% <li>`rejected_not_in_log' - no record of a StorageServer that runs has a
 %%   write of a transaction that the Proxy rejected, for any reason.</li>
 %% <li>`commit_answered' - in a run without faults, a Proxy that runs
 %%   answers each commit within the time limit of the client, 5,000
@@ -510,10 +491,9 @@
 %%   11 clear a key range before they write their keys. The 4 keys are
 %%   binaries, or terms of 4 types with the
 %%   config `keys => mixed' (see "Runs with mixed keys").</li>
-%% <li>`{kill_log, R}': kill one LogServer of the current epoch. The
-%%   harness kills at most 1 LogServer of each epoch, because the design
-%%   tolerates the loss of k - 1 LogServers of an epoch, and a LogServer of
-%%   redwall keeps its records in memory.</li>
+%% <li>`{kill_member, R}': kill the StorageServer of one member of the current
+%%   epoch, if `may_kill/3' allows it. The rest of the operation is the same as
+%%   for `kill_storage'.</li>
 %% <li>`{kill_sequencer, R}': kill the process of one epoch. The process
 %%   can be in the middle of its recovery.</li>
 %% <li>`{kill_proxy, R}': kill the process of one epoch whose recovery
@@ -522,15 +502,11 @@
 %%   has ended, at most once for each epoch. The three operations are
 %%   from the time when the Sequencer, the Proxy and the Resolver were
 %%   three processes.</li>
-%% <li>`{kill_storage, R}': kill one StorageServer, and start a new
-%%   StorageServer without data on a new node. The new StorageServer
-%%   copies the data from another StorageServer of the run that has data,
-%%   and otherwise reads every record from the LogServers of every epoch
-%%   (see "Copy from another StorageServer" in `redwall_storage'). In a run with
-%%   several StorageServers, the new StorageServer starts at once after 1
-%%   kill in 2, and with the next `recover' operation after the other
-%%   kills. A run has 1, 2 or 3
-%%   StorageServers, each on a node of its own. The number depends on the
+%% <li>`{kill_storage, R}': kill one StorageServer, if `may_kill/3' allows it,
+%%   and start a new StorageServer without data on a new node. The new
+%%   StorageServer reads the records of a member, or copies the data of the
+%%   member. It starts at once after 1 kill in 2, and with the next `recover'
+%%   operation after the other kills. The number of the StorageServers depends on the
 %%   seed. A client reads from the StorageServers of the run through the
 %%   client library, which continues with the next StorageServer when one
 %%   does not answer. 1 client in 2 runs on the node of a StorageServer
@@ -566,17 +542,11 @@
 %% <li>`unique_versions' - no LSN is acknowledged in two epochs, and no
 %%   pair of an LSN and an index in a batch is acknowledged to two
 %%   clients. This is `UniqueVersions' of the model.</li>
-%% <li>`no_loss' - no recovery ends with `missing_body'. This is `NoLoss'
-%%   of the model.</li>
-%% <li>`body_available' - the body of every acknowledged record is on a
-%%   LogServer of its epoch that runs, or the record is at or below the
-%%   popped version of such a LogServer.</li>
-%% <li>`copied' - when a recovery ends an epoch, every LogServer of the new
-%%   epoch that runs has the body of every acknowledged record of the
-%%   ended epoch above the previous epoch's end version and above the
-%%   popped version of the LogServer.</li>
-%% <li>`popped_stored' - a StorageServer that runs has a version at or
-%%   above the popped version of every LogServer that runs.</li>
+%% <li>`no_loss' - no recovery resets the database.</li>
+%% <li>`stored_by_members' - each member of the current epoch that runs has
+%%   every acknowledged record. The record is in the log of the member, or
+%%   the LSN is at or below the version of the member and at or below the
+%%   floor of its log. At least one member of the epoch runs.</li>
 %% <li>`no_conflict' - no acknowledged transaction read a key, alone or in
 %%   a key range, that another
 %%   acknowledged transaction wrote at a commit version above the read
@@ -624,20 +594,20 @@
 %%   "Runs with watches". A run with the config `watch_clears' has
 %%   another statement of `watch_change'. See "Runs with clears of the
 %%   keys of the watches".</li>
-%% <li>`kcv_below_dv' - in each epoch, the Known Committed Version of
-%%   every LogServer that runs is at or below the Durable Version of every
-%%   LogServer that runs.</li>
-%% <li>`chain' - in each LogServer, the previous LSN of each record is the
-%%   LSN of the record before it.</li>
+%% <li>`kcv_below_version' - the highest Known Committed Version of a
+%%   StorageServer that runs is at or below the last version that each member
+%%   of the current epoch has stored.</li>
+%% <li>`chain' - in the log of each StorageServer, the previous LSN of each
+%%   record is the LSN of the record before it.</li>
 %% </ul>
 %%
 %% == Runs with sessions ==
 %%
-%% With the configs `controller', `pop', `last_op' and `sessions => true',
+%% With the configs `controller', `last_op' and `sessions => true',
 %% each worker holds a session, and each candidate for the
 %% ClusterController manages the sessions (see `redwall_session'). The
 %% leader reads the database through the StorageServers of the list of
-%% the coordinated state, which only a run with the pop has.
+%% the coordinated state.
 %%
 %% The times are in milliseconds of the virtual clock:
 %%
@@ -775,16 +745,14 @@
 %% <li>Each worker node has a worker of the second cluster, with the
 %%   registered name `redwall_cluster:worker(b)', the class and the
 %%   candidate of the worker of the first cluster.</li>
-%% <li>Each worker node of the class `stateless' has a StorageServer of the
+%% <li>Each worker node of the class `storage' has a StorageServer of the
 %%   second cluster, with the registered name `redwall_cluster:storage(b)'
 %%   and the storage engine `redwall_storage_test_engine'. The
 %%   StorageServer registers with the worker, as a StorageServer of the
-%%   application does, and copies from the other StorageServers of that
-%%   list.</li>
+%%   application does.</li>
 %% <li>The second cluster records its rows in a table of its own.</li>
 %% <li>A kill of a worker node stops the roles of both clusters on the
-%%   node. The harness kills a worker node only if no epoch of either
-%%   cluster then has 2 killed LogServers.</li>
+%%   node.</li>
 %% <li>3 operations in 50 are `{b_transaction, R}': a client on a worker
 %%   node of the second cluster opens the database with
 %%   `redwall:open(#{cluster => b})', and increments the key `counter'.
@@ -825,12 +793,12 @@
 %% The config key `mode' selects a defect:
 %%
 %% <ul>
-%% <li>`ack_replicas' - a Proxy answers a client after the 2 LogServers
-%%   with the body have answered. See `RecoveryAckReplicasOnly' in
-%%   `formal/README.md'.</li>
+%% <li>`ack_early' - a Proxy answers a client before every member has
+%%   answered. See `RecoveryAckEarly' in `formal/README.md'.</li>
 %% <li>`no_cas' - the coordinated state accepts a write from a Sequencer
 %%   whose epoch is not the recovery count. See `RecoveryNoCas'.</li>
-%% <li>`no_copy' - a recovery copies no record to the new LogServers.</li>
+%% <li>`no_copy' - a recovery sends a member no record that the member does not
+%%   have.</li>
 %% <li>`no_wait' - a StorageServer answers a read at a version that it has
 %%   not applied.</li>
 %% <li>`one_no_clear' - the second StorageServer of a run does not apply a
@@ -862,11 +830,11 @@
 %% <li>`no_clear' - the StorageServer does not apply a clear.</li>
 %% <li>`no_window_check' - the StorageServer answers a read below its
 %%   oldest version, after it has removed older versions.</li>
-%% <li>`no_push_order' - a LogServer stores a record whose previous
+%% <li>`no_push_order' - a member stores a record whose previous
 %%   record has not arrived. A Proxy has two records on the way at the
 %%   same time when it closes a batch while an earlier batch is in
 %%   progress: with `batch_depth' above 1, or when the time of the batch
-%%   ends. `chain' finds the record.</li>
+%%   ends. `chain' or `replicas_agree' finds the record.</li>
 %% <li>`no_copy_rows' - a StorageServer that copies from another
 %%   StorageServer stores no row of the copy. It then has the version of
 %%   the copy without its data.</li>
@@ -898,10 +866,6 @@
 %%   every coordinator has applied it.</li>
 %% <li>`wrong_cluster' - a client of the second cluster opens the database
 %%   of the first cluster. See "Runs with two clusters".</li>
-%% <li>`pop_no_limit' - the pop version of the ClusterController is the
-%%   highest version of a StorageServer, and a LogServer discards the
-%%   records without the limit of its Known Committed Version. A recovery
-%%   then cannot copy a record that it must copy.</li>
 %% <li>`session_long_lease' - the lease of a worker lasts 3000 ms, which
 %%   is above the `grace_ms' of 500 of the ClusterController. See "Runs
 %%   with sessions".</li>
@@ -927,6 +891,8 @@
 %%   compare the owner of a key with its session. The audit does not check
 %%   `owned_rows'.</li>
 %% <li>`owned_no_cleanup' - a leader performs no cleanup.</li>
+%% <li>`no_widening' - a ClusterController does not widen an epoch. See
+%%   "Runs with three worker nodes".</li>
 %% </ul>
 %%
 %% == Limitations ==
@@ -937,7 +903,7 @@
 %% <li>A run without the config `coordinator_changes' has no change of the
 %%   members of the peace cluster, and no server is replaced. A run with
 %%   it has one change or replacement at a time, and keeps 3 members.</li>
-%% <li>A killed process does not start again. A LogServer has no disk.</li>
+%% <li>A killed process does not start again. A StorageServer has no disk.</li>
 %% <li>The application start and `redwall:open/0' are not in the run. A
 %%   client names its Proxy and its StorageServers.</li>
 %% <li>A client does not run a transaction again after an error. It calls
@@ -945,7 +911,7 @@
 %% <li>The network loses no message on a connection that lasts. Erlang
 %%   distribution runs on TCP, which loses messages only when the
 %%   connection ends.</li>
-%% <li>redwall does not send a message to a LogServer again. A record that
+%% <li>redwall does not send a record to a member again. A record that
 %%   a disconnect lost stops the commits of the epoch until the next
 %%   recovery.</li>
 %% <li>The virtual clock advances only when no process can run. The
@@ -968,8 +934,8 @@
 %%   read the key in 10 attempts.</li>
 %% <li>`watch_change' with clears can use a record that a recovery
 %%   discarded, in one case: the ended epoch has the end version 0, and a
-%%   LogServer of a recovery that did not write the coordinated state has
-%%   the record. The check then accepts a read that it should not accept.
+%%   StorageServer that joined the epoch of a recovery that did not write the
+%%   coordinated state has the record. The check then accepts a read that it should not accept.
 %%   The check reports no violation for this reason.</li>
 %% </ul>
 -module(redwall_dst).
@@ -980,7 +946,7 @@
 -export([labels/1, describe/1, describe_op/1]).
 -export([stats/0, reset_stats/0]).
 %% For `redwall_dst_trace'.
--export([cstate/1, logs/1]).
+-export([cstate/1, current/1, storage_states/1]).
 
 -define(STATS, redwall_dst_stats).
 
@@ -998,8 +964,7 @@
 %% ---------------------------------------------------------------------------
 
 %% Names the processes of the system that do not label themselves: the
-%% coordinated state, the process of each epoch, each LogServer and each
-%% StorageServer. A client and a recovery label themselves (see
+%% coordinated state, the process of each epoch and each StorageServer. A client and a recovery label themselves (see
 %% `redwall_dst_client'). eta calls this function once, after the run.
 labels(#{tab := Tab, cstate := CState}) ->
     Own =
@@ -1008,12 +973,10 @@ labels(#{tab := Tab, cstate := CState}) ->
             _ -> []
         end,
     Epochs = [Pid || [_N, Pid] <- lists:sort(ets:match(Tab, {{sequencer, '$1'}, '$2'})), is_pid(Pid)],
-    Logs = lists:sort([Pid || [_Id, Pid] <- ets:match(Tab, {{log, '$1'}, '$2'})]),
     Storages = [{Pid, {storage, Slot}} || [Slot, Pid] <- ets:match(Tab, {{storage_started, {'$1', '_'}}, '$2'})],
     maps:from_list(
         Own ++
             [{Pid, {epoch, I}} || {I, Pid} <- lists:enumerate(Epochs)] ++
-            [{Pid, {log, I}} || {I, Pid} <- lists:enumerate(Logs)] ++
             Storages
     ).
 
@@ -1025,7 +988,7 @@ describe(Config = #{workload := happy_path}) ->
         title => <<"Happy path">>,
         text =>
             <<
-                "A recovery starts epoch 1: one Sequencer, Proxy and Resolver process and 3 LogServers. "
+                "A recovery starts epoch 1: one Sequencer, Proxy and Resolver process, and 3 StorageServers as members. "
                 "Clients then run 3 transactions. Each transaction gets a read version, reads from a "
                 "StorageServer, and commits through the Proxy. No network faults, no kills. Invariants "
                 "are checked after every step."
@@ -1061,9 +1024,8 @@ title(Mode) -> <<"Planted defect: ", (atom_to_binary(Mode))/binary>>.
 sentences(Config) ->
     [
         <<"Recoveries start new epochs. Clients run transactions against the current epoch.">>,
-        flag(Config, faults, true, <<"Faults: LogServer, Sequencer, Proxy, Resolver and StorageServer kills, partitions, disconnects.">>),
+        flag(Config, faults, true, <<"Faults: Sequencer, Proxy, Resolver and StorageServer kills, partitions, disconnects.">>),
         flag(Config, controller, false, <<"ClusterControllers recruit the roles of each epoch.">>),
-        flag(Config, pop, false, <<"LogServers discard records that every StorageServer has stored.">>),
         flag(Config, rate, false, <<"The StorageServers are slow, and their lag limits the commits.">>),
         flag(Config, version_batcher, false, <<"The clients of a node share requests for read versions.">>),
         flag(Config, watches, false, <<"Clients set watches on keys.">>),
@@ -1092,7 +1054,7 @@ facts(Config) ->
 %% Describes one operation for a page of `eta_explore'. `R', `R1' and `R2' are
 %% random numbers from 1 to 1000 that select a process or a key, not indexes.
 describe_op(recover) ->
-    <<"Recover: start a new epoch and recruit 3 LogServers">>;
+    <<"Recover: start a new epoch with 3 members">>;
 describe_op({transaction, _R1, _R2}) ->
     <<"New client runs a transaction: get a read version, read, commit">>;
 describe_op({write, _R}) ->
@@ -1101,8 +1063,8 @@ describe_op({conflict, _R}) ->
     <<"2 clients start at the same time. Each reads key k1 and writes key k1">>;
 describe_op({watch, _R1, _R2}) ->
     <<"New client sets a watch on a key">>;
-describe_op({kill_log, _R}) ->
-    <<"Kill a LogServer of the current epoch">>;
+describe_op({kill_member, _R}) ->
+    <<"Kill a member of the current epoch and start an empty StorageServer">>;
 describe_op({kill_sequencer, _R}) ->
     <<"Kill the process of an epoch (Sequencer)">>;
 describe_op({kill_proxy, _R}) ->
@@ -1158,8 +1120,6 @@ init(Seed, Config) ->
     %% the checks of the coordinated state then see too little.
     ok = check_peace_dst(),
     Tab = ets:new(redwall_dst, [public, ordered_set]),
-    %% Whether the LogServers discard records. See "Runs with the pop".
-    _ = maps:get(pop, Config, false) andalso ets:insert(Tab, {pop, true}),
     %% Whether the lag of the StorageServers limits the commits. See "Runs
     %% with a limit of the commit rate".
     _ = maps:get(rate, Config, false) andalso begin
@@ -1193,7 +1153,7 @@ init(Seed, Config) ->
     %% Whether the workers hold sessions. See "Runs with sessions". The
     %% row has the planted defect of the run.
     Sessions = maps:get(sessions, Config, false),
-    true = not Sessions orelse (Watches =:= false andalso maps:get(controller, Config, false) andalso maps:get(pop, Config, false) andalso is_integer(maps:get(last_op, Config, undefined))),
+    true = not Sessions orelse (Watches =:= false andalso maps:get(controller, Config, false) andalso is_integer(maps:get(last_op, Config, undefined))),
     _ = Sessions andalso ets:insert(Tab, [{sessions, Mode}, {cleanup_batch, 1 + Seed rem 2}]),
     %% Whether the clients write owned keys. See "Runs with owned keys".
     Owned = maps:get(owned, Config, false),
@@ -1236,6 +1196,10 @@ init(Seed, Config) ->
         end,
     ok = eta_net:place(clients, []),
     true = ets:insert(Tab, {{node, clients}, true}),
+    %% The worker nodes. See "Runs with three worker nodes".
+    WorkerNodes = maps:get(workers, Config, eight),
+    true = WorkerNodes =:= eight orelse maps:get(controller, Config, false),
+    _ = WorkerNodes =:= three andalso ets:insert(Tab, {min_workers, 1}),
     %% The second cluster of a run with two clusters. See "Runs with two
     %% clusters".
     Second = maps:get(second_cluster, Config, false),
@@ -1249,11 +1213,23 @@ init(Seed, Config) ->
                 ok = eta_net:place(coordinators_b, [LocalB]),
                 ets:insert(Tab, [{second_cluster, TabB, LocalB}, {{node, coordinators_b}, true}])
             end,
-    %% 1, 2 or 3 StorageServers, each on a node of its own. The first
-    %% `recover' operation starts them, because a process on a simulated
-    %% node starts only in a step of the scheduler.
-    Count = Seed div 2 rem 3 + 1,
-    true = ets:insert(Tab, [{{storage_down, Slot}, -1} || Slot <- lists:seq(1, Count)]),
+    %% Whether ClusterControllers recruit. The StorageServers of such a run are
+    %% on the worker nodes, and the first `recover' operation starts them with
+    %% the workers. The other runs have 3, 4 or 5 StorageServers, each on a node
+    %% of its own. The first `recover' operation starts them, because a process
+    %% on a simulated node starts only in a step of the scheduler.
+    Controller = maps:get(controller, Config, false),
+    Count =
+        case {Controller, WorkerNodes} of
+            {false, _} -> Seed div 2 rem 3 + 3;
+            {true, eight} -> 4;
+            {true, three} -> 3
+        end,
+    _ =
+        case Controller of
+            true -> ets:insert(Tab, {controller_run, true});
+            false -> ets:insert(Tab, [{{storage_down, Slot}, -1, new} || Slot <- lists:seq(1, Count)])
+        end,
     {ok, #{
         tab => Tab,
         cstate => CState,
@@ -1272,7 +1248,8 @@ init(Seed, Config) ->
         cleaning => Owned,
         seed => Seed,
         %% Whether ClusterControllers recruit the Sequencers of the run.
-        controller => maps:get(controller, Config, false),
+        controller => Controller,
+        workers => WorkerNodes,
         %% Whether the workload cuts connections. With `controllers', it
         %% cuts connections between nodes with a ClusterController
         %% process only.
@@ -1300,7 +1277,7 @@ init(Seed, Config) ->
 
 %% The coordinated state, and the operation processes in the order of
 %% their start. The scheduler adopts the Sequencers, the
-%% Proxies, the LogServers and the StorageServers as children of the
+%% Proxies and the StorageServers as children of the
 %% processes that start them.
 processes(S = #{cstate := {local, CState}, ops := Ops}) ->
     [CState | second_cstate(S) ++ [Pid || Pid <- Ops, is_process_alive(Pid)]];
@@ -1312,42 +1289,26 @@ processes(S = #{ops := Ops}) ->
 second_cstate(#{tab := Tab}) ->
     [LocalB || {second_cluster, _TabB, LocalB} <- ets:lookup(Tab, second_cluster)].
 
-%% Starts the StorageServer of the place `Slot'. `N' is the number of the
-%% operation, and `Generation' is the number of StorageServers of the
-%% place before this one. A new StorageServer has no data. It reads every
-%% record from the LogServers of every epoch. The StorageServer runs on
-%% the node `storage_Slot_N'. After a kill, an operation process on that
-%% node calls this function, and the StorageServer starts on the node of
-%% that process.
+%% Starts the StorageServer of the place `Slot' in a process on the node `Node'.
+%% `Generation' is the number of StorageServers of the place before this one. A
+%% new StorageServer has no data. It joins an epoch as a member, or it follows a
+%% member.
 %%
 %% With the planted defect `one_no_clear', the StorageServer of the place
-%% 2 does not apply a clear. A run with one StorageServer has no defect.
-start_storage(Tab, CState, {Mode, Window}, {Slot, N}, Generation) ->
+%% 2 does not apply a clear.
+start_storage(Tab, CState, {Mode, Window}, Slot, Generation, Node) ->
     %% This module is not compiled with the parse transform of eta, so it
     %% calls eta_log in the place of the macro ETA_LABEL.
     ok = eta_log:label(storage_starter),
     ok = redwall_dst_client:join(Tab, Mode),
+    Worker =
+        case ets:member(Tab, controller_run) of
+            true -> redwall_dst_client:worker_name();
+            false -> undefined
+        end,
     {ok, Storage} = redwall_storage:start(#{
         coordinators => redwall_dst_client:coordinators(CState),
-        %% The other StorageServers of the run that run. A StorageServer
-        %% that starts after a kill copies the data from one of them, if
-        %% one of them has data.
-        peers => fun() ->
-            %% In a run with the pop, a StorageServer of the place 3 that
-            %% starts after a kill finds no peer at its first question. It
-            %% then reads the log from the start, and a LogServer answers
-            %% that it has discarded the first records. A StorageServer
-            %% whose peers with data do not answer at its start is in the
-            %% same state.
-            First = ets:update_counter(Tab, {peer_questions, self()}, 1, {{peer_questions, self()}, 0}) =:= 1,
-            case First andalso Slot =:= 3 andalso Generation > 0 andalso ets:member(Tab, pop) of
-                true ->
-                    bump(starts_from_log_after_pop),
-                    [];
-                false ->
-                    [Peer || Peer <- storages(Tab), Peer =/= self(), is_process_alive(Peer)]
-            end
-        end,
+        worker => Worker,
         poll_ms => 100,
         engine =>
             case ets:member(Tab, rate) of
@@ -1355,6 +1316,23 @@ start_storage(Tab, CState, {Mode, Window}, {Slot, N}, Generation) ->
                 false -> ets
             end,
         mvcc_window => Window,
+        %% A StorageServer of a place with an even number removes each record
+        %% at or below its Known Committed Version. A follower that is behind
+        %% then copies the data. The records of a run are too small for the
+        %% default limit.
+        log_bytes =>
+            case Slot rem 2 of
+                0 -> 0;
+                1 -> 64000000
+            end,
+        %% The answers to a follower of the StorageServers of the places 1, 2,
+        %% 5 and 6 have one record.
+        tail_bytes =>
+            case (Slot - 1) div 2 rem 2 of
+                0 -> 1;
+                1 -> 500000
+            end,
+        order => Mode =/= no_push_order,
         rollback => Mode =/= no_rollback,
         check_window => Mode =/= no_window_check,
         clear => Mode =/= no_clear andalso not (Mode =:= one_no_clear andalso Slot =:= 2),
@@ -1382,14 +1360,39 @@ start_storage(Tab, CState, {Mode, Window}, {Slot, N}, Generation) ->
                 {[], _} -> 30000
             end
     }),
-    Node = redwall_dst_client:storage_node({Slot, N}),
-    true = ets:insert(Tab, [{{storage_started, {Slot, N}}, Storage}, {{storage, Slot}, Storage, Generation, Node}]),
-    %% In a run with the pop, the StorageServer is in the list of the
-    %% coordinated state under the name of its place. The StorageServer
-    %% of the place 3 is not in the list, so the LogServers can discard a
-    %% record that it has not stored.
-    _ = ets:member(Tab, pop) andalso Slot =< 2 andalso redwall_dst_client:register_storage(CState, Slot, Storage, 10),
+    true = ets:insert(Tab, [
+        {{storage_started, {Slot, Node}}, Storage},
+        {{storage, Slot}, Storage, Generation, Node},
+        {{at, Storage}, Node, member}
+    ]),
     Storage.
+
+%% Starts a StorageServer for each place without one, in an operation process.
+%% `N' is the number of the operation. A place of a run with ClusterControllers
+%% has the node of its worker.
+start_missing_storages(N, S = #{tab := Tab}) ->
+    lists:foldl(fun([Slot], Acc) -> start_missing_storage(Slot, N, Acc) end, S, lists:sort(ets:match(Tab, {{storage_down, '$1'}, '_', '_'}))).
+
+start_missing_storage(Slot, N, S = #{tab := Tab}) ->
+    [{_, Generation, Where}] = ets:take(Tab, {storage_down, Slot}),
+    Node =
+        case Where of
+            new -> redwall_dst_client:storage_node({Slot, N});
+            _ -> Where
+        end,
+    spawn_storage(Node, Slot, Generation + 1, S).
+
+spawn_storage(Node, Slot, Generation, S = #{tab := Tab, cstate := CState, mode := Mode, window := Window}) ->
+    spawn_op(Node, fun() -> start_storage(Tab, CState, {Mode, Window}, Slot, Generation, Node) end, S).
+
+%% Starts a worker on the node `Node', and a StorageServer if `Place' is the
+%% place and the generation of one.
+spawn_worker(Node, Class, Candidate, Place, S = #{tab := Tab, cstate := CState, mode := Mode}) ->
+    S1 = spawn_op(Node, fun() -> redwall_dst_client:worker(Tab, CState, Mode, Class, Candidate) end, S),
+    case Place of
+        none -> S1;
+        {Slot, Generation} -> spawn_storage(Node, Slot, Generation, S1)
+    end.
 
 %% The StorageServers that the table of the run has, in the order of
 %% their places.
@@ -1404,14 +1407,14 @@ generate(#{n := 0}, Rand) ->
 generate(#{workload := conflict}, Rand) ->
     {{conflict, conflict_r()}, Rand};
 %% In a run with owned keys, while a leader has a session in its list for
-%% the cleanup, 1 operation in 2 takes keys of that session, and 3
-%% operations in 10 kill the node of the leader.
+%% the cleanup, 9 operations in 20 take keys of that session, and 9
+%% operations in 20 kill the node of the leader.
 generate(State = #{owned := true, tab := Tab, cleaning := true}, Rand0) ->
     {Roll, Rand1} = rand:uniform_s(Rand0),
     {R, Rand} = rand:uniform_s(1000, Rand1),
     case cleaning(Tab) of
-        [_ | _] when Roll < 0.5 -> {{owned_take, R}, Rand};
-        [_ | _] when Roll < 0.8 -> {{kill_cleaner, R}, Rand};
+        [_ | _] when Roll < 0.45 -> {{owned_take, R}, Rand};
+        [_ | _] when Roll < 0.9 -> {{kill_cleaner, R}, Rand};
         _ -> generate(State#{cleaning := false}, Rand)
     end;
 generate(#{faults := Faults, cstate := CState, watches := Watches, coordinator_changes := Changes, second_cluster := Second, sessions := Sessions, owned := Owned, closes := Closes, rate := Rate, version_batcher := Batcher}, Rand0) ->
@@ -1477,13 +1480,13 @@ generate(#{faults := Faults, cstate := CState, watches := Watches, coordinator_c
             Batcher, Roll < 0.90 -> {transaction, R};
             not Faults, Roll < 0.08 -> recover;
             not Faults -> {transaction, R};
-            %% Faults are rare. A LogServer that is lost or cut off stops the
+            %% Faults are rare. A member that is lost or cut off stops the
             %% commits of its epoch until the next recovery, and only an
             %% acknowledged commit can violate most of the invariants.
             Roll < 0.12 -> recover;
             Roll < 0.90 -> {transaction, R};
             Roll < 0.93 -> disconnect;
-            Roll < 0.945 -> {kill_log, R};
+            Roll < 0.945 -> {kill_member, R};
             Roll < 0.96 -> {kill_sequencer, R};
             Roll < 0.97 -> {kill_proxy, R};
             Roll < 0.975 -> {kill_resolver, R};
@@ -1526,17 +1529,10 @@ execute(Op, S0 = #{n := N0}) ->
 %% system then has the nodes for an epoch, and `check_final/2' checks that
 %% it has one. In a run with the config `late_watches', the harness also
 %% starts the late watches (`late_watches/2').
-repair(N, S00 = #{tab := Tab, cstate := CState, mode := Mode, window := Window}) ->
+repair(N, S00) ->
     ok = eta_net:heal_all(),
     S0 = restart_coordinators(S00),
-    S1 = lists:foldl(
-        fun([Slot, Generation], Acc) ->
-            true = ets:delete(Tab, {storage_down, Slot}),
-            spawn_op(redwall_dst_client:storage_node({Slot, N * 100}), fun() -> start_storage(Tab, CState, {Mode, Window}, {Slot, N * 100}, Generation + 1) end, Acc)
-        end,
-        S0,
-        lists:sort(ets:match(Tab, {{storage_down, '$1'}, '$2'}))
-    ),
+    S1 = start_missing_storages(N * 100, S0),
     session_auditor(N, second_final_client(N, late_watches(N, replace_workers(N * 100, S1)))).
 
 %% Starts the audits of the end of a run with sessions, on the node
@@ -1580,7 +1576,7 @@ late_watches(_N, S = #{late_watches := false}) ->
     S;
 late_watches(N, S00 = #{tab := Tab, seed := Seed}) ->
     %% A request for a recovery. The epoch of the time of the faults can
-    %% have a LogServer without a record that a disconnect lost. Such an
+    %% have a member without a record that a disconnect lost. Such an
     %% epoch gives read versions and commits no transaction.
     S0 = spawn_op(clients, fun() -> redwall_dst_client:force_recovery(Tab) end, S00),
     S1 = lists:foldl(
@@ -1598,12 +1594,13 @@ late_watches(N, S00 = #{tab := Tab, seed := Seed}) ->
     ).
 
 %% Starts a new worker node for each killed worker node, with the class of
-%% the killed node, and with a candidate if the killed node had one.
-replace_workers(Base, S = #{tab := Tab, cstate := CState, mode := Mode}) ->
+%% the killed node, with a candidate if the killed node had one, and with a
+%% StorageServer if the killed node had one.
+replace_workers(Base, S = #{tab := Tab}) ->
     lists:foldl(
-        fun({K, [Node, {Class, Candidate}]}, Acc) ->
+        fun({K, [Node, {Class, Candidate, Place}]}, Acc) ->
             true = ets:delete(Tab, {worker_down, Node}),
-            spawn_op(redwall_dst_client:worker_node(Base + K), fun() -> redwall_dst_client:worker(Tab, CState, Mode, Class, Candidate) end, Acc)
+            spawn_worker(redwall_dst_client:worker_node(Base + K), Class, Candidate, Place, Acc)
         end,
         S,
         lists:enumerate(lists:sort(ets:match(Tab, {{worker_down, '$1'}, '$2'})))
@@ -1690,34 +1687,35 @@ execute({kill_coordinator, R}, _N, S = #{tab := Tab, cstate := {peace, Tab, _Ids
         false ->
             S
     end;
-execute(recover, N, S00 = #{tab := Tab, cstate := CState, mode := Mode, window := Window, controller := Controller}) ->
+execute(recover, N, S00 = #{tab := Tab, cstate := CState, mode := Mode, controller := Controller}) ->
     %% The operation starts each killed coordinator again, on its node.
     S0 = restart_coordinators(S00),
     %% The operation also starts a new StorageServer for each place whose
     %% StorageServer was killed without a new one.
-    S = lists:foldl(
-        fun([Slot, Generation], Acc) ->
-            true = ets:delete(Tab, {storage_down, Slot}),
-            spawn_op(redwall_dst_client:storage_node({Slot, N}), fun() -> start_storage(Tab, CState, {Mode, Window}, {Slot, N}, Generation + 1) end, Acc)
-        end,
-        S0,
-        lists:sort(ets:match(Tab, {{storage_down, '$1'}, '$2'}))
-    ),
+    S = start_missing_storages(N, S0),
     case Controller of
         false ->
             spawn_op(redwall_dst_client:sequencer_node(N), fun() -> redwall_dst_client:recover(Tab, N, CState, Mode) end, S);
+        true when N =:= 1, map_get(workers, S) =:= three ->
+            %% 3 worker nodes, each with a candidate for the
+            %% ClusterController and a StorageServer.
+            lists:foldl(
+                fun(K, Acc) -> spawn_worker(redwall_dst_client:worker_node(K), unset, true, {K, 0}, Acc) end,
+                S,
+                lists:seq(1, 3)
+            );
         true when N =:= 1 ->
             %% 4 worker nodes of the class `stateless', of which 3 have a
             %% candidate for the ClusterController, and 4 worker nodes of
-            %% the class `log'.
+            %% the class `storage', each with a StorageServer.
             lists:foldl(
                 fun(K, Acc) ->
-                    Class =
+                    {Class, Place} =
                         case K =< 4 of
-                            true -> stateless;
-                            false -> log
+                            true -> {stateless, none};
+                            false -> {storage, {K - 4, 0}}
                         end,
-                    spawn_op(redwall_dst_client:worker_node(K), fun() -> redwall_dst_client:worker(Tab, CState, Mode, Class, K =< 3) end, Acc)
+                    spawn_worker(redwall_dst_client:worker_node(K), Class, K =< 3, Place, Acc)
                 end,
                 S,
                 lists:seq(1, 8)
@@ -1825,21 +1823,20 @@ execute({kill_batcher, R}, _N, S = #{tab := Tab}) ->
             S
     end;
 execute({conflict, R}, N, S = #{tab := Tab}) ->
-    %% Both clients use the Proxy of the highest epoch and run on the node
-    %% `clients'. Their numbers are 1 and 2 after the number of the
-    %% operation, so the numbers of the clients of the workload are 21 and
-    %% 22.
-    case lists:keysort(2, [{Proxy, Epoch} || [Proxy, Epoch] <- ets:match(Tab, {{proxy, '_'}, '$1', '$2'}), is_process_alive(Proxy)]) of
-        [] ->
-            S;
-        Proxies ->
-            Proxy = lists:last(Proxies),
-            lists:foldl(
-                fun(C, Acc) -> spawn_op(clients, fun() -> redwall_dst_client:transaction(Tab, C, Proxy, Proxy, R) end, Acc) end,
-                S,
-                [N * 10 + 1, N * 10 + 2]
-            )
-    end;
+    %% Both clients wait for the Proxy of the first epoch, and run on the node
+    %% `clients'. Their numbers are 1 and 2 after the number of the operation, so
+    %% the numbers of the clients of the workload are 21 and 22.
+    lists:foldl(
+        fun(C, Acc) ->
+            Client = fun() ->
+                Proxy = redwall_dst_client:await_proxy(Tab),
+                redwall_dst_client:transaction(Tab, C, Proxy, Proxy, R)
+            end,
+            spawn_op(clients, Client, Acc)
+        end,
+        S,
+        [N * 10 + 1, N * 10 + 2]
+    );
 execute({watch, R1, R2}, N, S = #{tab := Tab}) ->
     %% A client with a watch. 1 client in 2 runs on the node of a
     %% StorageServer that is alive, as the clients of the transactions do.
@@ -1850,41 +1847,31 @@ execute({watch, R1, R2}, N, S = #{tab := Tab}) ->
             _ -> clients
         end,
     spawn_op(Node, fun() -> redwall_dst_client:watch(Tab, N, R1 + R2) end, S);
-execute({Kill, R}, _N, S = #{tab := Tab, controller := true}) when Kill =:= kill_log; Kill =:= kill_sequencer; Kill =:= kill_proxy; Kill =:= kill_resolver ->
-    %% With ClusterControllers, a kill stops the worker node of a role
-    %% that runs, with every role on the node. The process of an epoch
+execute({Kill, R}, _N, S = #{tab := Tab, controller := true}) when Kill =:= kill_sequencer; Kill =:= kill_proxy; Kill =:= kill_resolver ->
+    %% With ClusterControllers, a kill stops the worker node of the process
+    %% of an epoch, with every process on the node. The process of an epoch
     %% does the work of the Sequencer, of the Resolver and of the Proxy,
     %% so the three kills stop the node of such a process.
-    {Role, Name} =
+    Name =
         case Kill of
-            kill_log -> {log, log};
-            kill_sequencer -> {proxy, sequencer};
-            kill_proxy -> {proxy, proxy};
-            kill_resolver -> {proxy, resolver}
+            kill_sequencer -> sequencer;
+            kill_proxy -> proxy;
+            kill_resolver -> resolver
         end,
-    Nodes = lists:usort([Node || [Pid, Node] <- ets:match(Tab, {{at, '$1'}, '$2', Role}), is_process_alive(Pid)]),
+    Nodes = lists:usort([Node || [Pid, Node] <- ets:match(Tab, {{at, '$1'}, '$2', proxy}), is_process_alive(Pid)]),
     case pick(R, Nodes) of
         none -> S;
         Node -> kill_worker(Node, Name, S)
     end;
-execute({kill_log, R}, _N, S = #{tab := Tab, cstate := CState}) ->
-    case current(CState) of
-        #{epoch := Epoch, logs := Logs} ->
-            case ets:member(Tab, {killed_log, Epoch}) of
-                true ->
-                    S;
-                false ->
-                    {Id, _Pid} = pick(R, Logs),
-                    case lists:keymember(Id, 1, log_pids(Tab)) of
-                        false ->
-                            S;
-                        true ->
-                            true = ets:insert(Tab, {{killed_log, Epoch}, true}),
-                            kill(redwall_dst_client:log_node(Id), kills_log, S)
-                    end
-            end;
-        undefined ->
-            S
+%% A member of the current epoch. With ClusterControllers, the kill stops the
+%% worker node of the member.
+execute({kill_member, R}, N, S = #{tab := Tab, cstate := CState, controller := Controller}) ->
+    Members = running_members(CState),
+    Places = lists:sort([{Slot, Node} || [Slot, Pid, Node] <- ets:match(Tab, {{storage, '$1'}, '$2', '_', '$3'}), lists:member(Pid, Members)]),
+    case pick(R, Places) of
+        none -> S;
+        {_Slot, Node} when Controller -> kill_worker(Node, member, S);
+        {Slot, _Node} -> kill_storage(Slot, R div 16 rem 2 =:= 1, kills_member, N, S)
     end;
 execute({kill_sequencer, R}, _N, S = #{tab := Tab}) ->
     case pick(R, [N || [N, Pid] <- ets:match(Tab, {{sequencer, '$1'}, '$2'}), is_process_alive(Pid)]) of
@@ -1897,7 +1884,7 @@ execute({kill_proxy, R}, _N, S = #{tab := Tab}) ->
         N -> kill(redwall_dst_client:sequencer_node(N), kills_proxy, S)
     end;
 execute({kill_resolver, R}, _N, S = #{tab := Tab}) ->
-    Running = [N || [N] <- ets:match(Tab, {{recovered, '$1'}, '_', '_', '_'}), not ets:member(Tab, {killed_resolver, N})],
+    Running = [N || [N] <- ets:match(Tab, {{recovered, '$1'}, '_', '_'}), not ets:member(Tab, {killed_resolver, N})],
     case pick(R, lists:sort(Running)) of
         none ->
             S;
@@ -1905,39 +1892,8 @@ execute({kill_resolver, R}, _N, S = #{tab := Tab}) ->
             true = ets:insert(Tab, {{killed_resolver, N}, true}),
             kill(redwall_dst_client:sequencer_node(N), kills_resolver, S)
     end;
-execute({kill_storage, R}, N, S = #{tab := Tab, cstate := CState, mode := Mode, window := Window, storage_count := Count}) ->
-    Slot = R rem Count + 1,
-    case [Row || Row = {_, Storage, _, _} <- ets:lookup(Tab, {storage, Slot}), is_process_alive(Storage), expendable(Tab, Storage)] of
-        [{_, Storage, Generation, Node}] ->
-            %% The rollbacks of the StorageServer that the harness kills.
-            case eta_observe:read(Storage) of
-                Observed = #{rollbacks := Rollbacks, copies := Copies} ->
-                    bump(rollbacks, Rollbacks),
-                    bump(storage_copies, Copies),
-                    bump(storage_watches_fired, maps:get(watches_fired, Observed, 0)),
-                    bump(storage_watches_timed_out, maps:get(watches_timed_out, Observed, 0)),
-                    bump(storage_popped, maps:get(popped, Observed, 0));
-                _ ->
-                    ok
-            end,
-            S1 = kill(Node, kills_storage, S),
-            case Count > 1 andalso R div Count rem 2 =:= 1 of
-                true ->
-                    %% In a run with several StorageServers, 1 kill in 2
-                    %% leaves the place without a StorageServer until the
-                    %% next `recover' operation.
-                    true = ets:insert(Tab, {{storage_down, Slot}, Generation}),
-                    S1;
-                false ->
-                    %% An operation process starts the new StorageServer,
-                    %% because a process starts only in a step of the
-                    %% scheduler.
-                    spawn_op(redwall_dst_client:storage_node({Slot, N}), fun() -> start_storage(Tab, CState, {Mode, Window}, {Slot, N}, Generation + 1) end, S1)
-            end;
-        [] ->
-            %% The StorageServer of the place has not started.
-            S
-    end;
+execute({kill_storage, R}, N, S = #{storage_count := Count}) ->
+    kill_storage(R rem Count + 1, R div Count rem 2 =:= 1, kills_storage, N, S);
 execute({partition, _R1, _R2}, _N, S = #{partitions := false}) ->
     S;
 execute({partition, R1, R2}, _N, S = #{tab := Tab, partitions := Partitions}) ->
@@ -1970,12 +1926,12 @@ execute({disconnect, R1, R2}, _N, S = #{tab := Tab, sessions := true}) ->
                 B -> disconnect(A, B, S)
             end
     end;
-execute({disconnect, R1, R2}, _N, S = #{tab := Tab}) ->
+execute({disconnect, R1, R2}, _N, S = #{tab := Tab, cstate := CState}) ->
     %% 3 disconnects in 4 are between the process of an epoch and a
-    %% LogServer. A lost message is then often a record or its answer.
+    %% member. A lost message is then often a record or its answer.
     Epochs = lists:usort([eta_net:node(Pid) || [Pid] <- ets:match(Tab, {{proxy, '_'}, '$1', '_'}), is_process_alive(Pid)]),
-    LogNodes = lists:usort([eta_net:node(Pid) || {_Id, Pid} <- log_pids(Tab)]),
-    Pairs = [{A, B} || A <- Epochs, B <- connected(A), lists:member(B, LogNodes)],
+    MemberNodes = lists:usort([eta_net:node(Pid) || Pid <- running_members(CState)]),
+    Pairs = [{A, B} || A <- Epochs, B <- connected(A), lists:member(B, MemberNodes)],
     AllPairs = [{A, B} || [A] <- lists:sort(ets:match(Tab, {{node, '$1'}, '_'})), B <- connected(A)],
     Pair =
         case R1 rem 4 of
@@ -2011,24 +1967,22 @@ check_invariants(#{tab := Tab, cstate := CState}) ->
     _ = ets:member(Tab, session_trace) andalso redwall_dst_session_trace:record(Tab, CState),
     Storages = storages(Tab),
     Acks = [{C, Epoch, LSN} || [C, Epoch, LSN] <- ets:match(Tab, {{ack, '$1'}, '$2', '$3'})],
-    Logs = logs(Tab),
-    _ = ets:member(Tab, pop) andalso remember_written(Tab, Logs),
+    States = storage_states(Tab),
+    ok = remember_written(Tab, States),
     _ = ets:member(Tab, rate) andalso remember_delayed(Tab),
     _ = ets:member(Tab, version_batcher) andalso remember_batched(Tab),
-    _ = ets:member(Tab, watch_clears) andalso remember_watch_records(Tab, Logs),
+    _ = ets:member(Tab, watch_clears) andalso remember_watch_records(Tab, States),
     first_violation([
-        fun() -> no_loss(Tab) end,
+        fun() -> no_loss(CState) end,
         fun() -> unique_versions(Tab, Acks) end,
         fun() -> durable(Acks, CState) end,
-        fun() -> body_available(Acks, Logs) end,
-        fun() -> copied(Tab, Acks, CState, Logs) end,
-        fun() -> popped_stored(Tab, Logs) end,
-        fun() -> transactions(Tab, Acks, Logs) end,
-        fun() -> rejected_not_in_log(Tab, Logs) end,
+        fun() -> stored_by_members(Acks, CState, States) end,
+        fun() -> transactions(Tab, Acks) end,
+        fun() -> rejected_not_in_log(Tab) end,
         fun() -> commit_answered(Tab) end,
         fun() -> storage_rollback(Tab, Storages, CState) end,
-        fun() -> kcv_below_dv(Logs) end,
-        fun() -> chain(Logs) end,
+        fun() -> kcv_below_version(CState, States) end,
+        fun() -> chain(States) end,
         fun() -> one_leader(Tab) end,
         fun() -> sessions(Tab) end,
         fun() -> select_agrees(Tab) end,
@@ -2067,11 +2021,11 @@ remember_batched(Tab) ->
         ets:match(Tab, {{version_batcher, '_'}, '$1'})
     ).
 
-%% In a run with a limit of the commit rate, no record of a LogServer has a
-%% write of a transaction that the Proxy rejected.
-rejected_not_in_log(Tab, Logs) ->
+%% In a run with a limit of the commit rate, no record of a StorageServer has
+%% a write of a transaction that the Proxy rejected.
+rejected_not_in_log(Tab) ->
     Rejected = [C || [C] <- ets:match(Tab, {{rejected, '$1'}, '_'})],
-    case ets:member(Tab, rate) andalso Rejected =/= [] andalso maps:to_list(maps:with(Rejected, written(Logs))) of
+    case ets:member(Tab, rate) andalso Rejected =/= [] andalso maps:to_list(maps:with(Rejected, written(Tab))) of
         [{C, LSN} | _] -> violation(rejected_not_in_log, #{client => C, lsn => LSN});
         _None -> ok
     end.
@@ -2134,7 +2088,7 @@ watches(Tab) ->
 %% <li>`{watch_checked, C}' - the read returned another value than the
 %%   value of the watch.</li>
 %% <li>`{watch_changed_back, C}' - the read returned the value of the
-%%   watch, and the records of the LogServers give the key another value
+%%   watch, and the records of the StorageServers give the key another value
 %%   at a version from the version of the watch to the read version.</li>
 %% </ul>
 watch_rereads(Tab, CState) ->
@@ -2163,37 +2117,33 @@ watch_reread(Tab, CState, C, #{value := Seen, read_version := ReadVersion}) ->
     end.
 
 %% Keeps the changes of the keys of the watches from the records of the
-%% LogServers in the table of the run, in a run with the config
-%% `watch_clears'. The row `{watch_record, Key, LSN, Epoch}' has the value
-%% of the key after the record `LSN' on a LogServer of `Epoch', or
-%% `not_found'. The harness calls this function at each check, because a
-%% LogServer can stop, and a LogServer of a run with the pop discards
-%% records. For each LogServer the function reads the records above the
-%% highest LSN of its last call.
-remember_watch_records(Tab, Logs) ->
+%% StorageServers in the table of the run, in a run with the config
+%% `watch_clears'. The row `{watch_record, Key, LSN}' has the value of the key
+%% after the record `LSN', or `not_found'. The harness calls this function at
+%% each check, because a StorageServer can stop and removes old records.
+remember_watch_records(Tab, States) ->
     Keys = [redwall_dst_client:watch_key(I) || I <- [1, 2]],
+    remember_records(Tab, watch_records_seen, States, fun(LSN, Entries) ->
+        [{{watch_record, Key, LSN}, After} || Key <- Keys, {changed, After} <- [value_after(Key, Entries)]]
+    end).
+
+%% Calls `Rows' with the LSN and the entries of each record above the highest
+%% LSN of the last call for the StorageServer, and inserts the rows of its
+%% result.
+remember_records(Tab, Name, States, Rows) ->
     lists:foreach(
-        fun({{Epoch, _Index}, #{pid := Pid, records := Records}}) ->
-            Seen =
-                case ets:lookup(Tab, {watch_records_seen, Pid}) of
-                    [{_, LSN}] -> LSN;
-                    [] -> -1
-                end,
+        fun({Pid, #{records := Records}}) ->
+            Seen = ets:lookup_element(Tab, {Name, Pid}, 2, -1),
             case gb_trees:is_empty(Records) orelse element(1, gb_trees:largest(Records)) =< Seen of
                 true ->
-                    true;
+                    ok;
                 false ->
-                    true = ets:insert(Tab, [
-                        {{watch_record, Key, LSN, Epoch}, After}
-                     || {LSN, {_Prev, {body, {batch, Entries}}}} <- gb_trees:to_list(Records),
-                        LSN > Seen,
-                        Key <- Keys,
-                        {changed, After} <- [value_after(Key, Entries)]
-                    ]),
-                    true = ets:insert(Tab, {{watch_records_seen, Pid}, element(1, gb_trees:largest(Records))})
+                    New = [Row || {LSN, {_Prev, {batch, Entries}}} <- gb_trees:to_list(Records), LSN > Seen, Row <- Rows(LSN, Entries)],
+                    true = ets:insert(Tab, [{{Name, Pid}, element(1, gb_trees:largest(Records))} | New]),
+                    ok
             end
         end,
-        Logs
+        States
     ).
 
 %% The value of `Key' after the mutations of the transactions of one
@@ -2213,23 +2163,13 @@ value_after(Key, Entries) ->
 
 %% The changes of `Key' that no recovery discarded, in the order of their
 %% versions: `{LSN, Value}' with the value of the key after the record
-%% `LSN', or `not_found'. A recovery discarded a record in two cases:
-%%
-%% <ul>
-%% <li>The record is on a LogServer of an ended epoch, above the end
-%%   version of that epoch.</li>
-%% <li>The LSN is between the end version of an ended epoch and the first
-%%   version of the next epoch. A LogServer of a recovery that did not
-%%   write the coordinated state can have such a record.</li>
-%% </ul>
+%% `LSN', or `not_found'. A recovery discarded a record if its LSN is between
+%% the end version of an ended epoch and the first version of the next epoch.
 watch_history(Tab, CState, Key) ->
-    Old = maps:get(old, cstate(CState), []),
-    Ended = maps:from_list([{Epoch, End} || #{epoch := Epoch, end_version := End} <- Old]),
-    Ends = [End || End <- maps:values(Ended), End > 0],
+    Ends = [End || #{end_version := End} <- maps:get(old, cstate(CState), []), End > 0],
     lists:usort([
         {LSN, After}
-     || [LSN, Epoch, After] <- ets:match(Tab, {{watch_record, Key, '$1', '$2'}, '$3'}),
-        not (is_map_key(Epoch, Ended) andalso LSN > maps:get(Epoch, Ended)),
+     || [LSN, After] <- ets:match(Tab, {{watch_record, Key, '$1'}, '$2'}),
         not lists:any(fun(End) -> LSN > End andalso LSN < End + ?EPOCH_GAP end, Ends)
     ]).
 
@@ -2532,10 +2472,20 @@ controller_final(#{tab := Tab, cstate := CState}) ->
                         [] -> ok;
                         Nodes -> violation(worker_db_info, #{nodes => Nodes, workers => length(Workers)})
                     end
-                end
+                end,
+                fun() -> member_copies(Tab, CState) end
             ]);
         _ ->
             violation(leader, #{term => Term, leaders => [T || {T, _, _} <- Leaders]})
+    end.
+
+%% The number of members of the current epoch that run is 3, or the number of
+%% the StorageServers that run if it is lower.
+member_copies(Tab, CState) ->
+    Copies = length(running_members(CState)),
+    case min(3, length([Storage || Storage <- storages(Tab), is_process_alive(Storage)])) of
+        Allowed when Copies >= Allowed -> ok;
+        Allowed -> violation(member_copies, #{copies => Copies, allowed => Allowed})
     end.
 
 %% The checks of the second cluster at the end of a run with two
@@ -2712,32 +2662,29 @@ record_owned_stats(Tab) ->
 record_run_stats(Tab, CState) ->
     ok = record_stats(Tab),
     _ = ets:member(Tab, watch_clears) andalso record_watch_stats(Tab, CState),
-    lists:foreach(
-        fun(Storage) ->
-            case eta_observe:read(Storage) of
-                Observed = #{rollbacks := Rollbacks, copies := Copies} ->
-                    bump(rollbacks, Rollbacks),
-                    bump(storage_copies, Copies),
-                    %% The answers of the StorageServers to watches.
-                    bump(storage_watches_fired, maps:get(watches_fired, Observed, 0)),
-                    bump(storage_watches_timed_out, maps:get(watches_timed_out, Observed, 0)),
-                    %% The answers `popped' of a LogServer with a popped
-                    %% version above the version of the StorageServer.
-                    bump(storage_popped, maps:get(popped, Observed, 0));
-                _ ->
-                    ok
-            end
-        end,
-        storages(Tab)
-    ),
-    ok.
+    lists:foreach(fun record_storage_stats/1, storages(Tab)).
+
+%% Adds the counters of a StorageServer to the statistics.
+record_storage_stats(Storage) ->
+    case eta_observe:read(Storage) of
+        #{rollbacks := Rollbacks, copies := Copies, behind_log := Behind, watches_fired := Fired, watches_timed_out := TimedOut} ->
+            bump(rollbacks, Rollbacks),
+            bump(storage_copies, Copies),
+            %% The times that the StorageServer needed a record that a member
+            %% had removed.
+            bump(storage_behind_log, Behind),
+            bump(storage_watches_fired, Fired),
+            bump(storage_watches_timed_out, TimedOut);
+        _ ->
+            ok
+    end.
 
 terminate(State = #{tab := Tab, cstate := CState, ops := Ops}) ->
     ok = record_run_stats(State),
     ok = copy_history(State),
     %% A ClusterController, a worker and a StorageServer start temporary
     %% processes with a monitor and without a link: a read of the
-    %% coordinated state, a pop, a recruitment, a question to the peers.
+    %% coordinated state, a recruitment.
     %% Such a process does not end with the process that started it. The
     %% harness kills it too. Otherwise it runs after the end of the run,
     %% in real time, and can act during the next run of the same Erlang
@@ -2759,13 +2706,10 @@ terminate(State = #{tab := Tab, cstate := CState, ops := Ops}) ->
         [Pid || [Pid] <- ets:match(Tab, {{sequencer, '_'}, '$1'})] ++
             [Pid || [Pid] <- ets:match(Tab, {{resolver, '_'}, '$1'})] ++
             [Pid || [Pid, _] <- ets:match(Tab, {{proxy, '_'}, '$1', '$2'})],
-    %% The Sequencers are killed first, so that no recovery recruits a
-    %% LogServer after the harness has read the table of the run.
     %% The process of a watch is not linked to its client, and it does not
     %% end with its client while it waits for the answer to a read.
     Watchers = [Pid || [Pid] <- ets:match(Tab, {{watcher, '_', '_'}, '$1'})],
     ok = kill_all(Started ++ Ops ++ Watchers),
-    ok = kill_all([Pid || {_Id, Pid} <- log_pids(Tab)]),
     ok = kill_all([Pid || [Pid] <- ets:match(Tab, {{storage_started, '_'}, '$1'})] ++ [Pid || {local, Pid} <- [CState]]),
     ok = terminate_second(Tab),
     ok = redwall_dst_machine:clear(),
@@ -2812,7 +2756,7 @@ bump(Key, N) ->
     ok.
 
 record_stats(Tab) ->
-    Epochs = [Epoch || [Epoch] <- ets:match(Tab, {{recovered, '_'}, '$1', '_', '_'})],
+    Epochs = [Epoch || [Epoch] <- ets:match(Tab, {{recovered, '_'}, '$1', '_'})],
     bump(runs),
     _ = ets:member(Tab, sessions) andalso record_session_stats(Tab),
     bump(selects, case ets:lookup(Tab, selects) of [{selects, Selects}] -> Selects; [] -> 0 end),
@@ -2848,6 +2792,7 @@ record_stats(Tab) ->
     bump(runs_with_two_leaders, length(ets:lookup(Tab, two_leaders))),
     bump(leaders, length(ets:match(Tab, {{leader, '_'}, '_'}))),
     bump(role_failures, length(ets:match(Tab, {{role_failed, '_'}, '_'}))),
+    bump(widenings, length(ets:match(Tab, {{widening, '_'}, '_'}))),
     bump(superseded, length(ets:match(Tab, {{superseded, '_'}, '_'}))),
     bump(acks, length(ets:match(Tab, {{ack, '_'}, '_', '_'}))),
     %% The changes and the replacements of the coordinators that ended.
@@ -2891,9 +2836,6 @@ record_stats(Tab) ->
     %% StorageServer, with direct reads.
     bump(reads_on_storage_node, length([x || [#{values := [_ | _], direct := true, local := true}] <- ets:match(Tab, {{read, '_'}, '$1'})])),
     bump(storages, length(ets:match(Tab, {{storage, '_'}, '_', '_', '_'}))),
-    %% The LogServers that run at the end of the run and have discarded
-    %% records after a pop.
-    bump(popped_logs, length([x || {_Id, #{popped := Popped}} <- logs(Tab), Popped > 0])),
     %% The acknowledged transactions that cleared a key.
     bump(clears, length([x || [#{clears := [_ | _]}] <- ets:match(Tab, {{txn, '_'}, '$1'})])),
     bump(range_reads, length([x || [#{ranges := [_ | _]}] <- ets:match(Tab, {{read, '_'}, '$1'})])),
@@ -3000,10 +2942,12 @@ record_watch_stats(Tab, CState) ->
 %% Invariants
 %% ---------------------------------------------------------------------------
 
-no_loss(Tab) ->
-    case [Reason || [Reason = {missing_body, _}] <- ets:match(Tab, {{recovery_failed, '_'}, '$1'})] of
-        [] -> ok;
-        [Reason | _] -> violation(no_loss, #{reason => Reason})
+%% No recovery resets the database: the harness keeps a member of the epoch
+%% that runs (`may_kill/3').
+no_loss(CState) ->
+    case maps:get(generation, cstate(CState), 0) of
+        0 -> ok;
+        Generation -> violation(no_loss, #{generation => Generation})
     end.
 
 unique_versions(Tab, Acks) ->
@@ -3035,97 +2979,44 @@ durable(Acks, CState) ->
             violation(durable, #{client => C, epoch => Epoch, lsn => LSN, end_version => End})
     end.
 
-body_available(Acks, Logs) ->
-    Missing = [
-        {C, Epoch, LSN}
-     || {C, Epoch, LSN} <- Acks,
-        not lists:any(
-            fun
-                ({{E, _Index}, Log = #{records := Records}}) when E =:= Epoch ->
-                    LSN =< maps:get(popped, Log, 0) orelse has_body(LSN, C, Records);
-                (_) ->
-                    false
-            end,
-            Logs
-        )
-    ],
-    case Missing of
-        [] -> ok;
-        [{C, Epoch, LSN} | _] -> violation(body_available, #{client => C, epoch => Epoch, lsn => LSN})
-    end.
-
-%% `Successors' maps an ended epoch to the epoch that ended it, from the
-%% order of the log systems in the coordinated state. The table of the run
-%% has the PEV and the RV of each recovery that ended.
-copied(Tab, Acks, CState, Logs) ->
-    #{current := Current, old := Old} = maps:merge(#{current => undefined, old => []}, cstate(CState)),
-    Chain = [Epoch || #{epoch := Epoch} <- [Current | Old], Current =/= undefined],
-    Successors = maps:from_list(lists:zip(tl(Chain ++ [none]), Chain)),
-    Ranges = maps:from_list([{Epoch, {PEV, RV}} || [Epoch, PEV, RV] <- ets:match(Tab, {{recovered, '_'}, '$1', '$2', '$3'})]),
-    Missing = [
-        {C, Epoch, LSN, Id}
-     || {C, Epoch, LSN} <- Acks,
-        is_map_key(Epoch, Successors),
-        New <- [maps:get(Epoch, Successors)],
-        is_map_key(New, Ranges),
-        {PEV, RV} <- [maps:get(New, Ranges)],
-        LSN > PEV,
-        LSN =< RV,
-        {Id = {E, _Index}, Log = #{records := Records}} <- Logs,
-        E =:= New,
-        LSN > maps:get(popped, Log, 0),
-        not has_body(LSN, C, Records)
-    ],
-    case Missing of
-        [] -> ok;
-        [{C, Epoch, LSN, Id} | _] -> violation(copied, #{client => C, epoch => Epoch, lsn => LSN, log => Id})
-    end.
-
-%% A StorageServer that runs has a version at or above the popped version
-%% of every LogServer that runs. A LogServer discards a record that every
-%% StorageServer of the cluster has stored, and a StorageServer keeps its
-%% data in memory. The harness keeps one StorageServer with the discarded
-%% records (`expendable/2').
-popped_stored(Tab, Logs) ->
-    case lists:max([0 | [maps:get(popped, Log, 0) || {_Id, Log} <- Logs]]) of
-        0 ->
-            ok;
-        Popped ->
-            Versions = [storage_version(Storage) || Storage <- storages(Tab), is_process_alive(Storage)],
-            case lists:max([0 | Versions]) >= Popped of
-                true -> ok;
-                false -> violation(popped_stored, #{popped => Popped, versions => Versions})
+%% Each member of the current epoch that runs has every acknowledged record: the
+%% record is in its log, or the LSN is at or below its version and the floor of
+%% its log. At least one member of the epoch runs.
+stored_by_members([], _CState, _States) ->
+    ok;
+stored_by_members(Acks, CState, States) ->
+    case members_of(CState, States) of
+        [] ->
+            violation(stored_by_members, #{reason => no_member});
+        Members ->
+            Missing = [
+                #{client => C, epoch => Epoch, lsn => LSN, version => Version, joined => Joined}
+             || {C, Epoch, LSN} <- Acks,
+                {_Pid, #{version := Version, floor := Floor, joined := Joined, records := Records}} <- Members,
+                not (LSN =< Floor andalso LSN =< Version),
+                not has_body(LSN, C, Records)
+            ],
+            case Missing of
+                [] -> ok;
+                [First | _] -> violation(stored_by_members, First)
             end
     end.
 
-%% The version of a StorageServer from its published state, or 0.
-storage_version(Storage) ->
-    case eta_observe:read(Storage) of
-        #{version := Version} -> Version;
-        _ -> 0
-    end.
+%% The states of the members of the current epoch that run.
+members_of(CState, States) ->
+    Members = running_members(CState),
+    [State || State = {Pid, _} <- States, lists:member(Pid, Members)].
 
-%% Whether the harness can kill the StorageServer. In a run with the pop,
-%% another StorageServer must run with a version above 0 that is at or
-%% above the version of this one. A pop version is at or below the
-%% version of a StorageServer that answered for it, so a StorageServer
-%% with every discarded record then runs after the kill.
-expendable(Tab, Storage) ->
-    not ets:member(Tab, pop) orelse
-        begin
-            Mine = storage_version(Storage),
-            lists:any(
-                fun(Other) ->
-                    Other =/= Storage andalso is_process_alive(Other) andalso storage_version(Other) > 0 andalso storage_version(Other) >= Mine
-                end,
-                storages(Tab)
-            )
-        end.
+running_members(CState) ->
+    case current(CState) of
+        #{members := Members} -> [Pid || Pid <- Members, is_process_alive(Pid)];
+        undefined -> []
+    end.
 
 %% The record `LSN' has a body with an entry of the client `C'.
 has_body(LSN, C, Records) ->
     case gb_trees:lookup(LSN, Records) of
-        {value, {_Prev, {body, {batch, Entries}}}} -> 
+        {value, {_Prev, {batch, Entries}}} ->
             lists:any(
                 fun
                     (Entry) when is_list(Entry) -> lists:any(fun(Mutation) -> match_client(Mutation, C) end, Entry);
@@ -3144,7 +3035,7 @@ match_client(_Mutation, _C) -> false.
 %% read version with every acknowledged transaction. The harness checks
 %% them only when the number of acknowledged transactions or the number of
 %% read versions has changed.
-transactions(Tab, Acks, Logs) ->
+transactions(Tab, Acks) ->
     Reads = [Read#{client => C} || [C, Read] <- ets:match(Tab, {{read, '$1'}, '$2'})],
     Rejected = [C || [C] <- ets:match(Tab, {{rejected, '$1'}, '_'})],
     Count = {length(Acks), length(Reads), length([x || #{values := _} <- Reads]), length(Rejected)},
@@ -3156,7 +3047,7 @@ transactions(Tab, Acks, Logs) ->
                 Txn#{client => C, epoch => Epoch, version => LSN}
              || {C, Epoch, LSN} <- Acks, [{_, Txn}] <- [ets:lookup(Tab, {txn, C})]
             ],
-            case first_violation([fun() -> no_conflict(Txns) end, fun() -> read_version_order(Reads, Txns) end, fun() -> read_value(Reads, Txns, open_clears(Tab, Acks, Rejected), written(Tab, Logs)) end]) of
+            case first_violation([fun() -> no_conflict(Txns) end, fun() -> read_version_order(Reads, Txns) end, fun() -> read_value(Reads, Txns, open_clears(Tab, Acks, Rejected), written(Tab)) end]) of
                 ok ->
                     true = ets:insert(Tab, {transactions_checked, Count}),
                     ok;
@@ -3214,55 +3105,18 @@ open_clears(Tab, Acks, Rejected) ->
     lists:usort(lists:append([Clears || [C, Clears] <- ets:match(Tab, {{attempt, '$1'}, '$2'}), not lists:member(C, Done)])).
 
 %% The LSN of the record of each client, from the records of the
-%% LogServers that run. A client commits one transaction, and every write
-%% of the transaction has the value `{client, C}'.
-written(Tab, Logs) ->
-    case ets:member(Tab, pop) of
-        true -> maps:from_list([{C, LSN} || [C, LSN] <- ets:match(Tab, {{written, '$1'}, '$2'})]);
-        false -> written(Logs)
-    end.
+%% StorageServers. A client commits one transaction, and every write of the
+%% transaction has the value `{client, C}'.
+written(Tab) ->
+    maps:from_list([{C, LSN} || [C, LSN] <- ets:match(Tab, {{written, '$1'}, '$2'})]).
 
-%% Keeps the LSN of the record of each client in the table of the run. In
-%% a run with the pop, a LogServer discards records, and the harness
-%% needs the LSN of a discarded record for `read_value'. The harness
-%% calls this function at each check, so it reads each record before a
-%% LogServer discards it. For each LogServer it reads the records above
-%% the Durable Version of its last call.
-remember_written(Tab, Logs) ->
-    lists:foreach(
-        fun({Id, #{dv := DV, records := Records}}) ->
-            Seen =
-                case ets:lookup(Tab, {written_dv, Id}) of
-                    [{_, Version}] -> Version;
-                    [] -> -1
-                end,
-            case DV > Seen of
-                true ->
-                    true = ets:insert(Tab, [
-                        {{written, C}, LSN}
-                     || {LSN, {_Prev, {body, {batch, Entries}}}} <- gb_trees:to_list(Records),
-                        LSN > Seen,
-                        Entry <- Entries,
-                        is_list(Entry),
-                        {set, _Key, {client, C}} <- Entry
-                    ]),
-                    true = ets:insert(Tab, {{written_dv, Id}, DV});
-                false ->
-                    true
-            end
-        end,
-        Logs
-    ).
-
-written(Logs) ->
-    maps:from_list([
-        {C, LSN}
-     || {_Id, #{records := Records}} <- Logs,
-        {LSN, {_Prev, {body, {batch, Entries}}}} <- gb_trees:to_list(Records),
-        Entry <- Entries,
-        is_list(Entry),
-        {set, _Key, {client, C}} <- Entry
-    ]).
+%% Keeps the LSN of the record of each client in the table of the run, for
+%% `read_value'. The harness calls this function at each check, so it reads
+%% each record before a StorageServer removes it from its log.
+remember_written(Tab, States) ->
+    remember_records(Tab, written_seen, States, fun(LSN, Entries) ->
+        [{{written, C}, LSN} || Entry <- Entries, is_list(Entry), {set, _Key, {client, C}} <- Entry]
+    end).
 
 %% `Reads' have the values that the clients read through the client
 %% library: `{Key, not_found}' or `{Key, {Value, unknown}}'. The value of a
@@ -3313,7 +3167,7 @@ wrong_value(Key, {{client, Writer}, unknown}, ReadVersion, {ByClient, Logged}, T
             wrong_value(Key, {{client, Writer}, Written}, ReadVersion, ByClient, Txns, OpenClears);
         {_, #{Writer := Written}} ->
             wrong_value(Key, {{client, Writer}, Written}, ReadVersion, ByClient, Txns, OpenClears);
-        _NoRecordOnALogServerThatRuns ->
+        _NoRecordOnAMemberThatRuns ->
             []
     end;
 wrong_value(Key, {{client, Writer}, Written}, ReadVersion, ByClient, Txns, _OpenClears) ->
@@ -3460,26 +3314,31 @@ storage_rollback(Observed, Old) ->
             ok
     end.
 
-kcv_below_dv(Logs) ->
-    ByEpoch = lists:foldl(
-        fun({{Epoch, _Index}, #{dv := DV, kcv := KCV}}, Acc) ->
-            maps:update_with(Epoch, fun({MaxKCV, MinDV}) -> {max(MaxKCV, KCV), min(MinDV, DV)} end, {KCV, DV}, Acc)
-        end,
-        #{},
-        Logs
-    ),
-    case [{Epoch, KCV, DV} || {Epoch, {KCV, DV}} <- maps:to_list(ByEpoch), KCV > DV] of
+%% The Known Committed Version of each StorageServer is at or below the last LSN
+%% that each member of the current epoch that runs has stored. A member stores a
+%% record in its log before it answers, and applies the record after the answer.
+%% It publishes its version when it has applied the record, so the last LSN of
+%% the log can be above the published version.
+kcv_below_version(CState, States) ->
+    KCV = lists:max([0 | [KCV || {_Pid, #{kcv := KCV}} <- States]]),
+    case [Stored || {_Pid, State} <- members_of(CState, States), Stored <- [last_stored(State)], Stored < KCV] of
         [] -> ok;
-        [{Epoch, KCV, DV} | _] -> violation(kcv_below_dv, #{epoch => Epoch, kcv => KCV, dv => DV})
+        [Stored | _] -> violation(kcv_below_version, #{kcv => KCV, version => Stored})
     end.
 
-chain(Logs) ->
-    case [Id || {Id, #{records := Records}} <- Logs, not chained(gb_trees:to_list(Records))] of
-        [] -> ok;
-        [Id | _] -> violation(chain, #{log => Id})
+last_stored(#{version := Version, records := Records}) ->
+    case gb_trees:is_empty(Records) of
+        true -> Version;
+        false -> max(Version, element(1, gb_trees:largest(Records)))
     end.
 
-%% The first record of a LogServer has any previous LSN.
+chain(States) ->
+    case [Epoch || {_Pid, #{epoch := Epoch, records := Records}} <- States, not chained(gb_trees:to_list(Records))] of
+        [] -> ok;
+        [Epoch | _] -> violation(chain, #{epoch => Epoch})
+    end.
+
+%% The first record of a log has any previous LSN.
 chained([{LSN, _} | Rest = [{_Next, {Prev, _Body}} | _]]) ->
     Prev =:= LSN andalso chained(Rest);
 chained(_) ->
@@ -3675,38 +3534,108 @@ cstate({peace, Tab, _Ids}) ->
 current(CState) ->
     maps:get(current, cstate(CState), undefined).
 
-%% The LogServers that run, from the table of the run.
-log_pids(Tab) ->
-    lists:sort([{Id, Pid} || [Id, Pid] <- ets:match(Tab, {{log, '$1'}, '$2'}), is_process_alive(Pid)]).
+%% The published state of each StorageServer that runs and has handled at least
+%% one event. The key `records' has the log as a tree from the LSN to the
+%% previous LSN and the body.
+storage_states(Tab) ->
+    [
+        {Pid, State#{records => Records}}
+     || Pid <- storages(Tab),
+        is_process_alive(Pid),
+        State = #{log := Log} <- [eta_observe:read(Pid)],
+        Records <- records(Log)
+    ].
 
-%% The published state of each LogServer that runs and has handled at least
-%% one event.
-logs(Tab) ->
-    [{Id, State#{records := Tree, pid => Pid}} || {Id, Pid} <- log_pids(Tab), State <- [eta_observe:read(Pid)], is_map(State), is_map_key(records, State), Tree <- records(State)].
-
-%% The records of a LogServer as a tree from the LSN to the previous LSN
-%% and the body. The LogServer keeps the records in an ETS table. The
-%% result is the empty list if the table does not exist.
-records(#{records := Table}) ->
-    try ets:tab2list(Table) of
-        Rows -> [gb_trees:from_orddict([{LSN, {Prev, Body}} || {LSN, Prev, Body} <- Rows])]
+%% The result is the empty list if the table does not exist.
+records(Log) ->
+    try ets:tab2list(Log) of
+        Rows -> [gb_trees:from_orddict([{LSN, {Prev, Body}} || {LSN, Prev, Body, _Size} <- Rows])]
     catch
         error:badarg -> []
     end.
 
-%% Kills a worker node, if the kill leaves every epoch with at most one
-%% killed LogServer. An epoch keeps a record on 2 of its 3 LogServers, so
-%% a second kill can remove an acknowledged record.
-kill_worker(Node, Role, S = #{tab := Tab}) ->
-    %% In a run with two clusters, the node also has roles of the second
-    %% cluster. The rule holds for the epochs of both clusters.
-    Tables = [Tab | [TabB || {second_cluster, TabB, _LocalB} <- ets:lookup(Tab, second_cluster)]],
-    Epochs = [{T, log_epochs(T, Node)} || T <- Tables],
-    case lists:any(fun({T, Es}) -> lists:any(fun(Epoch) -> ets:member(T, {killed_log, Epoch}) end, Es) end, Epochs) of
-        true ->
-            S;
+%% Whether the harness can kill the StorageServer `Pid'. After the kill,
+%% another member of the current epoch runs. If the StorageServer has joined a
+%% later epoch, another StorageServer that has joined that epoch also runs,
+%% because the recovery can write that epoch after the kill. `Tab' and `CState'
+%% are of the cluster of the StorageServer.
+may_kill(Tab, CState, Pid) ->
+    #{epoch := Epoch, members := Members} = maps:merge(#{epoch => 0, members => []}, case current(CState) of undefined -> #{}; Current -> Current end),
+    Joined = fun(Storage) ->
+        case eta_observe:read(Storage) of
+            #{joined := E} when is_integer(E) -> E;
+            _ -> 0
+        end
+    end,
+    Others = [Other || [Other] <- ets:match(Tab, {{storage_started, '_'}, '$1'}), Other =/= Pid, is_process_alive(Other)],
+    Mine = Joined(Pid),
+    (not lists:member(Pid, Members) orelse lists:any(fun(Other) -> lists:member(Other, Members) end, Others)) andalso
+        (Mine =< Epoch orelse lists:any(fun(Other) -> Joined(Other) =:= Mine end, Others)).
+
+%% Counts the epochs with 2 killed members, after the kill of `Pid'.
+count_killed_members(Tab, CState, Pid) ->
+    case current(CState) of
+        #{epoch := Epoch, members := Members} ->
+            Killed = length([Member || Member <- Members, not is_process_alive(Member)]),
+            _ = lists:member(Pid, Members) andalso Killed >= 2 andalso
+                ets:insert_new(Tab, {{two_killed_members, Epoch}, true}) andalso
+                bump(epochs_with_two_killed_members),
+            ok;
+        undefined ->
+            ok
+    end.
+
+%% Kills the StorageServer of the place `Slot'. With `Later', the place has no
+%% StorageServer until the next `recover' operation. Otherwise an operation
+%% process starts a new one, because a process starts only in a step of the
+%% scheduler.
+kill_storage(Slot, Later, Stat, N, S = #{tab := Tab, cstate := CState, controller := Controller}) ->
+    case [Row || Row = {_, Storage, _, _} <- ets:lookup(Tab, {storage, Slot}), is_process_alive(Storage), may_kill(Tab, CState, Storage)] of
+        [{_, Storage, Generation, Node}] ->
+            ok = record_storage_stats(Storage),
+            %% The worker of the node continues in a run with
+            %% ClusterControllers.
+            {S1, Where} =
+                case Controller of
+                    true ->
+                        exit(Storage, kill),
+                        bump(Stat),
+                        {S, Node};
+                    false ->
+                        {kill(Node, Stat, S), new}
+                end,
+            ok = await_dead(Storage),
+            ok = count_killed_members(Tab, CState, Storage),
+            true = ets:insert(Tab, {{storage_down, Slot}, Generation, Where}),
+            case Later of
+                true -> S1;
+                false -> start_missing_storage(Slot, N, S1)
+            end;
+        [] ->
+            %% The place has no StorageServer that the harness can kill.
+            S
+    end.
+
+%% Waits for the end of a process after its kill. The process does not run any
+%% more, so the wait is not a step of the scheduler.
+await_dead(Pid) ->
+    Monitor = erlang:monitor(process, Pid),
+    receive
+        {'DOWN', Monitor, process, Pid, _} -> ok
+    end.
+
+%% Kills a worker node, if the harness can kill the StorageServers of the node
+%% (`may_kill/3').
+kill_worker(Node, Role, S = #{tab := Tab, cstate := CState}) ->
+    %% In a run with two clusters, the node also has a StorageServer of the
+    %% second cluster.
+    Tables = [{Tab, CState} | [{TabB, {local, LocalB}} || {second_cluster, TabB, LocalB} <- ets:lookup(Tab, second_cluster)]],
+    Storages = [{T, C, Pid} || {T, C} <- Tables, [Pid] <- ets:match(T, {{at, '$1'}, Node, member}), is_process_alive(Pid)],
+    case lists:all(fun({T, C, Pid}) -> may_kill(T, C, Pid) end, Storages) of
         false ->
-            _ = [ets:insert(T, [{{killed_log, Epoch}, true} || Epoch <- Es]) || {T, Es} <- Epochs],
+            S;
+        true ->
+            _ = [ok = record_storage_stats(Pid) || {T, _C, Pid} <- Storages, T =:= Tab],
             Candidate =
                 case ets:lookup(Tab, {controller, Node}) of
                     [{_, Controller}] -> is_process_alive(Controller);
@@ -3714,14 +3643,29 @@ kill_worker(Node, Role, S = #{tab := Tab}) ->
                 end,
             _ = Candidate andalso bump(kills_controller),
             [{_, _Worker, Class}] = ets:lookup(Tab, {worker, Node}),
-            true = ets:insert(Tab, {{worker_down, Node}, {Class, Candidate}}),
-            bump(kills_worker),
-            kill(Node, list_to_atom("kills_" ++ atom_to_list(Role)), S)
+            %% The place of the StorageServer of the node, which can be down.
+            Down = [{Slot, Generation} || [Slot, Generation] <- ets:match(Tab, {{storage_down, '$1'}, '$2', Node})],
+            Running = [{Slot, Generation} || [Slot, Generation] <- ets:match(Tab, {{storage, '$1'}, '_', '$2', Node})],
+            Place =
+                case Down ++ Running of
+                    [{Slot, Generation} | _] -> {Slot, Generation + 1};
+                    [] when Class =:= stateless -> none;
+                    [] -> starting
+                end,
+            case Place of
+                starting ->
+                    %% The StorageServer of the node has not started.
+                    S;
+                _ ->
+                    _ = [ets:delete(Tab, {storage_down, Slot}) || {Slot, _} <- Down],
+                    true = ets:insert(Tab, {{worker_down, Node}, {Class, Candidate, Place}}),
+                    bump(kills_worker),
+                    S1 = kill(Node, list_to_atom("kills_" ++ atom_to_list(Role)), S),
+                    _ = [ok = await_dead(Pid) || {_T, _C, Pid} <- Storages],
+                    _ = [ok = count_killed_members(T, C, Pid) || {T, C, Pid} <- Storages],
+                    S1
+            end
     end.
-
-%% The epochs with a LogServer on the node `Node'.
-log_epochs(Tab, Node) ->
-    lists:usort([Epoch || [{Epoch, _Index}, Pid] <- ets:match(Tab, {{log, '$1'}, '$2'}), [] =/= ets:match(Tab, {{at, Pid}, Node, log})]).
 
 %% Kills every process on a simulated node, between steps.
 kill(Node, Stat, S) ->

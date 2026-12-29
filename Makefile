@@ -1,4 +1,4 @@
-.PHONY: all compile test mutations coordinators coordinators-erlfdb layers registry-dst etx-mutations etx-dst quick dst dst-serial porcupine trace bench tlc tlc-long
+.PHONY: all compile test mutations coordinators coordinators-erlfdb layers registry-dst etx-mutations etx-dst quick dst dst-serial porcupine trace bench tlc
 
 all: compile
 
@@ -89,9 +89,6 @@ bench:
 
 # Model checking with TLC. This target needs Java. formal/README.md states
 # which configs a change needs: `formal/check_all.sh resolver' takes about
-# 30 seconds, `make tlc' about 20 minutes and `make tlc-long' about 4 hours.
+# 30 seconds and `make tlc' about 20 minutes.
 tlc:
-	formal/check_all.sh quick
-
-tlc-long:
-	formal/check_all.sh long
+	formal/check_all.sh all

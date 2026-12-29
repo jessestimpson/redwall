@@ -1,6 +1,7 @@
 # Proposal: a storage engine on a disk
 
-Status: proposal of 2026-12-23. redwall contains no part of this design.
+Status: proposal of 2026-12-23, changed on 2026-12-29 for the design without a
+LogServer. redwall contains no part of this design.
 No entry of [VERIFIED.md](../VERIFIED.md) covers it.
 
 This document describes four parts:
@@ -312,30 +313,32 @@ term.
 
 ## 2. The storage engine
 
-### Dependency on the LogServers
+### The log on a disk
 
-An engine on a disk does not make a commit durable alone. The LogServers
-keep their records in memory, and the recovery resets the database after
-their loss. The following changes are necessary first:
+An engine on a disk does not make a commit durable alone. A member keeps its
+log in memory, and the recovery resets the database after the loss of every
+member. The following changes are necessary first:
 
-1. A LogServer writes each record to a segment file, and answers a push
-   after the sync. One sync serves every push that waits.
-   `peace_storage_wal` and `peace_writer` of peace are examples of the
-   record format and of the group commit.
-2. A LogServer syncs the epoch of a lock before it answers the lock.
-   Otherwise, a LogServer that restarts could accept a push of an ended
-   epoch.
-3. A LogServer has an identity that is valid after a restart. The
-   coordinated state has the process of a LogServer today.
-4. `redwall_log:durability/0` returns `disk`, and the recovery waits for
-   the LogServers.
-5. A LogServer reads an old record from its segment files, so its memory
-   has a limit.
+1. A member writes each record to a segment file, and answers a push after the
+   sync. One sync serves every push that waits. `peace_storage_wal` and
+   `peace_writer` of peace are examples of the record format and of the group
+   commit.
+2. A member syncs the epoch of a lock before it answers the lock. Otherwise, a
+   member that restarts could accept a push of an ended epoch.
+3. A member has an identity that is valid after a restart. The coordinated
+   state has the process of a member today.
+4. The recovery waits for the members with a log on a disk, and does not reset
+   the database after their loss.
+5. A StorageServer reads an old record from its segment files, so the memory of
+   its log has a limit.
+
+A process other than the StorageServer writes the segment files. The sync of a
+record then does not wait for the writes of the record before it to the store.
 
 ### Structure
 
 ```
-LogServers --> StorageServer --> MVCC window (ETS, versions above D)
+Proxy --> log (segment files) --> MVCC window (ETS, versions above D)
                                      |
                                      | flush, up to the oldest version
                                      v
@@ -356,7 +359,7 @@ files that the synced manifest names.
 | Compaction processes | Merge files and write new files |
 
 The engine has no write-ahead log. After a crash, the StorageServer
-applies the records above `D` from the LogServers again.
+applies the records above `D` from its segment files again.
 
 ### Rules
 
@@ -364,7 +367,7 @@ applies the records above `D` from the LogServers again.
 |---|---|---|
 | E1 | A flush contains only versions at or below the oldest version of the MVCC window | No read needs an older version of a key in the files. The oldest version is at or below the Known Committed Version, so no recovery discards a write in the files. The engine has no rollback |
 | E2 | The files and their directory are synced before the manifest names the files | After a crash, the manifest names only complete files |
-| E3 | The stored version for the pop is at most `D` | The LogServers keep each record that a restart needs. `redwall_storage:stored/2` returns an applied version today |
+| E3 | The StorageServer removes a record from the log only if the LSN is at or below `D` | The log keeps each record that a restart needs |
 | E4 | The StorageServer publishes the new files before it removes their versions from the window | A read that looks in the window first and takes the list of files afterwards finds each write |
 | E5 | A range tombstone of a file removes entries of older files only | The flush applies the clears to the sets of the same flush, so the order inside one transaction is not needed in the file |
 | E6 | A compaction removes a tombstone only if no older file overlaps it | An older value would become visible again |
@@ -452,17 +455,18 @@ wait for compaction as inputs. See [commit-rate.md](commit-rate.md).
    manifest does not name.
 2. It compares the generation with the coordinated state. With another
    generation, it removes its data.
-3. If a LogServer has discarded records above `D`, it copies from a peer.
-4. Otherwise it applies the records above `D`.
+3. It applies the records above `D` from its segment files.
+4. It continues as a follower. If a member has removed the records above its
+   version, it copies from the member.
 
-A copy sends a fixed set of files. The peer does not delete these files
+A copy sends a fixed set of files. The member does not delete these files
 until the copy ends or its time limit expires. The new StorageServer then
-applies the log from the `D` of the copy, and the LogServers keep these
-records for the time of the copy. The peer keeps no old version in its
+applies the log from the `D` of the copy, and the member keeps these
+records for the time of the copy. The member keeps no old version in its
 window for the copy.
 
 A block with a wrong CRC stops the StorageServer. An operator, or a later
-rule, removes the data, and the StorageServer copies from a peer.
+rule, removes the data, and the StorageServer copies from a member.
 
 ### Limits of memory
 
@@ -470,7 +474,7 @@ rule, removes the data, and the StorageServer copies from a peer.
 |---|---|
 | MVCC window | Bytes. The limit reduces the commit rate |
 | Block cache | Bytes. Bloom filters and indexes are in the cache |
-| Records of a LogServer | Bytes. Older records are read from segment files |
+| Log of a StorageServer | Bytes. Older records are read from segment files |
 | Range read | Bytes for each answer |
 | Compaction | One block for each input file, and one output block |
 
@@ -517,7 +521,7 @@ operations.
 |---|---|
 | Property test | The order of the encoded keys against the order of the runtime |
 | Property test | A merge and a read of files against a simple model in memory, with sets, clears and range tombstones |
-| Model | `formal/Recovery.tla` with the restart of a LogServer, a durable and a volatile version of a LogServer, and the durable version of a StorageServer |
+| Model | `formal/Recovery.tla` with the restart of a member, a durable and a volatile version of its log, and the durable version `D` |
 | Simulation | Kills at each step of a flush, of a compaction and of a change of the manifest, and the stop of every node |
 | Simulation | Direct reads during a flush, with preemption points |
 | Strict serializability | The histories of runs with this engine, with Porcupine |
@@ -526,18 +530,18 @@ Each check needs a planted defect that it finds:
 
 | Planted defect | Rule or requirement |
 |---|---|
-| A LogServer answers a push before the sync | LogServers, 1 |
-| A LogServer does not sync its lock | LogServers, 2 |
+| A member answers a push before the sync | The log, 1 |
+| A member does not sync its lock | The log, 2 |
 | A flush contains a version above the oldest version | E1 |
 | The manifest is synced before its files | E2 |
 | The directory is not synced | E2 |
-| The stored version is the applied version | E3 |
+| A record above `D` is removed from the log | E3 |
 | The window is reduced before the files are published | E4 |
 | A compaction removes a tombstone above an older file | E6 |
 | The Bloom filter uses `erlang:phash2/1` of the term | Equal keys |
 
 An entry is added to `VERIFIED.md` only after its check passes. The
-assumptions `A4` and `A5` of that file change with the LogServers on a
+assumptions `A4` and `A5` of that file change with a log on a
 disk.
 
 ### Limitations
@@ -557,7 +561,7 @@ disk.
 
 1. Run the benchmarks of [section 4](#4-rocksdb-as-a-benchmark-reference)
    with a prototype of the merge and of the block read.
-2. Write the LogServers on a disk.
+2. Write the log of a member on a disk.
 3. Move the MVCC window to the StorageServer, with range tombstones.
 4. Write the sorted file, the manifest, the flush and the start.
 5. Write the read path and the block cache.
@@ -659,7 +663,7 @@ same work. redwall does not use RocksDB to store data.
 |---|---|
 | Keys | The encoding of section 1 |
 | Values | The same binaries |
-| Write-ahead log | Off. The LogServers have this function |
+| Write-ahead log | Off. The log of redwall has this function |
 | Block size, Bloom filter, compression | The same values |
 | Block cache | The same number of bytes |
 | Compaction threads | The same number |
@@ -680,11 +684,11 @@ reference without that cost.
 | Sustained writes until the size of the data is stable | MB/s, rewritten bytes for each new byte, disk space for each byte of data | Compaction method |
 | Commits during a compaction | p50 and p99 of a commit, with and without the merge | Limit of the compaction rate |
 | Clear of a range of 1 million keys, then reads of the range | Time of the clear, latency of the reads | Range tombstones |
-| Sync of a LogServer segment, by the size of the batch | p50, p99, commits per second | Batch time of the Proxy |
+| Sync of a log segment, by the size of the batch | p50, p99, commits per second | Batch time of the Proxy |
 | Start after a crash | Seconds until the first read, by the size of the log | Size of a flush |
 
 RocksDB has no equivalent for the benchmarks of the commits and of the
-LogServer. These have no reference value.
+log. These have no reference value.
 
 Each result records the computer, the disk, the kernel, the file system,
 the versions of OTP and RocksDB, the options and the date. A run is long

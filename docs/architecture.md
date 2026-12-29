@@ -10,10 +10,34 @@ redwall keeps this design.
 | Coordinators | Store the coordinated state | The rules of [redwall_cstate](../src/redwall_cstate.erl) in a consensus system, with [redwall_peace](../coordinators/redwall_peace/src/redwall_peace.erl), [redwall_postgres](../coordinators/redwall_postgres/src/redwall_postgres.erl), [redwall_erlfdb](../coordinators/redwall_erlfdb/src/redwall_erlfdb.erl) or [redwall_ra](../coordinators/redwall_ra/src/redwall_ra.erl) |
 | ClusterController | Monitors the roles and recruits the Sequencer | [redwall_cluster_controller](../src/redwall_cluster_controller.erl) and [redwall_worker](../src/redwall_worker.erl). Not modelled |
 | Sequencer | Assigns read versions and commit versions, and performs the recovery | A role of the process of an epoch, [redwall_epoch](../src/redwall_epoch.erl), with the rules in [redwall_sequencer](../src/redwall_sequencer.erl) and [redwall_recovery](../src/redwall_recovery.erl). The recovery, the recovery transaction and the versions are modelled in [formal/Recovery.tla](../formal/Recovery.tla) |
-| Proxy | Gives read versions to clients and commits transactions | A role of the process of an epoch, [redwall_epoch](../src/redwall_epoch.erl). The commit to the LogServers and the read version are modelled |
+| Proxy | Gives read versions to clients and commits transactions | A role of the process of an epoch, [redwall_epoch](../src/redwall_epoch.erl). The commit to the members and the read version are modelled |
 | Resolver | Checks a transaction for conflicts | A role of the process of an epoch, with the functions of [redwall_resolver](../src/redwall_resolver.erl). Modelled in [formal/Resolver.tla](../formal/Resolver.tla) |
-| LogServer | Stores the log records of an epoch | [redwall_log](../src/redwall_log.erl). Modelled |
+| LogServer | Stores the log records of an epoch | Work of the StorageServers, [redwall_storage_log](../src/redwall_storage_log.erl). See [No LogServer](#no-logserver). Modelled |
 | StorageServer | Stores data and answers reads at a version | [redwall_storage](../src/redwall_storage.erl). Modelled, without keys and values |
+
+## No LogServer
+
+redwall has no LogServer. An epoch has up to 3 members. A member is a
+StorageServer that stores each record before the Proxy acknowledges the
+commit. The other StorageServers are followers, and read the records from a
+member.
+
+**Reason.** In FoundationDB, a LogServer writes a record to a log on a disk,
+and a StorageServer writes to its storage engine later. The append to the log
+takes less time than the write to the storage engine. redwall keeps the data in
+memory. A LogServer in memory would store a second copy of each record in the
+same kind of memory, and each StorageServer would receive the record one
+message later.
+
+**Order of the work.** A member adds the record to its log, answers the Proxy,
+and then applies the writes to its store. The latency of a commit does not
+have the time of the writes to the store, if the member is idle.
+
+**Effect on a failure.** The kill of a member removes a copy of the log and a
+copy of the data at the same time. An epoch with 3 members on 3 nodes keeps
+its data after the stop of 2 nodes.
+
+This part is not in the paper.
 
 ## One process for an epoch
 
@@ -28,10 +52,10 @@ three adds no failure case.
 **Versions.** The process assigns the commit version of a batch and checks the
 batch for conflicts in one step. The checks are in the order of the versions
 without a protocol for the order. The process raises the read version when the
-LogServers have stored a record, before it answers the client. No report to
+members have stored a record, before it answers the client. No report to
 another process is needed.
 
-**Round trips.** A commit has one round trip between nodes, to the LogServers.
+**Round trips.** A commit has one round trip between nodes, to the members.
 
 **Comparison with FoundationDB.** FoundationDB has one process for each role.
 A process of FoundationDB runs on one thread, and separate processes are its
@@ -55,7 +79,7 @@ recovery (paper, section 2.4.4):
 
 1. The Sequencer locks the coordinated state. The lock raises the recovery
    count by 1. The new count is the epoch of the Sequencer.
-2. After the Sequencer has stopped the old LogServers and has computed the
+2. After the Sequencer has locked the members of the previous epoch and has computed the
    Recovery Version, the Sequencer writes the new log system. The write
    succeeds only if the recovery count is still the epoch of the Sequencer.
 
@@ -76,7 +100,7 @@ redwall that is not in the paper.
 | Election of the ClusterController (*) | The coordinated state stores the ClusterController. A candidate detects its failure with an Erlang monitor | A register on each coordinator, which is not a consensus operation. The ClusterController sends a heartbeat to the coordinators (`fdbserver/LeaderElection.actor.cpp`) |
 | Process that performs the recovery | The Sequencer, as in the paper | The process of the ClusterController, in FoundationDB 7.3 |
 | Recovery transaction | The Sequencer sends it, after the write of the coordinated state | The master sends it through a proxy, before the write of the coordinated state |
-| Copy of the records in a recovery | Each record goes to every new LogServer | A record goes to the new LogServers that replicate its tags |
+| Copy of the records in a recovery | A recovery sends records only to a StorageServer that is behind the Recovery Version | A record goes to the new LogServers that replicate its tags |
 
 ### Commits and read versions
 
@@ -87,14 +111,14 @@ redwall that is not in the paper.
 | Commit versions | Rise with the elapsed time only | Stay near the time of the wall clock |
 | Batch of commits | The time is fixed, and the batch has no limit in bytes | The time changes with the load |
 | Confirmation of the epoch | For each request of a read version | Once for a batch of requests |
-| Proxy, when a LogServer answers that it is stopped | The Proxy stops | The proxy does not answer the request, and stops when it learns of the recovery |
+| Proxy, when a member or a LogServer answers that it is stopped | The Proxy stops | The proxy does not answer the request, and stops when it learns of the recovery |
 
 ### Log and storage
 
 | Topic | redwall | FoundationDB |
 |---|---|---|
-| Records of a LogServer (*) | In memory, with every storage engine | On disk |
-| LogServers that receive the body of a record | The Proxy chooses them from the LSN | Chosen from the tags of the record |
+| Process that stores a record before the acknowledgement (*) | Every member of the epoch, which is a StorageServer. No replication degree | k LogServers, chosen from the tags of the record |
+| Log records (*) | In memory. A StorageServer keeps the last records, up to 67,108,864 bytes by default | On the disk of the LogServers, until every StorageServer with the tags has stored them |
 | Data of a StorageServer (*) | In memory, with the storage engine `ets`. redwall has the interface of a storage engine ([redwall_storage_engine](../src/redwall_storage_engine.erl)) and no engine on a disk | The versions of the MVCC window in memory, and older data in a storage engine on a disk |
 | Division of the key space | Each StorageServer has every key | Shards, each with a team of StorageServers |
 | Source of the log systems for a StorageServer (*) | The coordinated state | The ClusterController |

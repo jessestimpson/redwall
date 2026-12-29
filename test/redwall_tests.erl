@@ -4,7 +4,7 @@
 
 %% Each test has a new `redwall_cstate_local' process as the coordinated
 %% state, with
-%% one epoch, 3 LogServers, a replication degree of 2, one Proxy and one
+%% one epoch, 3 members, one Proxy and one
 %% StorageServer.
 client_test_() ->
     {foreach, fun setup/0, fun cleanup/1, [
@@ -45,7 +45,7 @@ setup() ->
     {ok, CState} = redwall_cstate_local:start(#{}),
     true = register(redwall_tests_cstate, CState),
     Servers = {local, CState},
-    Options = #{coordinators => Servers, logs => 3, replication => 2, lock_timeout_ms => 200, versions_per_second => 0},
+    Options = redwall_test_members:options(Servers),
     {ok, Proxy} = redwall_epoch:start(Options),
     {ok, Storage} = redwall_storage:start(#{coordinators => Servers, poll_ms => 5, mvcc_window => 20}),
     redwall:open(#{proxy => Proxy, storage => Storage}).
@@ -1417,7 +1417,7 @@ futures(Db = {redwall_database, Servers = #{storage := Storage, proxy := Proxy}}
     ok = sys:resume(Proxy),
     ?assert(is_integer(redwall:wait(Version))),
     %% The queue can also have a message of the timer of the StorageServer
-    %% or an answer of a LogServer, so the test counts the requests only.
+    %% or an answer of a member, so the test counts the requests only.
     {messages, Queue} = process_info(Storage, messages),
     ?assertEqual(4, length([Request || {'$gen_call', _From, Request} <- Queue]), Queue),
     Second = redwall:get(Tx, 5),

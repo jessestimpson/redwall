@@ -11,9 +11,9 @@
 %%
 %% <ol>
 %% <li>Each coordinator: whether its process runs on its node.</li>
-%% <li>The coordinated state: the LogServers of the current epoch, the
-%%   replication degree and the ClusterController.</li>
-%% <li>Each LogServer of the current epoch: whether its process runs.</li>
+%% <li>The coordinated state: the members of the current epoch and the
+%%   ClusterController.</li>
+%% <li>Each member of the current epoch: whether its process runs.</li>
 %% <li>The ClusterController: the nodes of the registered workers, and the
 %%   epoch that it has given to the workers.</li>
 %% <li>The process of that epoch: whether the lag of a StorageServer limits
@@ -32,17 +32,9 @@
 %% within 5,000,000 versions of the highest version of a StorageServer,
 %% which is 5 seconds.
 %%
-%% The cluster keeps its data after the stop of a set of nodes if both
-%% conditions hold:
-%%
-%% <ul>
-%% <li>Fewer than `replication' LogServers of the current epoch are
-%%   stopped, with the LogServers that are stopped now. Each record is on
-%%   `replication' LogServers, and a LogServer keeps its records in
-%%   memory.</li>
-%% <li>A current StorageServer is on another node. A record of an earlier
-%%   epoch can be on a StorageServer only.</li>
-%% </ul>
+%% The cluster keeps its data after the stop of a set of nodes if a member of
+%% the current epoch runs on another node. A member is a StorageServer that
+%% has every key and every record, and keeps them in memory.
 %%
 %% The cluster stays available after the stop of a set of nodes if it
 %% keeps its data and these conditions hold:
@@ -53,8 +45,9 @@
 %%   the callback `coordinator_list/1' (`redwall_cstate_backend') or a
 %%   `redwall_cstate_local' process, does not have this condition. The
 %%   `majority' of the result is then 0.</li>
-%% <li>At least `min_workers' registered workers are on the other nodes,
-%%   so that a ClusterController can recruit the next epoch.</li>
+%% <li>At least `min_workers' registered workers with a StorageServer that
+%%   runs are on the other nodes, so that a ClusterController can recruit the
+%%   next epoch.</li>
 %% </ul>
 %%
 %% `max_node_failures_without_losing_data' is the highest number `F' such
@@ -63,10 +56,15 @@
 %% second rule. `safe_to_stop' has the nodes with a process of the cluster
 %% whose stop alone leaves the cluster available.
 %%
+%% The problem `{copies, Copies, Allowed}' means that followers have caught
+%% up, and that the next epoch can have more members than the epoch has. The
+%% ClusterController then recruits a new epoch after `widen_ms' (see
+%% "Widening" in `redwall_cluster_controller').
+%%
 %% `healthy' is `true' if the cluster has an epoch that its
 %% ClusterController has given to the workers, every coordinator, every
-%% LogServer of the epoch and every StorageServer runs, every
-%% StorageServer is current, and no StorageServer limits the commits. The
+%% member of the epoch and every StorageServer runs, every StorageServer is
+%% current, the epoch has the copies that its followers allow, and no StorageServer limits the commits. The
 %% problem `{commit_rate_limited, Node}' has the node of the StorageServer
 %% that gives the rate. See `docs/commit-rate.md'.
 %%
@@ -75,7 +73,7 @@
 %% An operator who restarts the nodes of a cluster one after another stops
 %% a node only if it is in `safe_to_stop', and waits until `healthy' is
 %% `true' before the next node. A second stop before that can end two
-%% LogServers of one epoch, and the cluster then cannot start an epoch.
+%% members of one epoch, and the data is lost if they are the only members.
 %%
 %% == Limitations ==
 %%
@@ -140,7 +138,7 @@
     storage_engine := engine() | undefined | {differ, [engine()]},
     storage_durability := memory | disk | undefined,
     epoch := redwall_cstate:epoch() | undefined,
-    %% The number of resets of the database after the loss of LogServers,
+    %% The number of resets of the database after the loss of the members,
     %% or `undefined' if the coordinated state does not answer. See
     %% "Reset" in `redwall_recovery'.
     generation := non_neg_integer() | undefined,
@@ -149,9 +147,7 @@
     coordinators := #{
         total := non_neg_integer(), up := non_neg_integer(), majority := non_neg_integer()
     },
-    logs := #{
-        total := non_neg_integer(), up := non_neg_integer(), replication := non_neg_integer()
-    },
+    members := #{total := non_neg_integer(), up := non_neg_integer()},
     workers := #{registered := non_neg_integer(), min := pos_integer()},
     storages := #{
         total := non_neg_integer(), up := non_neg_integer(), current := non_neg_integer()
@@ -170,7 +166,7 @@
 -type storage_info() :: map() | down.
 
 %% What `status/1' read from the processes of the cluster. `cstate' is the
-%% coordinated state, or `unavailable'. `coordinators' and `logs' have the
+%% coordinated state, or `unavailable'. `coordinators' and `members' have the
 %% node of each process, and whether the process runs. `controller' is the
 %% node of the ClusterController, `workers' are the nodes of the registered
 %% workers, and `given_epoch' is the epoch that the ClusterController has
@@ -180,11 +176,13 @@
     coordinators :: [{node(), boolean()}],
     majority :: non_neg_integer(),
     epoch :: redwall_cstate:epoch() | undefined,
-    logs :: [{node(), boolean()}],
-    replication :: non_neg_integer(),
+    members :: [{node(), boolean()}],
     controller :: node() | undefined,
     workers :: [node()],
     given_epoch :: redwall_cstate:epoch() | undefined,
+    %% The number of members of the epoch, and the number that the members and
+    %% the followers allow, from the ClusterController.
+    copies :: {pos_integer() | undefined, non_neg_integer()},
     %% The node of the StorageServer that limits the commits.
     limited_by :: node() | undefined,
     min_workers :: pos_integer(),
@@ -199,7 +197,7 @@
 -spec status(options()) -> status().
 status(Options) ->
     View = read_cluster(Options),
-    #view{coordinators = CoordinatorsUp, logs = Logs} = View,
+    #view{coordinators = CoordinatorsUp, members = Members} = View,
     #view{workers = Workers, storages = Storages} = View,
     Nodes = nodes_of_view(View),
     Engines = storage_engines(Storages),
@@ -216,11 +214,7 @@ status(Options) ->
             up => count_running(CoordinatorsUp, 0),
             majority => View#view.majority
         },
-        logs => #{
-            total => length(Logs),
-            up => count_running(Logs, 0),
-            replication => View#view.replication
-        },
+        members => #{total => length(Members), up => count_running(Members, 0)},
         workers => #{registered => length(Workers), min => View#view.min_workers},
         storages => #{
             total => length(Storages),
@@ -245,8 +239,8 @@ read_cluster(Options) ->
         {Node, is_registered_on(Node, Name, Timeout)}
      || {Name, Node} <- Coordinators
     ],
-    {Epoch, Logs, Replication} = read_log_system(CState, Timeout),
-    {Controller, Workers, GivenEpoch, Proxies} = read_controller(CState),
+    {Epoch, Members} = read_log_system(CState, Timeout),
+    {Controller, Workers, GivenEpoch, Proxies, Copies} = read_controller(CState),
     Asked = maps:get(storages, Options, recorded_storages(CState)),
     Storages = [{node_of(Storage), read_storage(Storage)} || Storage <- Asked],
     #view{
@@ -254,11 +248,11 @@ read_cluster(Options) ->
         coordinators = CoordinatorsUp,
         majority = majority(Coordinators),
         epoch = Epoch,
-        logs = Logs,
-        replication = Replication,
+        members = Members,
         controller = Controller,
         workers = Workers,
         given_epoch = GivenEpoch,
+        copies = Copies,
         limited_by = limited_by(Proxies, Timeout),
         min_workers = min_workers(Options),
         storages = mark_current_storages(Storages)
@@ -329,15 +323,11 @@ read_cstate(Coordinators, Timeout) ->
             unavailable
     end.
 
-%% The epoch, the LogServers and the replication degree of the current
-%% epoch.
-read_log_system(
-    #{current := #{epoch := Epoch, logs := LogSystem, replication := Replication}}, Timeout
-) ->
-    Logs = [{node(Pid), is_running(Pid, Timeout)} || {_Id, Pid} <- LogSystem],
-    {Epoch, Logs, Replication};
+%% The current epoch and its members.
+read_log_system(#{current := #{epoch := Epoch, members := Pids}}, Timeout) ->
+    {Epoch, [{node(Pid), is_running(Pid, Timeout)} || Pid <- Pids]};
 read_log_system(_NoCurrentEpoch, _Timeout) ->
-    {undefined, [], 0}.
+    {undefined, []}.
 
 %% Whether the process runs. The result is `false' if the node of the
 %% process does not answer.
@@ -371,22 +361,24 @@ limited_by([Proxy | _], Timeout) ->
     end.
 
 %% The node of the ClusterController, the nodes of the registered workers,
-%% the epoch that the ClusterController has given to the workers, and the
-%% processes of that epoch.
+%% the epoch that the ClusterController has given to the workers, the
+%% processes of that epoch, and the copies of its records. A
+%% ClusterController of an earlier version does not give the copies.
 read_controller(#{controller := {_Term, Pid}}) when is_pid(Pid) ->
     try redwall_cluster_controller:info(Pid) of
-        #{role := leader, workers := Workers, db_info := #{epoch := GivenEpoch, proxies := Proxies}} ->
-            {node(Pid), Workers, GivenEpoch, Proxies};
+        #{role := leader, workers := Workers, db_info := #{epoch := GivenEpoch, proxies := Proxies}} = Info ->
+            Copies = {maps:get(copies, Info, undefined), maps:get(allowed_copies, Info, 0)},
+            {node(Pid), Workers, GivenEpoch, Proxies, Copies};
         #{role := leader, workers := Workers} ->
-            {node(Pid), Workers, undefined, []};
+            {node(Pid), Workers, undefined, [], {undefined, 0}};
         _Candidate ->
-            {undefined, [], undefined, []}
+            {undefined, [], undefined, [], {undefined, 0}}
     catch
         exit:_ ->
-            {undefined, [], undefined, []}
+            {undefined, [], undefined, [], {undefined, 0}}
     end;
 read_controller(_NoController) ->
-    {undefined, [], undefined, []}.
+    {undefined, [], undefined, [], {undefined, 0}}.
 
 %% The StorageServers of the coordinated state, in the order of the nodes.
 recorded_storages(#{storages := Recorded}) ->
@@ -437,10 +429,10 @@ mark_current(down, _Highest) ->
     down.
 
 %% The nodes of the processes that `read_cluster/1' asked.
-nodes_of_view(#view{coordinators = Coordinators, logs = Logs, workers = Workers} = View) ->
+nodes_of_view(#view{coordinators = Coordinators, members = Members, workers = Workers} = View) ->
     lists:usort(
         [Node || {Node, _Up} <- Coordinators] ++
-            [Node || {Node, _Up} <- Logs] ++
+            [Node || {Node, _Up} <- Members] ++
             Workers ++
             [Node || {Node, _Info} <- View#view.storages]
     ).
@@ -507,7 +499,11 @@ problems(View = #view{cstate = CState, controller = Controller, epoch = Epoch}) 
             {epoch_not_recruited, Epoch}
          || Controller =/= undefined, Epoch =/= undefined, View#view.given_epoch =/= Epoch
         ] ++
-        [{log_down, Node} || {Node, false} <- View#view.logs] ++
+        [{member_down, Node} || {Node, false} <- View#view.members] ++
+        [
+            {copies, Copies, Allowed}
+         || {Copies, Allowed} <- [View#view.copies], is_integer(Copies), Allowed > Copies
+        ] ++
         [
             {workers, length(Workers), MinWorkers}
          || Controller =/= undefined, length(Workers) < MinWorkers
@@ -522,16 +518,9 @@ node_view(Node, View) ->
     #{
         coordinator => coordinator_on(Node, View#view.coordinators),
         worker => lists:member(Node, View#view.workers),
-        logs => count_running_on(Node, View#view.logs, 0),
+        member => lists:member({Node, true}, View#view.members),
         storage => storage_on(Node, View#view.storages)
     }.
-
-count_running_on(_Node, [], Count) ->
-    Count;
-count_running_on(Node, [{LogNode, true} | Rest], Count) when LogNode =:= Node ->
-    count_running_on(Node, Rest, Count + 1);
-count_running_on(Node, [_OtherNodeOrStopped | Rest], Count) ->
-    count_running_on(Node, Rest, Count).
 
 coordinator_on(Node, Coordinators) ->
     case lists:keyfind(Node, 1, Coordinators) of
@@ -594,38 +583,17 @@ subsets(Size, [Head | Tail]) ->
     [[Head | Subset] || Subset <- subsets(Size - 1, Tail)] ++ subsets(Size, Tail).
 
 %% The cluster keeps its data after the stop of the nodes `Stopped'.
-keeps_data(Stopped, #view{epoch = Epoch, logs = Logs, storages = Storages} = View) ->
-    Epoch =/= undefined andalso
-        count_lost_logs(Logs, Stopped, 0) < View#view.replication andalso
-        has_current_storage(Storages, Stopped).
-
-%% The number of LogServers that do not run, or that are on a node of
-%% `Stopped'.
-count_lost_logs([], _Stopped, Count) ->
-    Count;
-count_lost_logs([{Node, Up} | Rest], Stopped, Count) ->
-    case not Up orelse lists:member(Node, Stopped) of
-        true ->
-            count_lost_logs(Rest, Stopped, Count + 1);
-        false ->
-            count_lost_logs(Rest, Stopped, Count)
-    end.
-
-%% Whether a current StorageServer is on a node that is not in `Stopped'.
-has_current_storage([], _Stopped) ->
-    false;
-has_current_storage([{Node, #{current := true}} | Rest], Stopped) ->
-    not lists:member(Node, Stopped) orelse has_current_storage(Rest, Stopped);
-has_current_storage([_NotCurrent | Rest], Stopped) ->
-    has_current_storage(Rest, Stopped).
+keeps_data(Stopped, #view{epoch = Epoch, members = Members}) ->
+    Epoch =/= undefined andalso count_running_outside(Members, Stopped, 0) > 0.
 
 %% The cluster stays available after the stop of the nodes `Stopped'.
 available(Stopped, View = #view{coordinators = Coordinators, workers = Workers}) ->
+    WithStorage = [Node || Node <- Workers, has_storage_on(Node, View#view.storages)],
     keeps_data(Stopped, View) andalso
         count_running_outside(Coordinators, Stopped, 0) >= View#view.majority andalso
-        length(Workers -- Stopped) >= View#view.min_workers.
+        length(WithStorage -- Stopped) >= View#view.min_workers.
 
-%% The number of coordinators that run on a node that is not in `Stopped'.
+%% The number of processes that run on a node that is not in `Stopped'.
 count_running_outside([], _Stopped, Count) ->
     Count;
 count_running_outside([{Node, true} | Rest], Stopped, Count) ->
@@ -639,9 +607,9 @@ count_running_outside([_NotRunning | Rest], Stopped, Count) ->
     count_running_outside(Rest, Stopped, Count).
 
 %% A process of the cluster runs on the node.
-runs(Node, #view{coordinators = Coordinators, logs = Logs, workers = Workers} = View) ->
+runs(Node, #view{coordinators = Coordinators, members = Members, workers = Workers} = View) ->
     lists:member({Node, true}, Coordinators) orelse
-        lists:member({Node, true}, Logs) orelse
+        lists:member({Node, true}, Members) orelse
         lists:member(Node, Workers) orelse
         has_storage_on(Node, View#view.storages).
 

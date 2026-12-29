@@ -4,7 +4,7 @@
 
 -include_lib("redwall/include/redwall_eta.hrl").
 
--export([node/1, setup/1, op/3, final/2, kill/2, kill_if_safe/2, alone_first/2, alone_second/3, idle_node/3, idle_check/2]).
+-export([node/1, setup/1, op/3, final/2, kill/2, kill_if_safe/2, alone_first/2, alone_second/3, idle_node/4, idle_check/2]).
 -export([accounts/0, total/0]).
 
 %% The 4 accounts and their sum.
@@ -58,10 +58,12 @@ kill_if_safe(Tab, Victim) ->
 %% `idle'. See "A start on a cluster without commits" in `etx_dst'. The
 %% process waits until the last clients of the nodes `Running' have
 %% ended, for at most 3,000 ms, and then for 1,000 ms and `Extra' more.
-idle_node(Tab, Running, Extra) ->
+%% `Delay' is 0, or the time of the planted defect `late_start'.
+idle_node(Tab, Running, Extra, Delay) ->
     ok = idle_wait(Tab, Running, erlang:monotonic_time(millisecond) + 3000),
     ok = timer:sleep(1000 + Extra),
     true = ets:insert(Tab, {{idle_started, node()}, erlang:monotonic_time(millisecond)}),
+    _ = Delay > 0 andalso timer:sleep(Delay),
     ?MODULE:node(Tab).
 
 idle_wait(Tab, Running, Deadline) ->
@@ -129,8 +131,8 @@ alone_first(Tab, Victim) ->
 
 %% The second kill of a run with one node alone. `Down' is the node of
 %% the first kill. The process approves the kill of `Victim' if the
-%% cluster has a later epoch than at the first kill, every LogServer of
-%% that epoch runs, no LogServer of it is on the node `Down', and the
+%% cluster has a later epoch than at the first kill, every member of
+%% that epoch runs, no member of it is on the node `Down', and the
 %% StorageServers of the two nodes that run are current. The cluster has
 %% then recovered from the first kill.
 alone_second(Tab, Down, Victim) ->
@@ -138,10 +140,10 @@ alone_second(Tab, Down, Victim) ->
     case etx:status() of
         #{
             epoch := Epoch,
-            logs := #{total := Logs, up := Logs},
+            members := #{total := Members, up := Members},
             storages := #{up := 2, current := 2},
-            nodes := #{Down := #{logs := 0}}
-        } when is_integer(Epoch), Epoch > Before, Logs >= 2 ->
+            nodes := #{Down := #{member := false}}
+        } when is_integer(Epoch), Epoch > Before, Members >= 2 ->
             true = ets:insert(Tab, {alone_approved, 2, Victim});
         _NotRecovered ->
             _ = ets:update_counter(Tab, kills_refused_by_status, 1, {kills_refused_by_status, 0})

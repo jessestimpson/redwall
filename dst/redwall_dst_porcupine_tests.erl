@@ -4,7 +4,7 @@
 %% does not need Go.
 %%
 %% `redwall_dst' checks the transactions with its own invariants, which
-%% use the commit versions and the records of the LogServers. Porcupine
+%% use the commit versions and the records of the StorageServers. Porcupine
 %% uses only what the clients observed. See `redwall_dst_history' for the
 %% history and `dst/porcupine/main.go' for the model.
 -module(redwall_dst_porcupine_tests).
@@ -87,11 +87,12 @@ controller_faults_test_() ->
         exercised(sweep("controller-faults", lists:seq(1, 40), fun(Seed) -> controller(opts(Seed, #{controller => true, last_op => 80})) end))
     end}.
 
-%% The LogServers discard records, and the harness kills StorageServers.
-pop_storage_kills_test_() ->
+%% ClusterControllers recruit the Sequencers, and the harness kills
+%% StorageServers.
+storage_kills_test_() ->
     {timeout, ?TIMEOUT, fun() ->
-        Opts = fun(Seed) -> controller((opts(Seed, #{faults => storage, controller => true, pop => true, last_op => 80}))#{net => true}) end,
-        exercised(sweep("pop-storage-kills", lists:seq(1, 30), Opts))
+        Opts = fun(Seed) -> controller((opts(Seed, #{faults => storage, controller => true, last_op => 80}))#{net => true}) end,
+        exercised(sweep("storage-kills", lists:seq(1, 30), Opts))
     end}.
 
 %% Keys of several types, with faults. See "Runs with mixed keys" in
@@ -114,10 +115,10 @@ watch_faults_test_() ->
         exercised(sweep("watch-faults", lists:seq(1, 40), fun(Seed) -> opts(Seed, #{watches => true}) end))
     end}.
 
-%% Mixed keys with the pop and kills of StorageServers. A StorageServer
-%% copies rows with mixed keys from a peer.
-mixed_pop_test_() ->
-    {timeout, ?TIMEOUT, fun() -> exercised(sweep("mixed-pop", lists:seq(1, 30), fun redwall_dst_tests:mixed_pop/1)) end}.
+%% Mixed keys with kills of StorageServers. A StorageServer copies rows with
+%% mixed keys from a member.
+mixed_storage_kills_test_() ->
+    {timeout, ?TIMEOUT, fun() -> exercised(sweep("mixed-storage-kills", lists:seq(1, 30), fun redwall_dst_tests:mixed_storage_kills/1)) end}.
 
 %% The lag of slow StorageServers limits the commits, with faults. A client
 %% with the error 1037 has the outcome `not_committed'. A run has 80
@@ -134,7 +135,7 @@ rate_faults_test_() ->
 %%
 %% Porcupine rejected no history in 300 seeds with the planted defect
 %% `no_rollback', and no history in 120 seeds with `no_copy' and with
-%% `ack_replicas'. The invariants of the simulation find these three
+%% `ack_early'. The invariants of the simulation find these three
 %% defects. See "Limitations" in `dst/porcupine/main.go'.
 
 %% The Resolver does not check the read keys of a transaction.

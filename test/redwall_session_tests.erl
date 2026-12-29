@@ -2,6 +2,8 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
+%% The ETS table with the StorageServer of the test.
+-define(STORAGE, redwall_session_tests_storage).
 %% The registered name of the worker of the tests.
 -define(WORKER, redwall_worker_session_test).
 %% The tag of the events of the tests.
@@ -216,12 +218,13 @@ session_events() ->
             ?assertEqual({ended, Id1}, next_event()),
             {held, Id2} = next_event(),
             ?assertNotEqual(Id1, Id2),
-            %% Every LogServer stops, and the recovery resets the
+            %% Every member stops, and the recovery resets the
             %% database. The session is not in the database, and the
             %% worker receives a new one.
             ok = set(Db, Id2),
-            {ok, #{current := #{logs := Logs}}} = redwall_cstate:read(Coordinators),
-            [exit(Pid, kill) || {_LogId, Pid} <- Logs],
+            {ok, #{current := #{members := Members}}} = redwall_cstate:read(Coordinators),
+            [exit(Pid, kill) || Pid <- Members],
+            _ = start_storage(Coordinators),
             ?assertEqual({ended, Id2}, next_event()),
             {held, Id3} = next_event(),
             %% A read shortly after a reset can use a StorageServer that
@@ -295,21 +298,28 @@ with_cluster(Fun) ->
     Coordinators = {local, CState},
     {ok, _} = redwall_worker:start(worker_options(Coordinators)),
     {ok, A} = redwall_cluster_controller:start(controller_options(Coordinators)),
+    ?STORAGE = ets:new(?STORAGE, [public, named_table]),
     %% The StorageServer registers with the worker, so that the
     %% ClusterController reads the sessions from it.
-    {ok, Storage} = redwall_storage:start(#{coordinators => Coordinators, poll_ms => 5, worker => ?WORKER}),
+    _ = start_storage(Coordinators),
     Table = ets:new(last_proxy, [public]),
-    Db = redwall:open(#{proxy => fun() -> proxy(Table) end, storage => Storage, keys => list}),
+    Db = redwall:open(#{proxy => fun() -> proxy(Table) end, storage => fun() -> ets:lookup_element(?STORAGE, storage, 2) end, keys => list}),
     try
         Fun(Coordinators, A, Db)
     after
         exit(A, kill),
-        catch redwall_storage:stop(Storage),
+        catch redwall_storage:stop(ets:lookup_element(?STORAGE, storage, 2)),
+        true = ets:delete(?STORAGE),
         catch exit(whereis(?WORKER), kill),
         ok = application:stop(redwall),
         exit(CState, kill),
         _ = events()
     end.
+
+%% Starts the StorageServer of the node, which the database then uses.
+start_storage(Coordinators) ->
+    {ok, Storage} = redwall_storage:start(#{coordinators => Coordinators, poll_ms => 5, worker => ?WORKER}),
+    true = ets:insert(?STORAGE, {storage, Storage}).
 
 worker_options(Coordinators) ->
     #{name => ?WORKER, coordinators => Coordinators, poll_ms => 20, session => ?SESSIONS}.

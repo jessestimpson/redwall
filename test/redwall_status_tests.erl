@@ -13,8 +13,8 @@
 %% The node of the test has only the process of the coordinated state,
 %% which is a backend. Each of the three other nodes has a worker with a
 %% candidate for the ClusterController, and a StorageServer. The first
-%% epoch has 2 LogServers if it starts before the third worker registers,
-%% and 3 otherwise. Each LogServer is on a node of its own.
+%% epoch has 2 members if it starts before the third worker registers, and 3
+%% otherwise.
 backend_nodes_test_() ->
     {timeout, 60, fun backend_nodes/0}.
 
@@ -45,17 +45,17 @@ backend_nodes() ->
         Options = #{coordinators => Backend, min_workers => 2, timeout => 300},
         Complete = fun() ->
             case redwall_status:status(Options) of
-                #{healthy := true, workers := #{registered := 3}, storages := #{current := 3}} -> true;
+                #{healthy := true, workers := #{registered := 3}, storages := #{current := 3}, members := #{up := 3}} -> true;
                 _Incomplete -> false
             end
         end,
         ok = await(Complete, 500),
-        %% Each record is on 2 LogServers. The stop of any one node leaves
-        %% a LogServer with each record, 2 workers and 2 StorageServers.
-        %% The stop of 2 nodes can lose data.
+        %% The leader has widened the epoch to 3 members. The stop of
+        %% any one node leaves 2 workers. The stop of any 2 nodes leaves a
+        %% member with each record.
         #{fault_tolerance := Tolerance} = Status = redwall_status:status(Options),
-        ?assertMatch(#{coordinators := #{total := 0, up := 0, majority := 0}, logs := #{replication := 2}}, Status),
-        ?assertEqual(#{max_node_failures_without_losing_data => 1, max_node_failures_without_losing_availability => 1, safe_to_stop => Nodes}, Tolerance),
+        ?assertMatch(#{coordinators := #{total := 0, up := 0, majority := 0}, members := #{total := 3, up := 3}}, Status),
+        ?assertEqual(#{max_node_failures_without_losing_data => 2, max_node_failures_without_losing_availability => 1, safe_to_stop => Nodes}, Tolerance),
         %% The result is the same for `{local, Server}'.
         ?assertMatch(#{coordinators := #{majority := 0}, fault_tolerance := Tolerance}, redwall_status:status(Options#{coordinators => {local, CState}})),
         %% With `min_workers' of 3, no node can stop.

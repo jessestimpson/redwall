@@ -6,20 +6,19 @@ the design.
 
 ## Current status
 
-State on 2026-11-25.
+State on 2026-12-29.
 
 | Part | Status |
 |---|---|
 | TLA+ models of the logging protocol, the recovery, the Resolver and the watch | Done, checked with TLC |
 | Coordinated state on peace | Done, in the application `coordinators/redwall_peace`. A coordinator keeps its data on a disk |
-| LogServer | Done in memory. A LogServer discards the records that every StorageServer of the cluster has stored |
 | Process of an epoch: Sequencer, Resolver and Proxy | Done, as one process |
-| StorageServer | Done, with a copy from another StorageServer. A cluster is configured with a storage engine. The one engine, `ets`, keeps the data in ETS tables in memory |
-| ClusterController and workers | Done: election, recruitment, one LogServer for each worker |
+| StorageServer | Done, with the duties of the LogServer of the paper, and with a copy from another StorageServer. A cluster is configured with a storage engine. The one engine, `ets`, keeps the data in ETS tables in memory |
+| ClusterController and workers | Done: election, recruitment, and an epoch with more members when a StorageServer registers |
 | Client with the function names of erlfdb | The basic functions, `select`, idempotency ids, list keys and binary keys, range options, key selectors and watches |
 | Status | Done: the health of a cluster and its fault tolerance in Erlang nodes (`redwall_status`) |
 | Simulation with eta | 82 tests: kills, partitions, disconnects and delayed messages, a peace cluster with coordinators on the simulated disk, changes and replacements of the coordinators, and two clusters on the same nodes |
-| Benchmark | Done for one computer with 7 nodes |
+| Benchmark | Done for one computer with 6 nodes |
 | etx | Done: an application in `layers/etx` with the interface of `ets` on redwall, with its own unit tests and simulation |
 
 Each new part goes into the simulation in the step that adds the part.
@@ -52,7 +51,8 @@ before the commit path is complete.
 - Model the logging protocol and the recovery in TLA+ (paper, sections 2.4.3
   and 2.4.4).
 - Implement the coordinated state as a state machine for peace.
-- Implement the LogServer: it stores records in the order of the LSNs, keeps
+- Implement the LogServer, which was removed on 2026-12-29. It stores records in
+  the order of the LSNs, keeps
   the Durable Version and the Known Committed Version, and stops when a
   Sequencer of a higher epoch locks it.
 - Implement the recovery in the Sequencer: lock the coordinated state, stop
@@ -87,7 +87,7 @@ before the commit path is complete.
 - Move peace out of the dependencies of redwall, to the application
   `coordinators/redwall_peace`.
 
-Done when: the simulation kills Sequencers, Proxies and LogServers during
+Done when: the simulation kills Sequencers, Proxies and StorageServers during
 commits and recoveries, and no run violates an invariant.
 
 ### Milestone 2: Transactions
@@ -209,7 +209,7 @@ functions. The remaining parts, in the planned order:
   - [ ] A cache of the read version in the client, as `USE_GRV_CACHE` of
         FoundationDB. A read can then miss a commit that was
         acknowledged in the time of the cache.
-  - [ ] A read version without the confirmation of the LogServers, as
+  - [ ] A read version without the confirmation of the members, as
         `CAUSAL_READ_RISKY` of FoundationDB.
 - [ ] Run the test suite of erlfdb against redwall. A test that matches
       an error tag of erlfdb needs a translation of the tag.
@@ -256,8 +256,7 @@ functions. The remaining parts, in the planned order:
 - [ ] Stop the Sequencer, the Resolver and the Proxy of an ended epoch.
 - [ ] Model the election and the recruitment in TLA+, or state why the
       recovery count makes a model unnecessary.
-- [ ] Remove the LogServers of an ended epoch when no StorageServer needs
-      them, and remove the epoch from the coordinated state.
+- [ ] Remove an ended epoch from the coordinated state.
 
 **Sessions**
 
@@ -276,17 +275,17 @@ functions. The remaining parts, in the planned order:
 - [ ] Start StorageServers through the ClusterController.
 - [ ] Remove a StorageServer from the list without a call of the
       operator, when its node does not start again.
-- [ ] Copy a part of the keys, and limit the time for which a peer keeps
+- [ ] Copy a part of the keys, and limit the time for which a member keeps
       old versions for a copy.
 - [ ] Examine partitions in the status, and return the state of one
       moment.
-- [ ] Report the popped versions and the number of records of the
-      LogServers in `redwall_status:status/1`.
+- [ ] Report the size of the log of each StorageServer in
+      `redwall_status:status/1`.
 
 **Data on a disk and loss of data**
 
-- [ ] Keep the data over the stop of every node. This needs LogServers
-      or StorageServers on disk.
+- [ ] Keep the data over the stop of every node. This needs the
+      log and the data of a StorageServer on a disk.
   - [x] Configure a cluster with a storage engine: the behaviour
         `redwall_storage_engine`, the engine `ets` with the present
         properties, the setting `storage_engine`, and the engine in the
@@ -299,16 +298,13 @@ functions. The remaining parts, in the planned order:
         memory.
   - [ ] Record the storage engine in the coordinated state, and refuse
         a StorageServer with another engine.
-- [ ] Write the records of a LogServer to disk, and start a LogServer
-      again from the disk.
-- [ ] Recover from a StorageServer after the loss of LogServers. A
-      StorageServer that runs has the data up to its version. A recovery
-      could start the new epoch from the data of the StorageServer with
-      the highest version instead of a reset. The transactions above that
-      version are lost, so the recovery must report them.
-- [ ] Decide what a cluster does when every StorageServer with the
-      discarded records has stopped and LogServers run. Today a new
-      StorageServer applies no record, and the database is not reset.
+- [ ] Write the log of a member to disk, and start a StorageServer again from
+      the disk.
+- [ ] Recover from a follower after the loss of every member. A follower that
+      runs has the data up to its version. A recovery could start the new
+      epoch from the data of the follower with the highest version instead of
+      a reset. The transactions above that version are lost, so the recovery
+      must report them.
 
 **Scale**
 
@@ -334,12 +330,12 @@ functions. The remaining parts, in the planned order:
 - [ ] Decide the time after which a commit, a read or the determination
       of a commit result gives up. Today a client waits without a limit
       while the cluster has no epoch.
-- [ ] Send the Known Committed Version to the LogServers without a new
+- [ ] Send the Known Committed Version to the members without a new
       record, for example with an empty record after a time without
       commits, as the proxies of FoundationDB do. On a cluster without
       commits, the Known Committed Version of an epoch that runs stays
-      below the last record. The pop and the oldest version of a
-      StorageServer wait for the next commit.
+      below the last record. The removal of records from the log and the
+      oldest version of a StorageServer wait for the next commit.
 - [ ] Remove the dependence of the simulation on the order of pids. The
       harness lists the StorageServers in the order of their pids
       (`lists:sort(ets:match(Tab, {{storage, '_'}, '$1', '_', '$2'}))` in
@@ -393,11 +389,15 @@ functions. The remaining parts, in the planned order:
 - Validate the traces of the simulation runs with sessions against
   `formal/Session.tla`: 380 runs, and 8 planted defects that TLC rejects.
 - Start a cluster again after the stop of every node: a recovery that finds
-  `replication` LogServers of the previous epoch lost resets the database.
+  every member of the previous epoch lost resets the database.
+- Store each record on every member of the epoch, and remove the replication
+  degree.
+- Remove the LogServer. The members of an epoch are StorageServers.
+- Recruit a new epoch when a follower has caught up and the epoch has fewer
+  members than the option `members`.
 - Copy the data of a StorageServer from another StorageServer, so that a new
-  StorageServer does not need every record of the LogServers of every epoch.
-- Discard the records of a LogServer that every StorageServer has stored (the
-  pop of FoundationDB).
+  StorageServer does not need every record of every epoch.
+- Limit the size of the log of a StorageServer in bytes.
 - Treat the end version of an ended epoch as a Known Committed Version in the
   StorageServer, so that a new StorageServer on a cluster without commits
   copies the data of the last epoch.
@@ -410,7 +410,7 @@ node of the cluster. See [etx](layers/etx).
 
 #### Open
 
-- [ ] Decide whether this configuration gets LogServers on disk, or a
+- [ ] Decide whether this configuration gets a log on disk, or a
       rule for the start after the stop of every node.
 - [ ] Measure the latency and the throughput of reads and of commits
       through etx, and compare them with an ETS table on one node. One
@@ -439,23 +439,12 @@ node of the cluster. See [etx](layers/etx).
 
 - [ ] Add keys and values to the model of the StorageServer, so that the
       model has the value that a client reads.
-- [ ] Add the pop to `formal/Recovery.tla`: an action that discards the
-      records of a LogServer at or below its Known Committed Version and
-      at or below the version of the StorageServer. The model has no
-      pop.
-- [ ] Model the copy of records to a subset of the new LogServers. The
-      model copies each record to every new LogServer.
-- [ ] Reduce the time of the Recovery configs with 3 epochs, which is
-      about 4 hours. Until then, run them as `formal/README.md` states
-      under "When to run TLC".
-- [ ] Extend trace validation to the LogServer that answers a
-      confirmation, and to a StorageServer after a copy from a peer.
 - [ ] Find the two planted defects of the direct read that the runs with
       preemption points do not find: the version that is published
       before the rows, and the read without the second read of the row.
       See "Runs with preemption points" in `docs/verification.md`.
-- [ ] Declare preemption points for the tables of `redwall_log` and
-      `redwall_worker` and for the table of a transaction.
+- [ ] Declare preemption points for the tables of `redwall_storage_log`
+      and `redwall_worker` and for the table of a transaction.
 
 ### Done
 
@@ -466,23 +455,22 @@ node of the cluster. See [etx](layers/etx).
 - Model the Resolver, in the separate model `formal/Resolver.tla`.
 - Model the watch, in the separate model `formal/Watch.tla`, with the liveness
   property `Fires`.
-- Add watches to the simulation runs with ClusterControllers and to the runs
-  with the pop, and check `watch_fires` in a run with faults after the harness
+- Add watches to the simulation runs with ClusterControllers, and check `watch_fires` in a run with faults after the harness
   has stopped the faults.
 - Add clears of the keys of the watches to the simulation.
 - Validate traces of the implementation against the model, as peace does:
   `make trace`, for the logging protocol and the recovery of `Recovery.tla`.
+- Add the copy of records and of data to a StorageServer to
+  `formal/Recovery.tla`, and validate it in the traces of the simulation.
 - Extend trace validation to the requests for a read version and to the
   StorageServer of `Recovery.tla`.
-- Compare, in trace validation, the records that a recovery copies to the new
-  LogServers.
 - Use keys of several types in the simulation, also keys that are equal and
   not identical.
 - Add unit tests for `redwall_status` in redwall.
 - Add a planted defect for `batch_depth` above 1, and one for the copy of a
   StorageServer in the simulation of redwall.
-- Run mixed keys with ClusterControllers, with the pop and with a peace
-  cluster in the simulation: 100 seeds in 3 tests.
+- Run mixed keys with ClusterControllers and with a peace cluster in the
+  simulation: 100 seeds in 3 tests.
 - Check the client histories of simulation runs for strict serializability
   with Porcupine, an external checker: 360 runs, and 9 planted defects that
   Porcupine rejects.

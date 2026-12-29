@@ -34,7 +34,7 @@
 %%   process of the node, and is a crash of the disk of the node.</li>
 %% <li>`restart': start etx on the killed node again. The coordinator
 %%   reads its data from the disk. The StorageServer starts without data
-%%   and reads every record from the LogServers.</li>
+%%   and reads the records or the data of a member.</li>
 %% <li>`{partition, R1, R2}': cut the connection between two nodes.</li>
 %% <li>`heal': remove every cut.</li>
 %% </ul>
@@ -52,11 +52,10 @@
 %% == The node that is killed ==
 %%
 %% A run kills one node only, the `victim', any number of times. The seed
-%% selects the victim. A LogServer of redwall keeps its records in
-%% memory, and each record is on 2 LogServers of its epoch, on 2 nodes.
-%% After kills of two different nodes, also with a restart in between, a
-%% record of an earlier epoch can be on no LogServer. A StorageServer that
-%% starts after that cannot read the record. See `docs/limitations.md'.
+%% selects the victim. A StorageServer of redwall keeps its data in memory,
+%% and an epoch has 2 or 3 members. After kills of different nodes, also
+%% with restarts in between, every member of an epoch can be lost. See
+%% `docs/limitations.md'.
 %%
 %% With the config `rolling => true', the victim changes after each
 %% restart, so a run kills two or three different nodes, one at a time.
@@ -65,8 +64,7 @@
 %% operator restarts the next node after the cluster has recovered from
 %% the restart before it. The runs therefore also check that the answer
 %% of `etx:status/0' is a sufficient condition for the stop of a node. A StorageServer that
-%% starts again copies the data from the StorageServer of another node,
-%% so it does not need the records of the LogServers that are lost.
+%% starts again reads the records or the data of a member.
 %%
 %% == One node alone ==
 %%
@@ -79,27 +77,23 @@
 %%   `safe_to_stop'.</li>
 %% <li>A process on the third node asks `etx:status/0'. The harness kills
 %%   the second node if the cluster has a later epoch than at the first
-%%   kill, every LogServer of that epoch runs, and the StorageServers of
+%%   kill, every member of that epoch runs, and the StorageServers of
 %%   the two nodes that run are current. The status does not list the
 %%   second node as safe to stop, because the cluster is not available
 %%   with one node.</li>
 %% <li>The third node runs alone. It has 1 of 3 coordinators, so the
 %%   cluster has no epoch, and a client on that node waits. The node has
-%%   the data in its StorageServer and in its LogServer of the last
+%%   the data in its StorageServer, which is a member of the last
 %%   epoch.</li>
 %% <li>A `restart' operation starts one of the two killed nodes, and the
 %%   next `restart' operation starts the other. The seed selects the
 %%   order.</li>
 %% </ol>
 %%
-%% The recovery after step 4 finds 1 of the 2 LogServers of the last epoch
-%% lost, which is below the replication degree of 2, so it does not reset
-%% the database. `check_final/2' checks that the last client of each node
+%% In the recovery after step 4, the member on the third node answers. It
+%% has every record, so the recovery does not reset the database.
+%% `check_final/2' checks that the last client of each node
 %% reads the accounts and every earlier write.
-%%
-%% The planted defect `alone_no_wait': the harness kills the second node
-%% without the question of step 2. The cluster can then lose 2 LogServers
-%% of one epoch.
 %%
 %% == A start on a cluster without commits ==
 %%
@@ -177,26 +171,15 @@
 %%   transactions. This defect violates `conservation'.</li>
 %% <li>`lost_update' - a count reads the counter in one transaction and
 %%   writes it in another. This defect violates `counter_unique'.</li>
-%% <li>`no_copy' - the cluster has the option `storage_copy => false'. A
-%%   StorageServer that starts again reads every record from the
-%%   LogServers. With the config `rolling', a run ends with a node that
-%%   does not answer.</li>
 %% <li>`no_status' - with the config `rolling', the harness kills a node
-%%   without a question to `etx:status/0'. A second node then stops
-%%   before the cluster has recovered from the stop of the first. The
-%%   cluster loses 2 LogServers of one epoch and resets the database, so
-%%   a read does not find the accounts.</li>
+%%   without a question to `etx:status/0'. The other nodes then stop
+%%   before the first node has copied the data. The cluster loses every
+%%   member of one epoch and resets the database, so a read does not
+%%   find the accounts.</li>
 %% <li>`no_reset' - the cluster has the option
 %%   `reset_after_log_loss => false'. With the config `restart_at', the
 %%   cluster has no epoch after the restart of every node, and a run ends
 %%   with nodes that do not answer.</li>
-%% <li>`no_epoch_end' - a StorageServer does not treat the end version of
-%%   an ended epoch as committed, and reads an ended epoch up to its end
-%%   version. With the configs `alone' and `idle', a
-%%   StorageServer that starts on a cluster without commits copies the
-%%   data at a version of an epoch whose LogServers do not run, and stays
-%%   behind. A run ends with nodes whose StorageServers are not
-%%   current.</li>
 %% <li>`no_idempotency' - the cluster has the option
 %%   `automatic_idempotency => false'. When the process of an epoch stops
 %%   after a commit is durable and before the client has the answer, the
@@ -213,8 +196,8 @@
 %%   before the call of `insert/2'. A kill of the node can then lose a
 %%   write that has ended for the harness. This defect violates
 %%   `durable'.</li>
-%% <li>`slow_poll' - a StorageServer asks the LogServers for records at an
-%%   interval of 4,000 ms. With the config `idle', this defect violates
+%% <li>`late_start' - a node that starts on a cluster without commits
+%%   starts etx 6,000 ms late. With the config `idle', this defect violates
 %%   `idle_convergence'.</li>
 %% <li>`unseeded' - a client selects its operation with a random number
 %%   that does not depend on the seed. Two runs of one seed then have
@@ -263,18 +246,14 @@ init(Seed, Config) ->
     %% same configuration.
     _ = application:load(etx),
     ok = application:set_env(etx, clusters, #{
-        default => (planted_options(maps:get(mode, Config, correct)))#{
+        default => #{
             coordinators => [{etx_dst_coordinator, Node} || Node <- ?NODES],
             dir => disk_dir(),
+            widen_ms => widen_ms(Config),
             %% The planted defect `no_idempotency'.
             automatic_idempotency => maps:get(mode, Config, correct) =/= no_idempotency,
-            %% The planted defect `no_copy'.
-            storage_copy => maps:get(mode, Config, correct) =/= no_copy,
             %% The planted defect `no_reset'.
-            reset_after_log_loss => maps:get(mode, Config, correct) =/= no_reset,
-            %% The planted defect `no_epoch_end'.
-            committed_at_epoch_end => maps:get(mode, Config, correct) =/= no_epoch_end,
-            follow_at_pev => maps:get(mode, Config, correct) =/= no_epoch_end
+            reset_after_log_loss => maps:get(mode, Config, correct) =/= no_reset
         }
     }),
     [ok = eta_net:place(Node, []) || Node <- ?NODES],
@@ -305,9 +284,19 @@ init(Seed, Config) ->
         n => 0
     }}.
 
-%% The planted defect `slow_poll'.
-planted_options(slow_poll) -> #{poll_ms => 4000};
-planted_options(_Mode) -> #{}.
+%% `etx:status/0' approves a kill only if the epoch has a member on each
+%% node. The virtual clock rarely reaches the default of 1,000 ms before
+%% the first question, so the runs whose kills need the approval have a
+%% shorter time.
+widen_ms(#{idle := true}) -> 1000;
+widen_ms(#{rolling := true}) -> 20;
+widen_ms(#{alone := true}) -> 20;
+widen_ms(_Config) -> 1000.
+
+%% The planted defect `late_start': the time in milliseconds between the
+%% recorded start of a node and the start of etx.
+start_delay(late_start) -> 6000;
+start_delay(_Mode) -> 0.
 
 processes(#{ops := Ops}) ->
     [Pid || Pid <- Ops, is_process_alive(Pid)].
@@ -369,7 +358,7 @@ execute(Op, S0 = #{n := N0, tab := Tab}) ->
 
 %% Stops every node, and starts every node again. A kill is a crash of the
 %% disk of the node. The coordinators read the coordinated state from
-%% their disks, and no LogServer of the last epoch runs, so the recovery
+%% their disks, and no member of the last epoch runs, so the recovery
 %% resets the database. The tables of the time before are lost. The
 %% harness therefore removes its records of the calls of that time, and a
 %% client creates the table of the run again. The invariants then hold
@@ -399,7 +388,7 @@ execute({client, R1, R2}, N, S = #{tab := Tab, mode := Mode, alone := Alone, idl
     %% commits.
     Quiet = Alone andalso Idle andalso N > ?ALONE_QUIET_OP,
     execute_client(Quiet, R1, R2, N, Tab, Mode, S);
-execute(kill, N, S = #{tab := Tab, alone := true, alone_order := [First, Second, Third], mode := Mode, idle := Idle}) ->
+execute(kill, N, S = #{tab := Tab, alone := true, alone_order := [First, Second, Third], idle := Idle}) ->
     %% With the config `idle', the first kill waits until no client
     %% runs.
     Busy = Idle andalso (N =< ?ALONE_QUIET_OP orelse lists:sum([Active || [Active] <- ets:match(Tab, {{active, '_'}, '$1'})]) > 0),
@@ -409,10 +398,6 @@ execute(kill, N, S = #{tab := Tab, alone := true, alone_order := [First, Second,
         {true, []} ->
             %% The first kill, with the approval of `etx:status/0'.
             spawn_op(Second, fun() -> etx_dst_client:alone_first(Tab, First) end, S);
-        {true, [{alone_step, 1}]} when Mode =:= alone_no_wait ->
-            %% The planted defect: the second kill without a question.
-            ok = alone_kill(Tab, 2, Second),
-            S;
         {true, [{alone_step, 1}]} ->
             spawn_op(Third, fun() -> etx_dst_client:alone_second(Tab, First, Second) end, S);
         _ ->
@@ -515,7 +500,7 @@ execute_client(false, R1, R2, N, Tab, Mode, S) ->
 %% After the last operation, the harness removes every cut, starts etx on
 %% the killed node, and stops the loss of messages. It then starts the
 %% last client of each node.
-repair(S0 = #{tab := Tab, idle := true, victim := Victim, rolling := Rolling, alone := Alone}) ->
+repair(S0 = #{tab := Tab, mode := Mode, idle := true, victim := Victim, rolling := Rolling, alone := Alone}) ->
     ok = eta_net:heal_all(),
     ok = eta_net:set_policy((eta_net:policy())#{drop_p => 0.0}),
     Killed = [Node || {down, Node} <- ets:lookup(Tab, down)] ++ [Node || [Node] <- ets:match(Tab, {{alone_down, '$1'}, '_'})],
@@ -543,7 +528,7 @@ repair(S0 = #{tab := Tab, idle := true, victim := Victim, rolling := Rolling, al
     Running = ?NODES -- Waiters,
     %% Two killed nodes start one at a time, 2,000 ms apart.
     S1 = lists:foldl(
-        fun({K, Node}, Acc) -> spawn_op(Node, fun() -> etx_dst_client:idle_node(Tab, Running, (K - 1) * 2000) end, Acc) end,
+        fun({K, Node}, Acc) -> spawn_op(Node, fun() -> etx_dst_client:idle_node(Tab, Running, (K - 1) * 2000, start_delay(Mode)) end, Acc) end,
         S0,
         lists:enumerate(Down)
     ),
@@ -601,7 +586,7 @@ final(Tab) ->
     end.
 
 %% The operation of a client, with the planted defect of `Mode'.
-client(Tab, N, R, Mode) when Mode =:= correct; Mode =:= no_idempotency; Mode =:= no_copy; Mode =:= no_status; Mode =:= no_reset; Mode =:= alone_no_wait; Mode =:= no_epoch_end; Mode =:= slow_poll ->
+client(Tab, N, R, Mode) when Mode =:= correct; Mode =:= no_idempotency; Mode =:= no_status; Mode =:= no_reset; Mode =:= late_start ->
     etx_dst_client:op(Tab, N, R);
 client(Tab, N, _R, unseeded) ->
     %% The planted defect: the operation does not depend on the seed.
@@ -769,7 +754,7 @@ settle_done(_State) ->
 terminate(#{tab := Tab, ops := Ops}) ->
     ok = record_stats(Tab),
     %% A kill of a node stops every process of the node, also the
-    %% LogServers and the processes of the epochs, which have no link to
+    %% processes of the epochs, which have no link to
     %% the supervisor of etx.
     [ok = eta_net:kill_node(Node) || Node <- ?NODES],
     ok = kill_all([Pid || Pid <- Ops, is_process_alive(Pid)]),

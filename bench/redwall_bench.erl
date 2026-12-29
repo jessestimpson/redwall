@@ -6,17 +6,16 @@
 %%
 %% == Cluster ==
 %%
-%% The benchmark starts 7 Erlang nodes with `peer', each with 2 scheduler
+%% The benchmark starts 6 Erlang nodes with `peer', each with 2 scheduler
 %% threads:
 %%
 %% <ul>
-%% <li>3 nodes with a worker of the class `log'. Each receives one
-%%   LogServer of an epoch.</li>
+%% <li>3 nodes with a worker of the class `storage' and a StorageServer.
+%%   Each StorageServer is a member of an epoch.</li>
 %% <li>3 nodes with a worker of the class `stateless'. One of them receives
 %%   the process of an epoch, which does the work of the Sequencer, of the
 %%   Resolver and of the Proxy. 2 of them have a candidate for the
 %%   ClusterController.</li>
-%% <li>1 node with a StorageServer.</li>
 %% </ul>
 %%
 %% The node of the benchmark has the peace cluster of 3 servers with the
@@ -37,7 +36,7 @@
 %%   library and without the read version batcher.</li>
 %% <li>`read': the read of one key at a read version that the client has.
 %%   The clients are on the node of the benchmark and read by message, or
-%%   on the node of the StorageServer and read the ETS table.</li>
+%%   on the node of a StorageServer and read the ETS table.</li>
 %% <li>`read_5': as `read' by message, but the client starts the reads of
 %%   5 keys and then waits for the 5 results. One operation is 5 reads, so
 %%   the number of reads per second is 5 times the number of operations
@@ -53,7 +52,7 @@
 %%   The clients are on the node of the benchmark, or on the node of the
 %%   StorageServer.</li>
 %% <li>The time without an acknowledged commit after the kill of one
-%%   process: a LogServer, the process of the epoch and the
+%%   process: a member, the process of the epoch and the
 %%   ClusterController.</li>
 %% </ul>
 %%
@@ -66,8 +65,7 @@
 %% <ul>
 %% <li>All nodes share the processors of one computer, and a message
 %%   between two nodes has no network delay.</li>
-%% <li>Every LogServer and the StorageServer keep their data in
-%%   memory.</li>
+%% <li>Every StorageServer keeps its data in memory.</li>
 %% <li>The clients of a run share 2 scheduler threads or the scheduler
 %%   threads of the node of the benchmark, so many clients measure the
 %%   node of the clients too.</li>
@@ -241,9 +239,9 @@ conflicts(Options) ->
 %% <li>`Epoch GC': the part of the time for garbage collection.</li>
 %% <li>`Conflict check': the part of the time for the conflict check of
 %%   the batches, from `redwall_epoch:info/1'. `Longest check' is the
-%%   time of the longest check of one batch, and `Longest log wait' is the
+%%   time of the longest check of one batch, and `Longest member wait' is the
 %%   longest time from the end of a check to the last answer of a
-%%   LogServer. The three columns include the warm-up.</li>
+%%   member. The three columns include the warm-up.</li>
 %% <li>`us per operation': the run time of the process for each
 %%   operation. Its inverse is the throughput at 100 percent.</li>
 %% <li>`Queue': the mean and the highest length of the message queue of
@@ -281,7 +279,7 @@ epoch(Options) ->
         io:format("~n~b cluster(s), options of the process of the epoch ~0p, probe `~s`, ~b ms for each row:~n~n", [
             length(Clusters), maps:get(proxy, Options, #{}), Mode, Ms
         ]),
-        io:format("| Operation | Clients | Operations per second | p50 (us) | p99 (us) | Epoch busy (%) | Epoch GC (%) | Conflict check (%) | Longest check (us) | Longest log wait (us) | us per operation | Queue mean | Queue max | Batch size | Active schedulers |~n"),
+        io:format("| Operation | Clients | Operations per second | p50 (us) | p99 (us) | Epoch busy (%) | Epoch GC (%) | Conflict check (%) | Longest check (us) | Longest member wait (us) | us per operation | Queue mean | Queue max | Batch size | Active schedulers |~n"),
         io:format("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|~n"),
         [epoch_row(Op, N, Ms, Mode, Targets, Nodes, ClientNodes) || {Op, N} <- maps:get(rows, Options, Default)],
         [begin unlink(Holder), exit(Holder, kill) end || Holder <- Holders],
@@ -417,7 +415,7 @@ sample_queue(Pid, End, Lengths) ->
     end.
 
 traced_functions(calls) ->
-    Modules = [redwall_epoch, redwall_resolver, redwall_sequencer, redwall_log, gen_server],
+    Modules = [redwall_epoch, redwall_resolver, redwall_sequencer, redwall_storage, redwall_storage_log, gen_server],
     [{M, F, A} || M <- Modules, {F, A} <- M:module_info(functions), F =/= module_info];
 traced_functions(_Mode) ->
     [].
@@ -701,7 +699,7 @@ with_stats(Proxy, Clients, Fun) ->
 %% confirmations for read versions.
 breakdown(Writes, Versions) ->
     io:format("~nThe steps of a `write` batch in the Proxy, as the mean time of a batch:~n~n"),
-    io:format("| Clients | Transactions per batch | Wait for the close (us) | Conflict check (us) | LogServers (us) |~n"),
+    io:format("| Clients | Transactions per batch | Wait for the close (us) | Conflict check (us) | Members (us) |~n"),
     io:format("|---|---|---|---|---|~n"),
     lists:foreach(
         fun({Clients, Stats = #{batches := Batches, transactions := Transactions}}) ->
@@ -711,7 +709,7 @@ breakdown(Writes, Versions) ->
         Writes
     ),
     io:format("~nThe longest single time of each step:~n~n"),
-    io:format("| Clients | Wait for the close (us) | Conflict check (us) | LogServers (us) |~n"),
+    io:format("| Clients | Wait for the close (us) | Conflict check (us) | Members (us) |~n"),
     io:format("|---|---|---|---|~n"),
     lists:foreach(
         fun({Clients, Stats}) ->
@@ -844,7 +842,7 @@ failures(Cluster = #{storage := Storage, coordinators := Ids}) ->
                 end,
             io:format("| ~s | ~p | ~p | ~p |~n", [Kind, ms(Gap), Epoch, After])
         end,
-        [log, proxy, cluster_controller]
+        [member, proxy, cluster_controller]
     ),
     [unlink(Pid) || Pid <- [Refresher | Writers]],
     [exit(Pid, kill) || Pid <- [Refresher | Writers]],
@@ -853,10 +851,10 @@ failures(Cluster = #{storage := Storage, coordinators := Ids}) ->
 ms(infinity) -> infinity;
 ms(Us) -> round(Us / 1000).
 
-victim(log, _Info, _Cluster, Ids) ->
-    %% The coordinated state has the process of each LogServer.
-    {ok, #{current := #{logs := [{_Id, Pid} | _]}}} = redwall_cstate:read(Ids),
-    Pid;
+victim(member, _Info, #{storage := Storage}, Ids) ->
+    %% The clients read from `Storage', so another member stops.
+    {ok, #{current := #{members := Members}}} = redwall_cstate:read(Ids),
+    hd([Pid || Pid <- Members, Pid =/= Storage]);
 victim(proxy, #{proxies := [Proxy]}, _Cluster, _Ids) ->
     Proxy;
 victim(cluster_controller, _Info, _Cluster, Ids) ->
@@ -923,32 +921,42 @@ start_cluster(Controller) ->
     {ok, Ids, []} = peace:start_cluster(Ids, redwall_peace:machine(), #{storage => {peace_storage_mem, #{}}}),
     Servers = redwall_peace:coordinators(Ids),
     ok = await(fun() -> element(1, redwall_cstate:read(Servers, 1000)) =:= ok end, 100),
-    Peers = [start_peer() || _ <- lists:seq(1, 7)],
+    Peers = [start_peer() || _ <- lists:seq(1, 6)],
     Nodes = [Node || {_Peer, Node} <- Peers],
-    {LogNodes, Rest} = lists:split(3, Nodes),
-    {StatelessNodes, [StorageNode]} = lists:split(3, Rest),
-    [{ok, _} = erpc:call(Node, redwall_worker, start, [#{name => ?WORKER, coordinators => Servers, class => log}]) || Node <- LogNodes],
+    {StorageNodes = [StorageNode | _], StatelessNodes} = lists:split(3, Nodes),
+    [{ok, _} = erpc:call(Node, redwall_worker, start, [#{name => ?WORKER, coordinators => Servers, class => storage}]) || Node <- StorageNodes],
     [{ok, _} = erpc:call(Node, redwall_worker, start, [#{name => ?WORKER, coordinators => Servers, class => stateless}]) || Node <- StatelessNodes],
     [
-        {ok, _} = erpc:call(Node, redwall_cluster_controller, start, [Controller#{coordinators => Servers, min_workers => 6}])
+        {ok, _} = erpc:call(Node, redwall_cluster_controller, start, [Controller#{coordinators => Servers, min_workers => 2}])
      || Node <- lists:sublist(StatelessNodes, 2)
     ],
-    {ok, Storage} = erpc:call(StorageNode, redwall_storage, start, [#{coordinators => Servers}]),
-    %% The StorageServer has no worker. The process of the epoch measures the
-    %% lag of the StorageServers of the coordinated state.
-    ok = redwall_cstate:storage(Servers, StorageNode, Storage, 5000),
+    [Storage | _] = [
+        begin
+            {ok, Pid} = erpc:call(Node, redwall_storage, start, [#{coordinators => Servers, worker => ?WORKER}]),
+            Pid
+        end
+     || Node <- StorageNodes
+    ],
     Watchers = [erpc:call(Node, erlang, spawn, [?MODULE, watch, []]) || Node <- [node() | Nodes]],
     Cluster = #{
         watchers => Watchers,
         coordinators => Servers,
         peers => Peers,
-        log_nodes => LogNodes,
+        storage_nodes => StorageNodes,
         stateless_nodes => StatelessNodes,
         storage_node => StorageNode,
         storage => Storage
     },
-    ok = await(fun() -> is_map_key(proxies, db_info(Cluster)) andalso maps:get(proxies, db_info(Cluster)) =/= [] end, 300),
+    ok = await(fun() -> has_three_members(Cluster) end, 300),
     Cluster.
+
+%% Whether the cluster has an epoch with 3 members and a Proxy. The first epoch
+%% can have 2 members, and the ClusterController then widens it.
+has_three_members(Cluster = #{coordinators := Servers}) ->
+    case {db_info(Cluster), redwall_cstate:read(Servers)} of
+        {#{epoch := Epoch, proxies := [_]}, {ok, #{current := #{epoch := Epoch, members := [_, _, _]}}}} -> true;
+        _ -> false
+    end.
 
 start_peer() ->
     Args = [
@@ -976,8 +984,8 @@ stop_cluster(#{peers := Peers}) ->
 
 %% The information about the database of the first worker that answers, or
 %% an empty map.
-db_info(#{stateless_nodes := Stateless, log_nodes := Logs}) ->
-    db_info_of(Stateless ++ Logs).
+db_info(#{stateless_nodes := Stateless, storage_nodes := Storages}) ->
+    db_info_of(Stateless ++ Storages).
 
 db_info_of([]) ->
     #{};

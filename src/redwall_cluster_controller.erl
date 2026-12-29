@@ -55,31 +55,30 @@
 %% == Recruitment ==
 %%
 %% The leader recruits when it has no epoch and at least `min_workers'
-%% workers (default 1). With several workers, each LogServer of an epoch
-%% is on a worker of its own: an epoch has `logs' LogServers, or one for
-%% each worker if the leader has fewer workers, and `replication' is at
-%% most the number of LogServers. With one worker, every LogServer is on
-%% that worker. A cluster of several nodes sets `min_workers' to 2 or
-%% more, so that the first epoch does not have every LogServer on the
-%% first worker that registers.
+%% workers (default 1) with a StorageServer. An epoch has at most `members'
+%% members (default 3). Each member is the StorageServer of one worker, and
+%% receives every record ({@link redwall_storage_log}). An epoch has fewer
+%% members if fewer workers have a StorageServer. A cluster of several nodes
+%% sets `min_workers' to 2 or more, so that the first epoch does not have the
+%% first StorageServer as its only member.
 %%
 %% <ol>
 %% <li>The leader orders the workers by their nodes, and starts at a
-%%   different worker in each attempt. For the LogServers, the workers of
-%%   the class `log' come first and the workers of the class `stateless'
-%%   last. The first `logs' workers of this order receive one LogServer
-%%   each. For the process of the epoch, the workers of the class
-%%   `stateless' come first and the workers of the class `log' last. The
-%%   first worker of this order receives the process. With fewer workers,
-%%   a worker receives several roles.</li>
-%% <li>The leader starts the process of the epoch. The process performs
-%%   the recovery, and starts the LogServers on the chosen workers.</li>
+%%   different worker in each attempt. For the members, the workers of the
+%%   class `storage' come first and the workers of the class `stateless'
+%%   last. For the process of the epoch, the workers of the class `stateless'
+%%   come first and the workers of the class `storage' last. The first worker
+%%   of this order receives the process.</li>
+%% <li>The leader starts the process of the epoch, with the StorageServers in
+%%   the order of the members as its candidates. The process performs the
+%%   recovery, and selects the members ({@link redwall_recovery}). It prefers
+%%   the members of the previous epoch.</li>
 %% <li>The leader sends the information about the database to every
 %%   worker (see {@link redwall_worker}).</li>
 %% </ol>
 %%
-%% The leader monitors the process of the epoch and the LogServers of the
-%% attempt. When one of them stops, or the connection to its node ends, or
+%% The leader monitors the process of the epoch, and the members after the
+%% recovery. When one of them stops, or the connection to its node ends, or
 %% the recovery fails, the leader abandons the attempt and recruits again
 %% after `retry_ms' (default 500 ms).
 %%
@@ -89,64 +88,33 @@
 %% recruits again. In FoundationDB, the roles of an ended epoch stop, and
 %% the ClusterController learns it from their failure.
 %%
-%% == Pop ==
+%% == Widening ==
 %%
-%% The leader lets the LogServers discard the records that every
-%% StorageServer of the cluster has stored. Without the pop, a LogServer
-%% keeps every record, and its memory grows with each commit.
+%% The copies of an epoch are the number of its members. Every member has
+%% every record, so an epoch keeps its data after the loss of all members
+%% except one. The members of an epoch do not change, so a StorageServer that
+%% registers after the recruitment is a follower.
+%%
+%% The leader widens an epoch: it recruits a new epoch when the epoch has
+%% fewer copies than `members' and a follower has caught up. A follower that
+%% has caught up joins an epoch without a copy of the data, so the recovery is
+%% short.
 %%
 %% <ol>
-%% <li>After each read of the coordinated state (every `poll_ms'), the
-%%   leader starts a process for one pop, if the process of the pop
-%%   before has ended.</li>
-%% <li>The process asks each StorageServer of the list of the coordinated
-%%   state for its stored version (`redwall_storage:stored/2'), with a
-%%   limit of `cstate_timeout_ms' for each answer.</li>
-%% <li>If every StorageServer of the list answers with the generation of
-%%   the coordinated state that the leader has read, the pop version is
-%%   the lowest stored version.</li>
-%% <li>The process sends the pop version to every LogServer of every log
-%%   system of the coordinated state (`redwall_log:pop/2'). A LogServer
-%%   discards the records at or below that version, up to its Known
-%%   Committed Version.</li>
+%% <li>After the end of a recovery and after each registration, the leader
+%%   compares the copies of the epoch with the copies that the members and
+%%   the followers that have caught up allow. If they allow more copies, the
+%%   leader starts a timer of `widen_ms' (default 1000 ms). Several followers
+%%   that catch up in that time cause one recovery.</li>
+%% <li>At the end of the timer, the leader compares again. If the followers
+%%   still allow more copies, the leader sends the event `widening' to its
+%%   `notify' function, abandons the epoch and recruits again.</li>
 %% </ol>
 %%
-%% The leader sends no pop in these cases:
-%%
-%% <ul>
-%% <li>The list has fewer than `pop_storages' StorageServers. The default
-%%   is the replication degree of the LogServers. A discarded record is
-%%   then on as many StorageServers as a record has LogServers with its
-%%   body. With `infinity', the leader sends no pop.</li>
-%% <li>A StorageServer of the list does not answer, copies from a peer, or
-%%   has read another generation of the coordinated state. A StorageServer
-%%   of a node that does not start again stays in the list until
-%%   `redwall_cstate:forget_storage/3' removes the node. The LogServers
-%%   keep every record in that time.</li>
-%% </ul>
-%%
-%% In FoundationDB, each StorageServer sends a pop for its tag to each
-%% LogServer, and a LogServer discards a record when every tag of the
-%% record is popped. redwall has no tags: every StorageServer reads every
-%% record. One process therefore collects the stored versions. This part
-%% is not in the paper.
-%%
-%% Limitations of the pop:
-%%
-%% <ul>
-%% <li>A StorageServer keeps its data in memory. After a pop, the
-%%   discarded records are on the StorageServers only. If every
-%%   StorageServer with these records stops, the data is lost: a new
-%%   StorageServer does not continue, and the database is not reset.
-%%   Without a pop, a new StorageServer reads every record from the
-%%   LogServers.</li>
-%% <li>A StorageServer that is not in the list can need a discarded
-%%   record. It then copies from a peer (see "Pop" in
-%%   {@link redwall_storage}).</li>
-%% <li>A LogServer of an ended epoch keeps the records above its Known
-%%   Committed Version, and the coordinated state keeps the log system of
-%%   each ended epoch.</li>
-%% </ul>
+%% With `widen_ms => infinity', the leader does not widen an epoch.
+%% FoundationDB recruits again when a better choice of workers exists
+%% (`betterMasterExists' in `fdbserver/ClusterController.actor.h'). This
+%% part is not in the paper.
 %%
 %% == Sessions ==
 %%
@@ -243,6 +211,11 @@
 %%   starts a recovery, also when the roles of the current epoch run.
 %%   FoundationDB has the same property.</li>
 %% <li>The leader does not start StorageServers.</li>
+%% <li>A widening is a recovery: commits wait until it ends. If a worker is
+%%   connected to the leader and not to the worker with the process of the
+%%   epoch, the recovery of a widening fails, and the cluster has no epoch
+%%   until a later attempt succeeds. The same holds for each other
+%%   recovery.</li>
 %% <li>A worker has one of three classes. FoundationDB has more classes,
 %%   a fitness of each class for each role, and the locality of a
 %%   process.</li>
@@ -256,7 +229,7 @@
 
 -export([start/1, start_link/1, stop/1, info/1, sessions/1, force_recovery/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
--export([recruit/4, pop/2, session_job/4, cleanup_job/4]).
+-export([recruit/4, session_job/4, cleanup_job/4]).
 
 -export_type([options/0, event/0]).
 
@@ -264,10 +237,14 @@
 %% receives the events of the process. A test uses it.
 -type options() :: #{
     coordinators := redwall_cstate:servers(),
-    logs => pos_integer(),
-    replication => pos_integer(),
+    %% The highest number of members of an epoch. The default is 3.
+    members => pos_integer(),
     min_workers => pos_integer(),
-
+    %% The time in milliseconds from the registration of a follower that
+    %% allows more copies until the recruitment of a new epoch. The default
+    %% is 1000. With `infinity', the leader does not widen an epoch. See
+    %% "Widening".
+    widen_ms => non_neg_integer() | infinity,
     proxy => map(),
     poll_ms => pos_integer(),
     retry_ms => non_neg_integer(),
@@ -284,15 +261,6 @@
     %% answers a request for the end of a session at the start of its
     %% transaction.
     sessions => map(),
-    %% The lowest number of StorageServers in the list of the coordinated
-    %% state with which the leader sends a pop. The default is
-    %% `replication'. See "Pop".
-    pop_storages => pos_integer() | infinity,
-    %% `pop_limit => false' plants a defect for the simulation: the pop
-    %% version is the highest version of a StorageServer, and a LogServer
-    %% discards the records without the limit of its Known Committed
-    %% Version.
-    pop_limit => boolean(),
     %% `monitor_roles => false' and `step_down => false' plant defects
     %% for the simulation. With the first, the leader does not recruit
     %% after the failure of a role. With the second, a leader stays the
@@ -307,6 +275,7 @@
     | {recruiting, Attempt :: pos_integer(), #{atom() => term()}}
     | {recovered, map()}
     | {reset, Epoch :: pos_integer()}
+    | {widening, Copies :: pos_integer(), Allowed :: pos_integer()}
     | {recovery_failed, term()}
     | {role_failed, redwall_worker:role(), pid()}
     | {superseded, Epoch :: pos_integer(), Count :: pos_integer()}
@@ -323,6 +292,9 @@
 %% (`redwall_recovery:result()') with the key `proxy'. `{reset, Epoch}'
 %% follows it when the recovery of the epoch has reset the database
 %% (`redwall_recovery', "Reset").
+%% `{widening, Copies, Allowed}' precedes the recruitment of an epoch with
+%% more copies. It has the copies of the epoch and the copies that the
+%% members and the followers allow.
 
 %% The first time until the next poll of a candidate after the coordinated
 %% state did not answer. The time doubles with each such poll, up to
@@ -333,6 +305,12 @@
 %% the sessions.
 -define(SESSION_JOB_MS, 5000).
 
+%% The default of the option `members'.
+-define(MEMBERS, 3).
+
+%% The default of the option `widen_ms'.
+-define(WIDEN_MS, 1000).
+
 %% A registered worker.
 -record(worker, {
     node :: node(),
@@ -340,6 +318,8 @@
     monitor :: reference(),
     %% The StorageServer of the node of the worker.
     storage :: pid() | undefined,
+    %% The epoch in which the StorageServer has caught up as a follower.
+    caught_up :: redwall_cstate:epoch() | undefined,
     %% The session of the last registration that the leader has not
     %% answered, with the start time of the lease of the worker.
     session :: {redwall_session:id() | undefined, integer()} | undefined,
@@ -389,6 +369,8 @@
 %% The epoch of one attempt.
 -record(generation, {
     attempt :: pos_integer(),
+    %% The members of the epoch after the recovery.
+    members = [] :: [pid()],
     %% The process that waits for the recovery, with its monitor.
     recruiter :: {pid(), reference()} | undefined,
     %% The process of the epoch.
@@ -412,8 +394,6 @@
     %% The monitor of the process that reads the coordinated state or
     %% proposes this process.
     job :: reference() | undefined,
-    %% The monitor of the process of a pop.
-    pop_job :: reference() | undefined,
     %% The timer of the next poll, and the time until the next poll of a
     %% candidate after the coordinated state did not answer.
     timer :: reference() | undefined,
@@ -425,6 +405,8 @@
     attempt = 0 :: non_neg_integer(),
     %% Whether the leader waits for `retry_ms' after a failure.
     waiting = false :: boolean(),
+    %% The timer of the widening of the epoch.
+    widen_timer :: reference() | undefined,
     generation :: #generation{} | undefined,
     db_info :: redwall_worker:db_info() | undefined,
     %% The open sessions, or `undefined' before the first transaction of
@@ -456,7 +438,10 @@ stop(Controller) ->
     gen_server:stop(Controller).
 
 %% @doc Returns whether the process is the leader, its term, the nodes of
-%% the registered workers, and the information about the database.
+%% the registered workers, and the information about the database. `copies'
+%% is the number of members of the epoch, or `undefined' without an epoch.
+%% `allowed_copies' is the number that the members and the followers that
+%% have caught up allow. See "Widening".
 -spec info(gen_server:server_ref()) ->
     #{
         role := candidate | leader,
@@ -464,6 +449,8 @@ stop(Controller) ->
         workers := [node()],
         %% The StorageServers of the cluster, from the coordinated state.
         storages := [pid()],
+        copies := pos_integer() | undefined,
+        allowed_copies := non_neg_integer(),
         db_info := redwall_worker:db_info() | undefined
     }.
 info(Controller) ->
@@ -495,6 +482,8 @@ handle_call(info, _From, State = #state{role = Role, workers = Workers, db_info 
         term => info_term(State),
         workers => lists:sort([Node || #worker{node = Node} <- maps:values(Workers)]),
         storages => storages(State),
+        copies => epoch_copies(State),
+        allowed_copies => allowed_copies(State),
         db_info => Info
     },
     {reply, Reply, State};
@@ -531,6 +520,7 @@ register_worker(Worker, Registration = #{node := Node, class := Class}, State) -
         class = Class,
         monitor = worker_monitor(Worker, Workers),
         storage = Storage,
+        caught_up = maps:get(caught_up, Registration, undefined),
         session = maps:get(session, Registration, undefined),
         close = close_request(Registration)
     },
@@ -544,7 +534,8 @@ register_worker(Worker, Registration = #{node := Node, class := Class}, State) -
     ),
     ok = record_storage(Node, Storage, State),
     ok = gen_server:cast(Worker, {db_info, Info}),
-    maybe_recruit(manage_sessions(State#state{workers = Workers#{Worker => Registered}})).
+    Managed = manage_sessions(State#state{workers = Workers#{Worker => Registered}}),
+    schedule_widening(maybe_recruit(Managed)).
 
 close_request(#{close := Id}) -> {close, Id};
 close_request(_Registration) -> undefined.
@@ -591,6 +582,8 @@ handle_info(poll, State = #state{options = Options, timer = Timer}) ->
     {noreply, poll(manage_sessions(stop_old_session_jobs(State#state{timer = Next})))};
 handle_info(recruit, State) ->
     {noreply, maybe_recruit(State#state{waiting = false})};
+handle_info({timeout, Timer, widen}, State = #state{widen_timer = Timer}) ->
+    {noreply, widen(State#state{widen_timer = undefined})};
 handle_info(
     {recruited, Attempt, Role, Pid},
     State = #state{role = leader, generation = #generation{attempt = Current}}
@@ -613,9 +606,6 @@ handle_info(
 handle_info({'DOWN', Monitor, process, _Pid, Reason}, State = #state{job = Job})
         when Monitor =:= Job ->
     {noreply, job_ended(Reason, State#state{job = undefined})};
-handle_info({'DOWN', Monitor, process, _Pid, _Reason}, State = #state{pop_job = PopJob})
-        when Monitor =:= PopJob ->
-    {noreply, State#state{pop_job = undefined}};
 handle_info(
     {'DOWN', Monitor, process, _Pid, Reason},
     State = #state{session_job = Job = #session_job{monitor = Monitor}}
@@ -649,9 +639,7 @@ poll(State) ->
 
 recruited(proxy, Pid, State = #state{generation = Generation}) ->
     Monitored = monitor_role(proxy, Pid, Generation),
-    State#state{generation = Monitored#generation{proxy = Pid}};
-recruited(Role, Pid, State = #state{generation = Generation}) ->
-    State#state{generation = monitor_role(Role, Pid, Generation)}.
+    State#state{generation = Monitored#generation{proxy = Pid}}.
 
 monitor_role(Role, Pid, Generation = #generation{roles = Roles}) ->
     Generation#generation{roles = Roles#{erlang:monitor(process, Pid) => {Role, Pid}}}.
@@ -674,14 +662,20 @@ recovered(Result, Proxy, State = #state{generation = #generation{roles = Roles}}
 recovered_monitored(Result, Proxy, State = #state{term = Term, generation = Generation}) ->
     #generation{recruiter = {_Pid, Monitor}} = Generation,
     true = erlang:demonitor(Monitor, [flush]),
-    Recovered = Generation#generation{recruiter = undefined, proxy = Proxy, recovered = true},
-    Epoch = maps:get(epoch, Result),
+    #{epoch := Epoch, log_system := #{members := Members}} = Result,
+    Recovered = lists:foldl(
+        fun(Member, Acc) -> monitor_role(member, Member, Acc) end,
+        Generation#generation{
+            recruiter = undefined, proxy = Proxy, members = Members, recovered = true
+        },
+        Members
+    ),
     Info = #{term => Term, epoch => Epoch, proxies => [Proxy], storages => storages(State)},
     ok = notify({recovered, Result#{proxy => Proxy}}, State),
     IsReset = maps:get(reset, Result, false),
     _ = IsReset andalso notify({reset, Epoch}, State),
     Broadcast = broadcast(State#state{generation = Recovered, db_info = Info}),
-    manage_sessions(forget_sessions_if(IsReset, Broadcast)).
+    schedule_widening(manage_sessions(forget_sessions_if(IsReset, Broadcast))).
 
 %% A worker has stopped, or the connection to its node has ended. The
 %% StorageServer of the worker stays in the coordinated state, so the
@@ -768,9 +762,9 @@ controller_read(_CState, State) ->
 %% The leader is a candidate again when the coordinated state has another
 %% ClusterController: another candidate has won an election. `step_down
 %% => false' is a planted defect.
-leader_read({Term, Pid}, CState = #{count := Count}, State = #state{term = LeaderTerm})
+leader_read({Term, Pid}, #{count := Count}, State = #state{term = LeaderTerm})
         when Term =:= LeaderTerm, Pid =:= self() ->
-    recruit_if_superseded(Count, maybe_pop(CState, State));
+    recruit_if_superseded(Count, State);
 leader_read(_Controller, _CState, State = #state{options = #{step_down := false}}) ->
     State;
 leader_read(Controller = {Term, _Pid}, _CState, State) ->
@@ -779,32 +773,9 @@ leader_read(Controller = {Term, _Pid}, _CState, State) ->
     Candidate = Watching#state{role = candidate, db_info = undefined},
     elect(forget_workers(forget_sessions_if(true, Candidate))).
 
-%% Starts the process of one pop, if the process of the pop before has
-%% ended, the coordinated state has a log system, and its list has at
-%% least `pop_storages' StorageServers. See "Pop" in the module
-%% documentation.
-maybe_pop(
-    CState = #{storages := Storages, current := Current},
-    State = #state{pop_job = undefined, options = Options}
-) when map_size(Storages) > 0, Current =/= undefined ->
-    case map_size(Storages) >= maps:get(pop_storages, Options, maps:get(replication, Options, 2)) of
-        true ->
-            PopOptions = #{
-                timeout => maps:get(cstate_timeout_ms, Options, 1000),
-                limit => maps:get(pop_limit, Options, true)
-            },
-            {_Pid, Monitor} = spawn_monitor(?MODULE, pop, [CState, PopOptions]),
-            State#state{pop_job = Monitor};
-        false ->
-            State
-    end;
-maybe_pop(_CState, State) ->
-    State.
-
 %% Recruits again if the recovery count of the coordinated state is above
 %% the epoch of the leader. Another Sequencer has then raised the count,
-%% and the LogServers of the epoch of the leader are stopped or will be
-%% stopped. No role of the epoch stops in this case, so the monitors of
+%% and the members of the epoch of the leader are locked or will be locked. No role of the epoch stops in this case, so the monitors of
 %% the leader do not show it. The other Sequencer belongs to another
 %% leader of an earlier term, or to an attempt that this leader has
 %% abandoned.
@@ -912,10 +883,9 @@ lead(Term, State = #state{monitor = Watched}) ->
     Leader.
 
 %% Starts an attempt, if the leader has no epoch, does not wait after a
-%% failure, and has at least `min_workers' workers.
+%% failure, and has at least `min_workers' workers with a StorageServer.
 maybe_recruit(State = #state{role = leader, generation = undefined, waiting = false}) ->
-    #state{workers = Workers, options = Options} = State,
-    case map_size(Workers) >= maps:get(min_workers, Options, 1) of
+    case enough_workers(State) of
         true ->
             start_attempt(State);
         false ->
@@ -924,45 +894,94 @@ maybe_recruit(State = #state{role = leader, generation = undefined, waiting = fa
 maybe_recruit(State) ->
     State.
 
-start_attempt(State = #state{workers = Workers, attempt = Previous}) ->
+start_attempt(State = #state{workers = Workers, attempt = Previous, options = Options}) ->
     Attempt = Previous + 1,
-    Options = #{logs := Logs} = epoch_options(State),
-    Plan = plan(Workers, Logs, Attempt),
+    Plan = plan(Workers, Attempt),
     ok = notify({recruiting, Attempt, Plan}, State),
     Recruiter = spawn_monitor(?MODULE, recruit, [self(), Attempt, Plan, Options]),
     Generation = #generation{attempt = Attempt, recruiter = Recruiter},
     State#state{attempt = Attempt, generation = Generation}.
 
-%% With several workers, each LogServer of an epoch is on a worker of its
-%% own. With fewer workers than `logs', the epoch has one LogServer for
-%% each worker, and `replication' is at most that number. Two LogServers
-%% on one node stop together when the node stops, so the two copies of a
-%% record could be lost with one node. With one worker, every LogServer is
-%% on that worker: the stop of the node ends the cluster in any case, and
-%% several LogServers let the cluster continue after the stop of one
-%% LogServer process.
-epoch_options(#state{options = Options, workers = Workers}) ->
-    Logs = log_count(map_size(Workers), maps:get(logs, Options, 3)),
-    Options#{logs => Logs, replication => min(maps:get(replication, Options, 2), Logs)}.
+epoch_copies(#state{generation = #generation{recovered = true, members = Members}}) ->
+    length(Members);
+epoch_copies(_NoEpoch) ->
+    undefined.
 
-log_count(WorkerCount, Logs) when WorkerCount > 1 ->
-    min(Logs, WorkerCount);
-log_count(_WorkerCount, Logs) ->
-    Logs.
+%% The highest number of members of an epoch that the leader recruits now.
+allowed_copies(State = #state{options = Options}) ->
+    min(maps:get(members, Options, ?MEMBERS), length(possible_members(State))).
 
-%% The workers of the roles of one attempt. The workers are in the order
-%% of their nodes, and the attempt selects the first worker.
-plan(Workers, Logs, Attempt) ->
+%% The members of the epoch, and the followers that have caught up in this
+%% epoch. Without an epoch, the StorageServer of each worker.
+possible_members(#state{
+    generation = #generation{recovered = true, members = Members},
+    db_info = #{epoch := Epoch},
+    workers = Workers
+}) ->
+    CaughtUp = [
+        Storage
+     || #worker{storage = Storage, caught_up = Caught} <- maps:values(Workers),
+        is_pid(Storage),
+        Caught =:= Epoch
+    ],
+    lists:usort(Members ++ CaughtUp);
+possible_members(#state{workers = Workers}) ->
+    storages_of_workers(Workers).
+
+storages_of_workers(Workers) ->
+    [Storage || #worker{storage = Storage} <- maps:values(Workers), is_pid(Storage)].
+
+%% Whether the epoch of the leader can have more copies.
+allows_more_copies(State = #state{role = leader, generation = #generation{recovered = true}}) ->
+    allowed_copies(State) > epoch_copies(State);
+allows_more_copies(_State) ->
+    false.
+
+%% Starts the timer of the widening, if the epoch can have more copies and no
+%% timer runs. See "Widening" in the module documentation.
+schedule_widening(State = #state{widen_timer = undefined, options = Options}) ->
+    case {maps:get(widen_ms, Options, ?WIDEN_MS), allows_more_copies(State)} of
+        {WidenMs, true} when is_integer(WidenMs) ->
+            State#state{widen_timer = erlang:start_timer(WidenMs, self(), widen)};
+        _ ->
+            State
+    end;
+schedule_widening(State) ->
+    State.
+
+%% The leader can have fewer followers or another epoch at the end of the
+%% timer, so it compares the copies again.
+widen(State) ->
+    case allows_more_copies(State) andalso enough_workers(State) of
+        true ->
+            ok = notify({widening, epoch_copies(State), allowed_copies(State)}, State),
+            maybe_recruit(abandon(State#state{waiting = false}));
+        false ->
+            State
+    end.
+
+enough_workers(#state{workers = Workers, options = Options}) ->
+    length(storages_of_workers(Workers)) >= maps:get(min_workers, Options, 1).
+
+%% The candidates for the members, and the worker of the process of the
+%% epoch. The workers are in the order of their nodes, and the attempt selects
+%% the first worker. A StorageServer that has caught up in an epoch precedes
+%% the others, because the recovery adds it without missing records.
+plan(Workers, Attempt) ->
     Sorted = lists:sort([
         {Node, Class, Worker}
      || {Worker, #worker{node = Node, class = Class}} <- maps:to_list(Workers)
     ]),
-    ForLogs = order_by_rank(Sorted, #{log => 0, unset => 1, stateless => 2}, Attempt),
-    ForProxy = order_by_rank(Sorted, #{stateless => 0, unset => 1, log => 2}, Attempt),
-    #{
-        logs => [worker_at(Index, ForLogs) || Index <- lists:seq(0, Logs - 1)],
-        proxy => worker_at(0, ForProxy)
-    }.
+    ForMembers = order_by_rank(Sorted, #{storage => 0, unset => 1, stateless => 2}, Attempt),
+    [ForProxy | _] = order_by_rank(Sorted, #{stateless => 0, unset => 1, storage => 2}, Attempt),
+    Storages = [
+        {Storage, CaughtUp}
+     || Worker <- ForMembers,
+        #worker{storage = Storage, caught_up = CaughtUp} <- [maps:get(Worker, Workers)],
+        is_pid(Storage)
+    ],
+    {Ready, Others} = lists:partition(fun({_Pid, CaughtUp}) -> CaughtUp =/= undefined end, Storages),
+    #{candidates => [Storage || {Storage, _} <- Ready ++ Others], proxy => ForProxy}.
 
 %% The workers of the rank 0, then of the rank 1, then of the rank 2.
 order_by_rank(Sorted, Ranks, Attempt) ->
@@ -982,42 +1001,24 @@ rotate(Group, Attempt) ->
     {Front, Back} = lists:split(Attempt rem length(Group), Group),
     Back ++ Front.
 
-%% The worker of the role `Index', from 0. With fewer workers than roles,
-%% a worker receives several roles.
-worker_at(Index, Ordered) ->
-    lists:nth(Index rem length(Ordered) + 1, Ordered).
-
 %% @private
 %% The process of one attempt. It starts the process of the epoch and waits
-%% for the end of its recovery. The process of the epoch calls the function
-%% of the option `recruit' in its own process.
+%% for the end of its recovery.
 recruit(Controller, Attempt, Plan, Options = #{coordinators := Coordinators}) ->
-    #{logs := LogWorkers, proxy := ProxyWorker} = Plan,
+    #{candidates := Candidates, proxy := ProxyWorker} = Plan,
     ProxyOptions = (maps:get(proxy, Options, #{}))#{
         coordinators => Coordinators,
-        logs => maps:get(logs, Options, 3),
-        replication => maps:get(replication, Options, 2),
-        recruit => fun(LogOptions) -> recruit_log(LogOptions, LogWorkers, Controller, Attempt) end
+        members => maps:get(members, Options, ?MEMBERS),
+        candidates => Candidates
     },
     Started = redwall_worker:start_role(ProxyWorker, proxy, ProxyOptions),
-    case report_recruited(proxy, Started, Controller, Attempt) of
+    case Started of
         {ok, Proxy} ->
+            Controller ! {recruited, Attempt, proxy, Proxy},
             await_recovery(Proxy, Controller, Attempt, Options);
         {error, Reason} ->
             Controller ! {recruit_failed, Attempt, {proxy, Reason}}
     end.
-
-recruit_log(LogOptions = #{id := {_Epoch, Index}}, LogWorkers, Controller, Attempt) ->
-    Started = redwall_worker:start_role(lists:nth(Index, LogWorkers), log, LogOptions),
-    report_recruited(log, Started, Controller, Attempt).
-
-%% Sends the process of a started role to the leader, which monitors the
-%% process.
-report_recruited(Role, Started = {ok, Pid}, Controller, Attempt) when is_pid(Pid) ->
-    Controller ! {recruited, Attempt, Role, Pid},
-    Started;
-report_recruited(_Role, NotStarted, _Controller, _Attempt) ->
-    NotStarted.
 
 await_recovery(Proxy, Controller, Attempt, Options) ->
     try redwall_epoch:recovered(Proxy, maps:get(recovery_timeout_ms, Options, 10000)) of
@@ -1064,70 +1065,6 @@ retry(State = #state{waiting = true}) ->
 retry(State = #state{options = Options}) ->
     _ = erlang:send_after(maps:get(retry_ms, Options, 500), self(), recruit),
     State#state{waiting = true}.
-
-%% @private
-%% The process of one pop. It asks each StorageServer of the coordinated
-%% state `CState' for its stored version, and sends the lowest one to
-%% every LogServer of `CState'. It sends nothing if a StorageServer does
-%% not answer, is not ready, or has read another generation of the
-%% coordinated state: the versions start again after a reset of the
-%% database, so a stored version of another generation is no version of
-%% these LogServers.
--spec pop(redwall_cstate:state(), #{timeout := timeout(), limit := boolean()}) -> ok.
-pop(
-    #{generation := Generation, storages := Storages, current := Current, old := Old},
-    #{timeout := Timeout, limit := Limit}
-) ->
-    Pids = [Pid || {_Node, Pid} <- lists:sort(maps:to_list(Storages))],
-    case stored_versions(Pids, Generation, Timeout, []) of
-        {ok, Answers} ->
-            {Version, LogLimit} = pop_version(Limit, Answers),
-            pop_log_systems([Current | Old], Version, LogLimit);
-        error ->
-            ok
-    end.
-
-%% The answers of the StorageServers, if each of them answers with the
-%% generation `Generation'.
-stored_versions([], _Generation, _Timeout, Answers) ->
-    {ok, Answers};
-stored_versions([Pid | Pids], Generation, Timeout, Answers) ->
-    try redwall_storage:stored(Pid, Timeout) of
-        {ok, Answer = #{generation := Generation}} ->
-            stored_versions(Pids, Generation, Timeout, [Answer | Answers]);
-        _NotReadyOrOtherGeneration ->
-            error
-    catch
-        exit:_ ->
-            error
-    end.
-
-%% The pop version, and the limit of a LogServer for the pop. With the
-%% planted defect `pop_limit => false', the pop version is the highest
-%% version of a StorageServer, and a LogServer has no limit.
-pop_version(true, Answers) ->
-    {lists:min([Stored || #{stored := Stored} <- Answers]), kcv};
-pop_version(false, Answers) ->
-    {lists:max([Highest || #{version := Highest} <- Answers]), none}.
-
-pop_log_systems(_LogSystems, Version, _LogLimit) when Version =< 0 ->
-    ok;
-pop_log_systems([], _Version, _LogLimit) ->
-    ok;
-pop_log_systems([#{logs := Logs} | Rest], Version, LogLimit) ->
-    ok = pop_logs(Logs, Version, LogLimit),
-    pop_log_systems(Rest, Version, LogLimit).
-
-pop_logs([], _Version, _LogLimit) ->
-    ok;
-pop_logs([Log | Rest], Version, LogLimit) ->
-    case redwall_log:ref(Log) of
-        undefined ->
-            ok;
-        Pid ->
-            redwall_log:pop(Pid, Version, LogLimit)
-    end,
-    pop_logs(Rest, Version, LogLimit).
 
 %% Answers the registrations with an open session, and starts a
 %% transaction for the sessions and one of the cleanup if the leader has

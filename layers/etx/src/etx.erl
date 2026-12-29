@@ -230,7 +230,7 @@ status() ->
 %%
 %% <ul>
 %% <li>`healthy': the cluster has an epoch, and every coordinator, every
-%%   LogServer of the epoch and every StorageServer runs and is
+%%   member of the epoch and every StorageServer runs and is
 %%   current.</li>
 %% <li>`fault_tolerance': `max_node_failures_without_losing_data' and
 %%   `max_node_failures_without_losing_availability' are the numbers of

@@ -52,8 +52,7 @@ what these tests cover.
   does not use the sessions of redwall, so `A9` does not apply. `T5` covers
   the reset of the database, which `A4` and `A5` of redwall exclude.
 - **A2. The default options of a cluster.** The entries hold for
-  `automatic_idempotency`, `storage_copy` and `reset_after_log_loss` with
-  the value `true`.
+  `automatic_idempotency` and `reset_after_log_loss` with the value `true`.
 - **A3. A message is lost only when its connection ends.** This assumption is
   `A10` of redwall.
 - **A4. peace has the coordinated state.** No entry holds for a cluster with
@@ -66,7 +65,7 @@ Dependencies with a `VERIFIED.md`:
 
 | Dependency | Version | Entries relied on | Used for | Treatment |
 |---|---|---|---|---|
-| [redwall](../../VERIFIED.md) | The same commit | Transactions: `X1` to `X6`. Durability and recovery: `K1` to `K5`. StorageServers: `G1` to `G3`. Reads: `C1`, `C2`, `C4`. ClusterController: `E1` to `E3`. On a peace cluster: `P1` to `P3`. | Every read and write. Engine `ets`, 3 LogServers, replication 2. | `SIM`, `GEN`: included |
+| [redwall](../../VERIFIED.md) | The same commit | Transactions: `X1` to `X6`. Durability and recovery: `K1` to `K5`. StorageServers: `G1` to `G3`. Reads: `C1`, `C2`, `C4`. ClusterController: `E1` to `E3`. On a peace cluster: `P1` to `P3`. | Every read and write. Engine `ets`, up to 3 members for each epoch. | `SIM`, `GEN`: included |
 | [peace](https://github.com/jessestimpson/peace/blob/main/VERIFIED.md) | The commit in the `rebar.config` of `redwall_peace` | The entries that the `VERIFIED.md` of redwall names | The coordinated state of redwall, through the application `redwall_peace`. 3 coordinators, majority quorums. | `SIM`, `GEN`: included |
 
 The commit of peace is the commit with which redwall was verified.
@@ -112,9 +111,9 @@ Dependencies without a `VERIFIED.md`:
 |---|---|---|
 | `calm` | 50 | None |
 | `faults`, in 3 tests | 300 | Kills and restarts of one node, partitions |
-| `rolling` | 100 | Kills of different nodes, one at a time, that `etx:status/0` approved |
+| `rolling` | 100 | Kills of different nodes, one at a time, that `etx:status/0` approved. 300 operations each, and a `widen_ms` of 20 |
 | `full_restart` | 100 | The faults of `faults`, and one restart of every node |
-| `alone` | 60 | Two nodes stop, one after another, and start again |
+| `alone` | 60 | Two nodes stop, one after another, and start again. A `widen_ms` of 20 |
 | `idle` | 100 | The faults of `faults`, then a start of a node without commits |
 | `alone_idle` | 60 | The faults of `alone`, then a start of two nodes without commits |
 
@@ -130,20 +129,17 @@ test does not reject the mutation.
 | `SIM` | `lost_update`: a count with a read and a write in two transactions | `counter_unique` | `T4` |
 | `SIM` | `held_value`: a count returns the result of an earlier call of the node | `counter_order` | `T4` |
 | `SIM` | `cached_read`: a read of the counter returns the result of the first read of the node | `stale_read` | `T4` |
-| `SIM` | `no_reset`: no reset of the database after the loss of the LogServers of an epoch | `final` | `T5` |
+| `SIM` | `no_reset`: no reset of the database after the loss of the members of an epoch | `final` | `T5` |
 | `SIM` | `no_idempotency`: no idempotency ids | `at_most_once` | `T6` |
-| `SIM` | `no_copy`: a StorageServer that starts does not copy the data of another StorageServer | `final` | `T7`, `T8` |
-| `SIM` | `no_epoch_end`: a StorageServer does not use the end version of an ended epoch as its Known Committed Version, and reads an ended epoch up to that version | `final` | `T7` |
 | `SIM` | `early_note`: a client records the end of an `insert/2` before the call | `durable` | `T7` |
 | `SIM` | `no_status`: a node stops without a question to `etx:status/0` | `final` | `T8` |
-| `SIM` | `alone_no_wait`: a second node stops without a wait for the new epoch | `conservation` | `T7` |
-| `SIM` | `slow_poll`: a StorageServer asks for records at an interval of 4,000 ms | `idle_convergence` | `T9` |
+| `SIM` | `late_start`: a node that starts on a cluster without commits starts etx 6,000 ms late | `idle_convergence` | `T9` |
 | `SIM` | `unseeded`: an operation does not depend on the seed | The comparison of the traces, and the replay | `N1` |
 | `SIM` | `not_instrumented`: the module `supervisor` runs without the parse transform of eta | The audit of eta | `N1` |
 | `GEN` | 6 mutations of `etx.erl` ([test/mutations.sh](test/mutations.sh)), one each in `insert_new/2`, `delete_object/2`, `take/2`, `next/2`, `last/1` and `select_delete/2` | `model_test_` | `T1` |
 
-`split_transfer`, `lost_update`, `held_value`, `cached_read`, `early_note` and
-`unseeded` are defects of the clients of the harness. They show that an
+`split_transfer`, `lost_update`, `held_value`, `cached_read`, `early_note`,
+`late_start` and `unseeded` are defects of the clients of the harness. They show that an
 invariant can fail, and are not defects of etx.
 
 ## Not verified
@@ -159,7 +155,7 @@ this file is also not verified. [docs/verification.md](docs/verification.md),
   the same time. `SIM` calls `open/1`, `insert/2`, `insert_new/2`,
   `lookup/2`, `lookup_element/3`, `tab2list/1`, `select/2`,
   `update_counter/3` and `transaction/2`.
-- **The loss of 2 LogServers of one epoch while a node runs.** The cluster
+- **The loss of every member of one epoch while a node runs.** The cluster
   then resets the database and loses its tables.
 - **Real nodes under partitions.** No test cuts a connection between real
   nodes. etx has no Jepsen test.
@@ -178,7 +174,7 @@ this file is also not verified. [docs/verification.md](docs/verification.md),
 |---|---|---|---|---|
 | `GEN` | `make layers` | about 10 seconds | Yes, on each push to `main` and on each pull request | |
 | `GEN`, mutations | `make etx-mutations` | about 5 seconds | Yes, on each push to `main` and on each pull request | |
-| `SIM` | `make etx-dst` | about 6 minutes, 24 tests | Yes, on each push to `main` and on each pull request | |
+| `SIM` | `make etx-dst` | about 4 minutes, 21 tests | Yes, on each push to `main` and on each pull request | |
 
 ## Maintenance
 

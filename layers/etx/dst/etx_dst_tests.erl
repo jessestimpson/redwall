@@ -185,20 +185,19 @@ held_value_is_found_test_() ->
 %% A planted defect: a node returns the result of its first read of the
 %% counter for every later read.
 cached_read_is_found_test_() ->
-    is_found(cached_read, stale_read, 100, fun opts/2).
+    is_found(cached_read, stale_read, 300, fun opts/2).
 
 %% A planted defect: a client records the end of a write before the call.
 early_note_is_found_test_() ->
     is_found(early_note, durable, 300, fun opts/2).
 
-%% A planted defect: a StorageServer asks for records at an interval of
-%% 4,000 ms, so a node that starts on a cluster without commits is
-%% current too late.
-slow_poll_is_found_test_() ->
+%% A planted defect: a node that starts on a cluster without commits starts
+%% etx 6,000 ms late, so the node is current too late.
+late_start_is_found_test_() ->
     %% The violation stays until the end of the run, so a run with the
     %% defect uses every settle step. A run without the defect has about
     %% 5,000 steps.
-    is_found(slow_poll, idle_convergence, 60, fun(Seed, Config) -> (idle(Seed, Config))#{settle_steps => 60000} end).
+    is_found(late_start, idle_convergence, 60, fun(Seed, Config) -> (idle(Seed, Config))#{settle_steps => 60000} end).
 
 %% A seed from 1 to `Seeds' finds the planted defect `Mode' with the
 %% invariant `Property'. The same seed passes without the defect.
@@ -211,11 +210,11 @@ is_found(Mode, Property, Seeds, OptsFun) ->
     end}.
 
 %% The options of a run with kills and restarts of different nodes, one at
-%% a time. The run has 200 operations, because the harness kills the next
+%% a time. The run has 300 operations, because the harness kills the next
 %% node only after the cluster has recovered.
 rolling(Seed, Config) ->
     Opts = #{config := Config1} = opts(Seed, Config#{rolling => true}),
-    Opts#{config := Config1#{last_op => 200}, max_ops => 200, max_steps => 2000000}.
+    Opts#{config := Config1#{last_op => 300}, max_ops => 300, max_steps => 3000000}.
 
 %% Runs with kills and restarts of different nodes, one at a time. 100
 %% seeds.
@@ -232,28 +231,15 @@ rolling_test_() ->
         ?assert(maps:get(transfers, Stats, 0) > 2000, Stats)
     end}.
 
-%% A planted defect: a StorageServer that starts again does not copy the
-%% data from another StorageServer. After kills of two different nodes, a
-%% record of an earlier epoch is on no LogServer, and a run ends with a
-%% node that does not answer. The same seed passes with the copy.
-no_copy_is_found_test_() ->
-    {timeout, ?TIMEOUT, fun() ->
-        {Seed, Violation} = first_violation(lists:seq(1, 100), fun(Seed) -> rolling(Seed, #{mode => no_copy}) end),
-        ?debugFmt("no_copy: seed ~p, ~p", [Seed, Violation]),
-        ?assertMatch(#{property := final}, Violation),
-        ?assertEqual(ok, maps:get(outcome, run(rolling(Seed, #{}))), {seed, Seed})
-    end}.
-
 %% A planted defect: the nodes are restarted one after another without a
-%% question to `etx:status/0'. A second node stops before the cluster has
-%% recovered from the stop of the first, and the cluster loses its
-%% tables. The same seed passes when `etx:status/0' approves
+%% question to `etx:status/0'. The other nodes stop before the first node
+%% has copied the data, and the cluster loses its tables. The same seed passes when `etx:status/0' approves
 %% each stop.
 no_status_is_found_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         {Seed, Violation} = first_violation(lists:seq(1, 200), fun(Seed) -> rolling(Seed, #{mode => no_status}) end),
         ?debugFmt("no_status: seed ~p, ~p", [Seed, Violation]),
-        %% The cluster loses 2 LogServers of one epoch and resets the
+        %% The cluster loses every member of one epoch and resets the
         %% database. A read then does not find the accounts, or a node
         %% does not answer.
         ?assert(lists:member(maps:get(property, Violation), [conservation, durable, final]), Violation),
@@ -286,19 +272,6 @@ alone_test_() ->
         ?assert(maps:get(runs_with_one_node_alone, Stats, 0) > 20, Stats),
         ?assert(maps:get(runs_with_both_nodes_started_again, Stats, 0) > 20, Stats),
         ?assert(maps:get(transfers, Stats, 0) > 3000, Stats)
-    end}.
-
-%% A planted defect: the second node is killed without a question to
-%% `etx:status/0', so it can stop before the cluster has recovered from
-%% the stop of the first node. The cluster then loses 2 LogServers of
-%% one epoch and resets the database. The same seed passes with the
-%% question.
-alone_no_wait_is_found_test_() ->
-    {timeout, ?TIMEOUT, fun() ->
-        {Seed, Violation} = first_violation(lists:seq(1, 100), fun(Seed) -> alone(Seed, #{mode => alone_no_wait}) end),
-        ?debugFmt("alone_no_wait: seed ~p, ~p", [Seed, Violation]),
-        ?assert(lists:member(maps:get(property, Violation), [conservation, durable, final]), Violation),
-        ?assertEqual(ok, maps:get(outcome, run(alone(Seed, #{}))), {seed, Seed})
     end}.
 
 %% Runs whose end has a start of a node on a cluster without commits. See
@@ -335,24 +308,6 @@ alone_idle(Seed) ->
 alone_idle(Seed, Config) ->
     alone(Seed, Config#{idle => true}).
 
-%% A planted defect: a StorageServer does not treat the end version of an
-%% ended epoch as committed, and reads an ended epoch up to its end version
-%% (`follow_at_pev => false'). Without the second part, no seed from 1 to 60
-%% finds the defect, because the StorageServer continues with the next epoch
-%% at the version of the copy. The epoch between the two kills has no
-%% commit, so the StorageServer that runs alone offers a copy at a
-%% version of the first epoch. When no LogServer of that epoch runs, the
-%% StorageServers of the nodes that start again stay behind. This is the
-%% defect of redwall that a run with three Erlang nodes found on
-%% 2026-11-24. The same seed passes without the defect.
-no_epoch_end_is_found_test_() ->
-    {timeout, ?TIMEOUT, fun() ->
-        {Seed, Violation} = first_violation(lists:seq(1, 60), fun(Seed) -> alone_idle(Seed, #{mode => no_epoch_end}) end),
-        ?debugFmt("no_epoch_end: seed ~p, ~p", [Seed, Violation]),
-        ?assertMatch(#{property := final}, Violation),
-        ?assertEqual(ok, maps:get(outcome, run(alone_idle(Seed))), {seed, Seed})
-    end}.
-
 idle(Seed) ->
     idle(Seed, #{}).
 
@@ -376,7 +331,7 @@ full_restart_test_() ->
     end}.
 
 %% A planted defect: the cluster does not reset the database after the
-%% loss of the LogServers of an epoch. After the restart of every node,
+%% loss of the members of an epoch. After the restart of every node,
 %% the cluster has no epoch, and a run ends with nodes that do not answer.
 %% The same seed passes with the reset.
 no_reset_is_found_test_() ->

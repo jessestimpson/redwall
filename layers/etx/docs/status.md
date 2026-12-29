@@ -8,18 +8,18 @@ coordinator.
 ```erlang
 1> etx:status().
 #{healthy => true,
-  epoch => 1,
+  epoch => 2,
   generation => 0,
   fault_tolerance =>
       #{max_node_failures_without_losing_availability => 1,
-        max_node_failures_without_losing_data => 1,
+        max_node_failures_without_losing_data => 2,
         safe_to_stop => ['a@host1','b@host2','c@host3']},
   coordinators => #{total => 3,up => 3,majority => 2},
-  logs => #{total => 2,up => 2,replication => 2},
+  members => #{total => 3,up => 3},
   storages => #{total => 3,up => 3,current => 3},
   workers => #{min => 2,registered => 3},
   controller => 'b@host2',
-  nodes => #{'a@host1' => #{coordinator => up,worker => true,logs => 1,
+  nodes => #{'a@host1' => #{coordinator => up,worker => true,member => true,
                             storage => #{version => 12112,current => true,copying => false}},
              ...},
   problems => []}
@@ -27,7 +27,7 @@ coordinator.
 
 | Key | Meaning |
 |---|---|
-| `healthy` | `true` if the cluster has an epoch, and every coordinator, every LogServer of the epoch and every StorageServer runs and is current |
+| `healthy` | `true` if the cluster has an epoch, and every coordinator, every member of the epoch and every StorageServer runs and is current. The epoch has as many members as the cluster allows |
 | `max_node_failures_without_losing_data`, `max_node_failures_without_losing_availability` | The numbers of nodes that can stop at the same time |
 | `safe_to_stop` | The nodes whose stop alone leaves the cluster available |
 | `problems` | The reasons for which the cluster is not healthy, for example `{coordinator_down, Node}` and `{storage_copying, Node}` |

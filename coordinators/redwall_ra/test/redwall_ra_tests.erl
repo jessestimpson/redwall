@@ -5,7 +5,7 @@
 -define(SYSTEM, redwall_ra).
 
 logs(Epoch) ->
-    #{epoch => Epoch, logs => [{log, Epoch, N} || N <- [1, 2, 3]], replication => 2}.
+    #{epoch => Epoch, members => [{member, Epoch, N} || N <- [1, 2, 3]]}.
 
 %% ---------------------------------------------------------------------------
 %% The machine
@@ -269,7 +269,7 @@ three_nodes() ->
         ?assert(lists:keymember(NewLeaderNode, 1, Rest)),
         ok = await(fun() -> set(Peer2, b, 2) =:= ok end, 100),
         ?assertEqual({1, 2}, peer:call(Peer1, redwall, transactional, [peer:call(Peer1, redwall, open, []), fun(Tx) -> {redwall:wait(redwall:get(Tx, a)), redwall:wait(redwall:get(Tx, b))} end])),
-        %% The stop of a node with a LogServer ends the epoch, so the
+        %% The stop of a node with a member ends the epoch, so the
         %% coordinated state has changed on the two nodes.
         {ok, #{count := After}} = redwall_cstate:read(C),
         ?assert(After > Before, {Before, After})

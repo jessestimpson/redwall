@@ -27,8 +27,8 @@
 %%
 %% == Coordinators ==
 %%
-%% The coordinated state names the LogServers of every epoch that a
-%% StorageServer can still need, and the ClusterController. A cluster that
+%% The coordinated state names the members of every epoch that a
+%% recovery can still need, and the ClusterController. A cluster that
 %% loses it cannot recover. A coordinator of this module therefore keeps
 %% its data on a disk, in the write-ahead log of peace
 %% (`peace_storage_wal'), and the option `dir' is required. A coordinator

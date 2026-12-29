@@ -236,7 +236,7 @@ seconds=$(($(date +%s) - start))
         end,
         [calm, faults, disconnects, controller_calm, controller_faults, controller_partitions,
          peace_calm, peace_faults, peace_controller_faults, peace_controller_partitions,
-         pop_calm, pop_faults, pop_storage_kills,
+         storage_kills, three_workers,
          sessions_calm, sessions_cuts, sessions_faults, sessions_partitions,
          closes_calm, closes_cuts, closes_faults,
          owned_cuts, owned_faults,

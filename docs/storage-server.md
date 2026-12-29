@@ -1,36 +1,68 @@
 # The StorageServer
 
-A StorageServer reads the records from the LogServers and applies their
-writes to a store with versions (paper, sections 2.4.3 and 2.4.4).
+A StorageServer stores the log records of the cluster, applies their writes to
+a store with versions, and answers reads (paper, sections 2.4.3 and 2.4.4).
+redwall has no LogServer. See "No LogServer" in
+[architecture.md](architecture.md).
+
+## Members and followers
+
+A StorageServer has one of two parts in an epoch:
+
+| Part | Source of the records | Effect on a commit |
+|---|---|---|
+| Member | The Proxy sends each record to every member | The Proxy acknowledges the commit when every member has the record |
+| Follower | The follower reads the records from one member | None |
+
+The recovery selects the members of an epoch, up to `members` (default 3). See
+[The recovery](recovery.md). The coordinated state has the processes of the
+members, and every StorageServer reads the members from there. No part of
+redwall looks up a member by a name.
 
 **Records.** The StorageServer has a version: the LSN of the last record that
 it has applied. It applies a record only when the previous LSN of the record
-is its version. The records of all epochs form one chain, because the previous
-LSN of a recovery transaction is the Recovery Version.
+is its version. A record that arrives early waits. The records of all epochs
+form one chain, because the previous LSN of a recovery transaction is the
+Recovery Version.
 
-**Requests to the LogServers.** The StorageServer has one request at each
-LogServer of one epoch. A LogServer answers when it has a new record, or when
-a Sequencer locks it. The StorageServer applies a record when it has received
-the body from one of the k LogServers that have it. Every 5 s, the
-StorageServer sends each request again, because a message can be lost. The
-StorageServer reads the log systems of all epochs from the coordinated state,
-at its start and when a LogServer answers that it is stopped.
+**Storage of a record by a member.** The Proxy sends the LSN, the previous LSN,
+the Known Committed Version (KCV) of the Proxy and the body. The member adds
+the record to its log, answers the Proxy, and then applies the writes of the
+record to its store.
 
-**The end of an epoch.** The StorageServer does not read an ended epoch up to
-its end version. The previous epoch's end version (PEV) of the next epoch is
-the highest Known Committed Version that the recovery received. Each record
-at or below the PEV is on every LogServer that must have it. A record above
-the PEV can be on one LogServer only, and the recovery copies that record to
-the LogServers of the next epoch. The StorageServer therefore continues with
-the next epoch when its version is at or above the PEV, and reads the later
-records of the ended epoch from the LogServers of the next epoch. The log
-system has the PEV under the key `previous_epoch_end_version`. In a log system
-without this key, which an earlier version of redwall wrote, the StorageServer
-uses the end version of the ended epoch in place of the PEV.
+**Lock.** The Sequencer of a later epoch locks the member. A locked member
+stores no more records of its epoch. The answer to the lock contains the
+version. A locked member does not answer the lock of a lower epoch with a
+version.
 
-Before 2026-12-28, the StorageServer read each ended epoch up to its end
-version. If the only LogServer with a record above the PEV stopped, every
-StorageServer that needed the record stayed behind permanently.
+**Join.** The Sequencer adds the StorageServer to a new epoch. The
+StorageServer then has exactly the records up to the Recovery Version. See
+steps 5 and 6 in [The recovery](recovery.md).
+
+These rules are the actions `Persist`, `LockMember` and `Join` of the model.
+
+**Requests of a follower.** A follower has one request at one member of the
+current epoch. The member answers when it has a new record. It ends the answer
+when the size of the bodies reaches 500,000 bytes (`tail_bytes`), because it
+stores no record while it builds an answer. The follower uses the next member
+after an error, and at every tenth interval of `poll_ms`. An error of the
+request or the end of a member also makes the follower read the coordinated
+state again.
+
+**The log.** Every StorageServer keeps the last records that it has applied.
+The log has two uses. A follower reads it, and a recovery reads it for a
+StorageServer that is behind the Recovery Version. When the bodies of the log
+have more than 67,108,864 bytes (`log_bytes`), the StorageServer removes the
+oldest records. It keeps each record above its Known Committed Version, and
+each record that a copy in progress needs.
+
+**A new member.** The ClusterController ends the epoch and starts a new one
+with more members when the cluster has a StorageServer that can be a member.
+It waits until the StorageServer has caught up with the epoch as a follower.
+See "Widening" in
+[redwall_cluster_controller](../src/redwall_cluster_controller.erl).
+
+## Data
 
 **Order of the keys.** The StorageServer keeps the keys in their order, which
 is the order of Erlang terms. A read or a clear of a key range examines only
@@ -50,103 +82,70 @@ which is 5,000,000 versions by default (paper, section 2.4.5). For each key it
 keeps the versions above its oldest version and the last version at or below
 the oldest version. A read below the oldest version returns
 `{error, transaction_too_old}`. The oldest version is the lower one of two
-versions: the version of the StorageServer minus the window, and the highest
-Known Committed Version that a LogServer has sent with its records. No
+versions: the version of the StorageServer minus the window, and its
+Known Committed Version. No
 recovery discards a record at or below a Known Committed Version, so a
 rollback needs no version that the StorageServer has removed.
 
-The StorageServer applies records that are not yet stored on every
-LogServer. A recovery can discard such a record. When the StorageServer
-learns that an epoch has ended, it removes every write above the end
-version of the epoch. This is the rollback of the paper. A read at a read
+**Rollback.** The StorageServer applies records that are not yet stored on
+every member. A recovery can discard such a record. When the StorageServer
+joins a new epoch, or learns that an epoch has ended, it removes every write
+above the end version of the ended epoch. This is the rollback of the paper. A read at a read
 version from a Proxy is not affected, because a read version is the LSN of
 a record that no recovery discards.
 
 ## Copy from another StorageServer
 
-A StorageServer with the option `peers` that starts without data copies
-the data from another StorageServer, and then reads the log from the
-version of the copy. FoundationDB copies the data of a shard in the same
-way (`fetchKeys` of `fdbserver/storageserver.actor.cpp`).
+A follower copies the data of a member if it needs a record that the member has
+removed from its log. A StorageServer that starts without data first asks for
+the records from the start. FoundationDB copies the data of a shard in the
+same way (`fetchKeys` of `fdbserver/storageserver.actor.cpp`).
 
-1. The new StorageServer asks each peer for the start of a copy. A peer
-   with data answers with the version of the copy: the lower one of its
-   version and its Known Committed Version, so no recovery discards a
-   write of the copy.
-2. The new StorageServer reads the keys of the peer in pages of 1,000
-   keys at that version. The peer keeps its oldest version at or below
-   the version of the copy until the copy ends.
-3. The new StorageServer has the version of the copy as its version and
-   as its oldest version, and reads the log of the epoch of that version
-   from there. A read below that version is too old.
-4. If every peer that answers has no data, the new StorageServer reads
-   the log from the start, as at the start of a new cluster.
+1. The member answers a request below the start of its log with
+   `{removed, Floor}`. `Floor` is the LSN of the last removed record.
+2. The follower asks the member for the start of a copy, and removes its data.
+   The member answers with the version of the copy: the lower one of its
+   version and its Known Committed Version, so no recovery discards a write of
+   the copy.
+3. The follower reads the keys of the member in pages of 1,000 keys at that
+   version. The member keeps its oldest version at or below the version of the
+   copy, and the records above the version of the copy, until the copy ends.
+4. The follower has the version of the copy as its version and as its oldest
+   version, and reads the later records from a member. A read below that
+   version is too old.
 
-A StorageServer with the storage engine `ets` starts without data, because the
-engine keeps the data in memory. Without the copy, a new StorageServer reads
-every record from the LogServers of every epoch. A LogServer keeps its records
-in memory, so after the stops of several nodes a record of an earlier epoch
-can be on no LogServer. After a pop, the LogServers do not have the discarded
-records either. See [Pop](log-server.md#pop).
-
-**StorageServer that is behind.** A StorageServer that reads an epoch that has
-ended and applies no record in 10 intervals asks its peers. It asks after 1
-interval if no LogServer of that epoch can send a record: each of them does not
-run, has failed to answer the last request, or has sent its last record. If a
-peer has a copy above its version, the StorageServer removes its data and
-copies. At every tenth interval it also sends its requests to the LogServers
-again, because no peer can have a later copy.
-
-**Reads of the coordinated state.** The StorageServer reads the coordinated
-state at every tenth interval and after a failed request to a LogServer of its
-epoch. Before 2026-11-23 it waited for an ended epoch without an end when no
-LogServer of that epoch could answer that it was stopped.
-
-**Simulation.** In the simulation, a StorageServer that starts after a kill
-has the other StorageServers of the run as peers. In the suite of 2026-11-24,
-158 StorageServers finished a copy, without a violation.
-
-**Limitations.** A copy has every key of the peer, and the peer keeps the
-versions above the version of the copy for the time of the copy.
+**Limitations.** A copy has every key of the member, and the member keeps the
+versions and the records above the version of the copy for the time of the
+copy. The follower answers `{error, not_ready}` to a read during the copy.
 
 ## Known Committed Version
 
-The StorageServer keeps a Known Committed Version: a version at or below
-which no recovery discards a record. The oldest version of the MVCC
-window, the version of a copy for another StorageServer, and the stored
-version for the pop are at or below it. It rises in two ways:
+The StorageServer keeps a Known Committed Version: a version at or below which
+no recovery discards a record. The oldest version of the MVCC window, the
+version of a copy for another StorageServer and the removal of records from the
+log are at or below it.
 
-- A LogServer sends its Known Committed Version with its records. A
-  Proxy sends the Known Committed Version with the next record, so on a
-  cluster without commits this version stays below the last record.
-- When the StorageServer has the end version of an ended epoch as its
-  version, that version is its Known Committed Version. Every record at
-  or below the end version of an ended epoch is committed.
-
-The second rule is from 2026-11-24. Before it, a StorageServer on a
-cluster without commits offered a copy at a version of an earlier epoch.
-A new StorageServer then could not read the records after that version,
-because the LogServers of that epoch did not run, and it stayed behind
-until the next commits.
+A Proxy sends its Known Committed Version with each record, and a member sends
+its own with each answer to a follower. The Proxy sends the version of a commit
+with the next record, so on a cluster without commits this version stays below
+the last record. The first record of an epoch has the Recovery Version as the
+Known Committed Version, because every record at or below the end version of an
+ended epoch is committed.
 
 ## Several StorageServers
 
 Several StorageServers can run at the same time, on one Erlang node or on
 several. This is the replication of the whole key space.
 
-Each StorageServer has every key. Each one reads every record from the
-LogServers, and has its own version, its own oldest version, its own ETS
-tables and its own rollbacks. The StorageServers send no message to each
-other. A LogServer keeps one request for each StorageServer.
+Each StorageServer has every key. Each one receives every record, and has its
+own version, its own oldest version, its own log, its own ETS tables and its
+own rollbacks. A follower sends messages to one member. The other
+StorageServers send no message to each other.
 
 A read version is one version for the whole database. At a read version, each
 StorageServer returns the same result, or waits for the version, or answers
 that the read version is too old. The client chooses the StorageServer of a
 read. See [The client](client.md).
-
-A StorageServer on another Erlang node reads the process of each LogServer
-from the coordinated state. See [LogServer
-processes](log-server.md#logserver-processes).
 
 FoundationDB divides the key space into shards. Each shard has a team of
 StorageServers, and each mutation has the tags of the team of its key
@@ -192,9 +191,9 @@ Limitations:
   versions to the engine. An engine on a disk will need that division,
   and the interface will change for it.
 - A StorageServer does not read the data of an engine at its start.
-- The LogServers keep their records in memory with every engine, so an
-  engine on a disk alone does not keep the data of a cluster over the
-  stop of every node.
+- The log of a StorageServer is in memory with every engine, so an engine on a
+  disk alone does not keep the data of a cluster over the stop of every
+  node.
 
 ### The engine `ets`
 
@@ -218,8 +217,8 @@ rollback examines only the versions that it removes. A rise of the oldest
 version removes the replaced versions without a search for them.
 
 **Limit of the removal.** The removal of replaced versions has a limit for
-each answer of a LogServer: 1,000 changes, plus 2 for each change since the
-answer before, plus at most 99 for the rest of a row. Without the limit, the
+each push or answer with records: 1,000 changes, plus 2 for each change since the
+removal before, plus at most 99 for the rest of a row. Without the limit, the
 first record after a time without commits removes every version of the MVCC
 window in one step.
 
@@ -242,7 +241,8 @@ The coordinated state has the StorageServer of each node of the cluster.
 1. A StorageServer with the option `worker` registers with the worker of
    its node. The application sets the option for its StorageServer.
 2. The worker reports the StorageServer to the ClusterController with its
-   registration.
+   registration. The registration has the epoch for which the StorageServer has
+   caught up.
 3. The ClusterController records it in the coordinated state
    (`redwall_cstate:storage/4`), and gives the StorageServers of the
    coordinated state to every worker in the information about the
@@ -250,8 +250,8 @@ The coordinated state has the StorageServer of each node of the cluster.
 
 `redwall:open/0` reads from the StorageServers of that list, with the
 StorageServers of the node of the client first. A node without a StorageServer
-reads from the other nodes by message. A StorageServer with the option
-`worker` copies from the other StorageServers of that list.
+reads from the other nodes by message. The recovery selects the members of an
+epoch from the StorageServers of the workers.
 `redwall_status:status/1` reports on the StorageServers of that list.
 
 A StorageServer that has stopped stays in the list until a StorageServer of
@@ -336,8 +336,8 @@ request again. A discarded record can be the reason that a value did not
 differ. The planted bug `WatchNoRecheck` of the model shows a watch that never
 becomes ready without this read.
 
-**Removed data.** A StorageServer that removes its data, for a copy from a
-peer or after a reset of the database, answers `{error, not_ready}` to every
+**Removed data.** A StorageServer that removes its data, for a copy or
+after a reset of the database, answers `{error, not_ready}` to every
 request.
 
 **Cost.** A StorageServer without a watch performs one comparison of an

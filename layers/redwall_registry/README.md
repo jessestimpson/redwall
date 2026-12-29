@@ -294,9 +294,19 @@ the cluster has no epoch or is overloaded.
 `register_name/2` returns `no` while the worker of the node of the pid holds
 no session, for example in the first seconds after the start of the node.
 
-redwall keeps the database in memory. A cluster that loses the LogServers of
-two nodes loses every name, and the processes stay alive. [The limitations of
-redwall](../../docs/limitations.md) apply to redwall_registry.
+redwall keeps the database in memory. If the cluster loses every member of
+an epoch before the next recovery, redwall resets the database and the cluster loses every
+name. The reset ends every session, so `redwall_registry_lease` kills the
+registered processes. Every member has every record, so a cluster whose epoch has
+3 members keeps the names after the stop of 2 nodes. See [Copies of
+the log](../../docs/cluster.md#copies-of-the-data).
+
+If the cluster has no epoch for longer than `timeout_ms`, the leases end and
+`redwall_registry_lease` kills the registered processes, also when the database
+keeps its data.
+
+[The limitations of redwall](../../docs/limitations.md) apply to
+redwall_registry.
 
 The database of an earlier version of redwall_registry has two keys for each
 name. This version does not read those keys. Every node of a cluster must have
@@ -323,8 +333,7 @@ processes.
 The table `redwall_registry_sup` is public. A process of the node that writes
 to the table can break the registry of the node.
 
-The simulation kills one node only in a run, because of the limitation of the
-LogServers.
+The simulation kills one node only in a run.
 
 ## Requirements
 

@@ -13,8 +13,7 @@ documents state where redwall departs from the two sources.
 | Document | Contents |
 |---|---|
 | [architecture.md](architecture.md) | The roles of the paper and their modules, the process of an epoch, the coordinated state, and the departures from the paper |
-| [log-server.md](log-server.md) | The LogServer, the processes of the LogServers, and the pop |
-| [recovery.md](recovery.md) | The recovery, the versions of an epoch, and the reset after the loss of LogServers |
+| [recovery.md](recovery.md) | The recovery, the versions of an epoch, and the reset after the loss of the members |
 | [transactions.md](transactions.md) | The Proxy, the batches, the read versions and the Resolver |
 | [storage-server.md](storage-server.md) | The StorageServer, its store, the copy from another StorageServer, and select |
 | [client.md](client.md) | The client, the kinds of key and the idempotency ids |
@@ -31,7 +30,7 @@ documents state where redwall departs from the two sources.
 | Path | Contents |
 |---|---|
 | [src/redwall_cstate.erl](../src/redwall_cstate.erl) | The coordinated state: the rules of its values, and the client |
-| [src/redwall_log.erl](../src/redwall_log.erl) | The LogServer |
+| [src/redwall_storage_log.erl](../src/redwall_storage_log.erl) | The log of a StorageServer, and its duties as a member of an epoch |
 | [src/redwall_recovery.erl](../src/redwall_recovery.erl) | The recovery |
 | [src/redwall_sequencer.erl](../src/redwall_sequencer.erl) | The rules of the Sequencer for the versions, as functions |
 | [src/redwall_resolver.erl](../src/redwall_resolver.erl) | The conflict check of the Resolver, as functions on two ETS tables |
@@ -76,7 +75,6 @@ documents state where redwall departs from the two sources.
 | [src/redwall_app.erl](../src/redwall_app.erl), [src/redwall_sup.erl](../src/redwall_sup.erl) | The application and its supervisors. `redwall:start_cluster/2` adds a supervisor for a cluster, whose children are the processes of the backend, the worker and the StorageServer of the cluster on the node, if the configuration has the keys `coordinator`, `worker` and `storage` |
 | [test/redwall_cstate_tests.erl](../test/redwall_cstate_tests.erl) | Tests for `redwall_cstate` |
 | [test/redwall_cluster_controller_tests.erl](../test/redwall_cluster_controller_tests.erl) | Tests for `redwall_cluster_controller` and `redwall_worker` |
-| [test/redwall_log_tests.erl](../test/redwall_log_tests.erl) | Tests for `redwall_log` |
 | [test/redwall_recovery_tests.erl](../test/redwall_recovery_tests.erl) | Tests for `redwall_recovery` and `redwall_sequencer` |
 | [test/redwall_epoch_tests.erl](../test/redwall_epoch_tests.erl) | Tests for `redwall_epoch` |
 | [test/redwall_rate_tests.erl](../test/redwall_rate_tests.erl) | Tests for `redwall_rate` |

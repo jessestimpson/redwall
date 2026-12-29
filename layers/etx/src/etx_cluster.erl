@@ -21,13 +21,13 @@
 %%   process tries again every 100 ms until every coordinator has the
 %%   configuration, starts an election, and ends.</li>
 %% <li>The worker of this node (`redwall_worker'), with a candidate for
-%%   the ClusterController. The ClusterController starts the LogServers
-%%   and the process of each epoch on the workers.</li>
+%%   the ClusterController. The ClusterController starts the process of each
+%%   epoch on a worker, and selects the members of the epoch from the
+%%   StorageServers of the workers.</li>
 %% <li>The StorageServer of this node (`redwall_storage'). Each node has
 %%   every key in ETS tables in memory, so a read does not leave the
-%%   node. A StorageServer that starts without data copies the data from
-%%   the StorageServer of another node with a coordinator, if one of
-%%   them has data.</li>
+%%   node. A StorageServer that starts without data reads the records of a
+%%   member of the epoch, or copies the data of the member.</li>
 %% </ol>
 %%
 %% == Options of a cluster ==
@@ -58,41 +58,39 @@
 %%   for a cluster that starts as a new cluster. It is not allowed with
 %%   another backend, where the data is the data of every node.</li>
 %% <li>`reset_after_log_loss': whether the cluster starts again without
-%%   data after the loss of the LogServers of an epoch, for example after
+%%   data after the loss of the members of an epoch, for example after
 %%   the stop of every node (`redwall_recovery', "Reset"). Without the
 %%   option, redwall decides: it resets the database, because its
-%%   LogServers keep their records in memory. With `false', such a
+%%   StorageServers keep their data in memory. With `false', such a
 %%   cluster has no epoch, and a function of {@link etx} waits.</li>
-%% <li>`logs' and `replication': the number of LogServers of an epoch, and
-%%   the number of LogServers with each record. The defaults are 3 and
-%%   2. In a cluster of several nodes, each LogServer of an epoch is on a
-%%   node of its own, so an epoch has at most one LogServer for each node
-%%   that runs. An epoch starts when 2 nodes run. In a cluster of one
-%%   node, every LogServer is on that node.</li>
+%% <li>`members': the number of members of an epoch. The default is 3. A
+%%   member is a StorageServer that stores each record before the commit is
+%%   acknowledged. An epoch has at most one member for each node that
+%%   runs. An epoch starts when 2 nodes run.</li>
+%% <li>`widen_ms': the time in milliseconds from the start of a node that
+%%   allows more members until the start of an epoch with a member on that
+%%   node. The default of redwall is 1,000. With `infinity', the cluster
+%%   does not start an epoch for that purpose.</li>
 %% <li>`automatic_idempotency': each transaction has an idempotency id of
 %%   redwall, so a transaction whose commit has no answer is not applied
 %%   a second time. The default is `true'. With `false', a function of
 %%   {@link etx} that writes can be applied two times.</li>
-%% <li>`storage_copy': a StorageServer that starts without data copies
-%%   the data from the StorageServer of another node. The default is
-%%   `true'. With `false', it reads every record from the LogServers,
-%%   which is not possible after the stops of two different nodes.</li>
 %% <li>`storage': `false' starts no StorageServer on this node. The
 %%   functions of {@link etx} on this node then read from the
-%%   StorageServers of the other nodes by message.</li>
+%%   StorageServers of the other nodes by message. The node is not a member
+%%   of an epoch, and does not count for `min_workers'.</li>
 %% </ul>
 %%
 %% == Limitations ==
 %%
 %% <ul>
-%% <li>A LogServer and a StorageServer of redwall keep their data in
-%%   memory. The data of a table does not survive the stop of every node
-%%   of its cluster.</li>
+%% <li>A StorageServer of redwall keeps its data in memory. The data of a
+%%   table does not survive the stop of every node of its cluster.</li>
 %% <li>After the stop of every node, a cluster starts again without its
 %%   tables. The coordinators keep the coordinated state on disk, so the
 %%   nodes form the same cluster again, and the recovery resets the
-%%   database, because no LogServer of the last epoch runs. The same
-%%   happens when 2 LogServers of one epoch are lost while other nodes
+%%   database, because no member of the last epoch runs. The same
+%%   happens when every member of one epoch is lost while other nodes
 %%   run: the cluster continues without its tables.</li>
 %% <li>A coordinator of peace whose directory is lost while the other coordinators
 %%   run does not become a member of the cluster again.</li>
@@ -118,10 +116,9 @@
     dir => file:name_all(),
     fresh => boolean(),
     reset_after_log_loss => boolean(),
-    logs => pos_integer(),
-    replication => pos_integer(),
+    members => pos_integer(),
+    widen_ms => timeout(),
     automatic_idempotency => boolean(),
-    storage_copy => boolean(),
     storage => boolean()
 }.
 
@@ -179,10 +176,8 @@ options(Name, Options) ->
         min_workers => min_workers(Coordinators),
         dir => filename:join(filename:basedir(user_cache, "etx"), NodeDir),
         fresh => false,
-        logs => 3,
-        replication => 2,
+        members => 3,
         automatic_idempotency => true,
-        storage_copy => true,
         storage => true
     },
     maps:merge(Defaults, Options#{coordinators => Coordinators}).
@@ -263,8 +258,8 @@ delete_coordinator_dir(Dir) ->
     end.
 
 %% A cluster of several nodes starts an epoch only with the workers of 2
-%% nodes. With one worker, every LogServer of the epoch would be on one
-%% node, and the stop of that node would end the cluster.
+%% nodes. With one worker, the epoch would have one member, and the stop of its
+%% node would lose the data.
 min_workers({backend, _Module, _Arg}) ->
     2;
 min_workers(Coordinators) ->
@@ -288,7 +283,7 @@ former_children([Id | _Rest], Coordinators) ->
 %% The option `proxy' of the candidate has an option of the process of an
 %% epoch, for its recovery.
 worker_child(Name, Options = #{coordinators := Coordinators}) ->
-    Candidate = (maps:with([logs, replication, min_workers], Options))#{
+    Candidate = (maps:with([members, min_workers, widen_ms], Options))#{
         proxy => maps:with([reset_after_log_loss], Options)
     },
     WorkerOptions = #{
@@ -309,23 +304,9 @@ storage_children(Name, Options) ->
 
 %% The StorageServer registers with the worker of the node, so the
 %% ClusterController has it in the list of the StorageServers of the
-%% cluster. A StorageServer that starts without data copies the data
-%% from another StorageServer of that list, if one of them has data.
-%% `committed_at_epoch_end => false' and `follow_at_pev => false' plant
-%% defects of the StorageServer for the simulation. `poll_ms' is the interval at which
-%% the StorageServer asks for records. A high value is another planted
-%% defect.
-storage_options(Name, Options = #{coordinators := Coordinators}) ->
-    StorageOptions = maps:merge(
-        #{coordinators => Coordinators, worker => process_name(Name, worker)},
-        maps:with([committed_at_epoch_end, follow_at_pev, poll_ms], Options)
-    ),
-    case maps:get(storage_copy, Options) of
-        true ->
-            StorageOptions;
-        false ->
-            StorageOptions#{peers => []}
-    end.
+%% cluster.
+storage_options(Name, #{coordinators := Coordinators}) ->
+    #{coordinators => Coordinators, worker => process_name(Name, worker)}.
 
 %% The keys of etx are lists. See "Keys in redwall" in `etx'.
 open_database(Name, Options) ->

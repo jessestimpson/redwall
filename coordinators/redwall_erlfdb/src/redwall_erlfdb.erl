@@ -49,7 +49,7 @@
 %% <ul>
 %% <li>A value of FoundationDB has at most 100,000 bytes, so a proposal of a
 %%   larger coordinated state returns an error. The size grows with the
-%%   number of the StorageServers and of the LogServers.</li>
+%%   number of the StorageServers.</li>
 %% <li>Only trusted clients write the key. The module decodes the state with
 %%   `binary_to_term/1'.</li>
 %% <li>Nodes with two versions of redwall apply the values with two

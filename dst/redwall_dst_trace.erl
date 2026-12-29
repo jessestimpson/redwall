@@ -5,16 +5,16 @@
 %% TLC checks the model exhaustively, but that check covers only the model.
 %% The simulation checks the code, but only against invariants. Trace
 %% validation connects the model and the code: every change that the
-%% coordinated state, a LogServer, the process of an epoch or a
-%% StorageServer makes must be a step that the model allows in the state
-%% that the model has reached at that point.
+%% coordinated state, the process of an epoch or a StorageServer makes must
+%% be a step that the model allows in the state that the model has reached
+%% at that point.
 %%
 %% == Method ==
 %%
 %% With the config `trace => Table', the harness calls `record/3' after
 %% every step of the scheduler. `record/3' reads the published state of the
-%% coordinated state, of each LogServer, of the process of each epoch and
-%% of each StorageServer, and keeps the state when it differs from the
+%% coordinated state, of the process of each epoch and of each
+%% StorageServer, and keeps the state when it differs from the
 %% state before (`redwall_dst:check/1'). A process publishes its state at
 %% the end of a callback.
 %%
@@ -25,20 +25,23 @@
 %% | Change | Actions |
 %% |---|---|
 %% | The recovery count of the coordinated state rises to `n' | `LockCState(n)' |
-%% | The current log system of the coordinated state becomes the one of the epoch `n' | `LockLog(n, l)' for LogServers of the previous epoch that the epoch `n' stopped, then `Recruit(n)' and `WriteCState(n)' |
-%% | A LogServer has a new record whose previous LSN is the Recovery Version of its epoch | `RecoveryTxn(n, R)', then `Persist' |
-%% | A LogServer has another new record | `Persist(e, l, v)' |
+%% | The current log system of the coordinated state becomes the one of the epoch `n' | `WriteCState(n)' |
+%% | A StorageServer has been locked for the epoch `n' | `LockMember(n, s)' |
+%% | A StorageServer has joined the epoch `n' | `EndEpoch(n)' if the StorageServer is the first one, then `Join(n, s)' |
+%% | A member has a new record whose previous LSN is the Recovery Version of its epoch | `RecoveryTxn(n)' if the member is the first one, then `Persist' |
+%% | A member has another new record | `Persist(e, s, v)' |
 %% | The process of an epoch has an epoch for the first time | `Accept(e)' |
-%% | The last LSN of the process of an epoch rises | `Assign(e, R)' for each new LSN |
+%% | The last LSN of the process of an epoch rises | `Assign(e)' for each new LSN |
 %% | The Known Committed Version of the process of an epoch rises | `Ack(e, v)' for each assigned LSN up to the new value |
-%% | The process of an epoch has a new confirmation | `ReadStart(r, e)', then `ReadConfirm(r, l)' for each answer that the process counts later, then `ReadSeq(r)' |
+%% | The process of an epoch has a new confirmation | `ReadStart(r, e)', then `ReadConfirm(r, s)' for each answer that the process counts later, then `ReadSeq(r)' |
 %% | The process of an epoch has removed a confirmation | `ReadDone(r)' |
-%% | The version of a StorageServer rises | `SSApply(l, v)' for each record between the two versions, also for a record that a recovery copied |
-%% | The version of a StorageServer falls, or the StorageServer reads a later epoch | `SSFollow' |
+%% | A StorageServer knows a later epoch | `Follow(s, n)' |
+%% | The version of a follower rises | `Tail(s, m)' for each record between the two versions |
+%% | A follower has ended a copy | `Copy(s, m)' |
 %%
 %% Any other change is `Invalid', which the model never allows. Examples
-%% are a new record of a LogServer that no Sequencer assigned, and a new
-%% record of a LogServer after a Sequencer has stopped the LogServer.
+%% are a new record of a member that no Sequencer assigned, and a new
+%% record of a member after a Sequencer has locked the member.
 %%
 %% The last action of a change carries the state that the code has after
 %% the change. The trace spec (`formal/TraceRecovery.tla') requires the
@@ -47,37 +50,36 @@
 %% <ul>
 %% <li>the recovery count, the current epoch and the end version of each
 %%   ended epoch of the coordinated state;</li>
-%% <li>the Durable Version and the Known Committed Version of the
-%%   LogServer, and whether the LogServer has the body of each new
-%%   record;</li>
 %% <li>the last LSN, the read version and the Known Committed Version of
 %%   the process of an epoch;</li>
-%% <li>the Recovery Version and the previous epoch's end version of a
-%%   recovery;</li>
+%% <li>the Recovery Version of a recovery;</li>
 %% <li>the read version that the process of an epoch takes for a
 %%   confirmation, and the read version of its answer;</li>
-%% <li>the epoch and the version of a StorageServer, and for each write
-%%   of its store between the version before and the version after,
+%% <li>the epoch, the version and the Known Committed Version of a
+%%   StorageServer, and for each write of its store between the version before and the version after,
 %%   that the StorageServer of the model has applied the record of the
 %%   write and has not removed it.</li>
 %% </ul>
 %%
 %% TLC has one behaviour to find. Each action must be enabled at its
-%% position. For example, `Ack' requires that every LogServer of the epoch
-%% has persisted the LSN, `Persist' requires that the previous LSN of the
-%% record is the Durable Version of the LogServer, and `WriteCState'
-%% requires that the recovery count is the epoch of the Sequencer,
-%% `ReadDone' requires 2 `ReadConfirm' actions, and `SSApply' requires
-%% that the previous LSN of the record is the version of the
-%% StorageServer.
+%% position. For example, `Ack' requires that every member of the epoch has
+%% the LSN, `Persist' requires that the previous LSN of the record is the
+%% version of the member, `WriteCState' requires that the recovery count is
+%% the epoch of the Sequencer, and `ReadDone' requires a `ReadConfirm' action
+%% of every member.
 %%
 %% == StorageServers ==
 %%
-%% The model has one StorageServer. A run has 1 to 3, and more after a
-%% kill. The trace spec keeps the variables of each StorageServer, and a
-%% `Switch' element of the trace exchanges them. See
-%% `formal/TraceRecovery.tla'. The invariants `StorageSafe' and
-%% `StorageComplete' of the model are checked for each StorageServer.
+%% The model has a StorageServer for each StorageServer of the run. A
+%% StorageServer that starts during the run has no data in the model until its
+%% first action.
+%%
+%% A follower applies the answer of a member some time after the member sent it.
+%% The model has no such delay. The action `Tail' or `Copy' is therefore placed
+%% at the last state of the run in which a member of the epoch had the record
+%% and the Known Committed Version of the answer, or the version of the copy.
+%% The follower takes no other action between that state and the end of the
+%% change.
 %%
 %% == Epochs and LSNs ==
 %%
@@ -100,38 +102,31 @@
 %% <li>The values of the LSNs are not validated, only their order. The
 %%   limit on the versions in flight is not validated: the trace spec has
 %%   `LimitInFlight = FALSE'.</li>
-%% <li>A `LockLog' action is placed directly before `Recruit', and not at
-%%   the step in which the LogServer was stopped. The LogServers of the
-%%   action are a set of LogServers that the Sequencer stopped whose
-%%   Durable Versions and Known Committed Versions give the Recovery
-%%   Version and the previous epoch's end version of the code. The trace
-%%   does not show which answers the Sequencer had received.</li>
-%% <li>The model copies each kept record to every new LogServer. The
-%%   trace compares, for each new LogServer, which of these records the
-%%   LogServer has with a body. It does not compare the content of a
-%%   body.</li>
+%% <li>The model does not have the loss of the answer of a member to a lock. If
+%%   the version of the member is below the Recovery Version of the code, the
+%%   Sequencer has not received the answer, and the trace has no `LockMember'
+%%   action.</li>
+%% <li>The model does not have the loss of the answer to a join. If a
+%%   StorageServer joined an epoch before the write of the coordinated state
+%%   and is not a member, the `Join' action is placed after the write.</li>
+%% <li>The model has no bodies. The invariants `stored_by_members' and
+%%   `read_value' of `redwall_dst' check the bodies.</li>
 %% <li>The position of an `Ack' among the `Assign' actions of one step is
-%%   chosen from the Known Committed Version that the LogServers have
+%%   chosen from the Known Committed Version that the members have
 %%   after the records. See `step_epoch/4'.</li>
 %% <li>One confirmation of the process of an epoch is one request of the
 %%   model. The trace does not have the time at which a client sent its
 %%   request. The requests that share a confirmation arrived before its
 %%   start.</li>
-%% <li>The process of an epoch counts the answers of the LogServers to a
-%%   confirmation and does not keep their names. A `ReadConfirm' action is
-%%   placed at the start of the confirmation, for a LogServer that no
-%%   `LockLog' action had stopped at that point. The trace therefore does
-%%   not validate that the LogServer that answered was not stopped.</li>
-%% <li>The trace follows a StorageServer from its start without data. It
-%%   does not follow a StorageServer after a copy from a peer or after a
-%%   reset of the database. The model has neither.</li>
+%% <li>The process of an epoch counts the answers of the members to a
+%%   confirmation and does not keep their names. Each `ReadConfirm' action
+%%   is placed at the start of the confirmation, for a member that no
+%%   Sequencer had locked at that point.</li>
 %% <li>The trace compares the LSNs of the writes of a store with the
 %%   records that the StorageServer of the model has applied. It does not
 %%   compare keys and values. The model has none.</li>
-%% <li>The Resolver, the pop and the ClusterController are not in the
-%%   model.</li>
-%% <li>The runs have 3 LogServers for each epoch and a replication degree
-%%   of 2.</li>
+%% <li>The Resolver, the ClusterController and the removal of records from the
+%%   log are not in the model.</li>
 %% </ul>
 -module(redwall_dst_trace).
 
@@ -163,7 +158,6 @@ record(Table, Tab, CState) ->
 view(Tab, CState) ->
     #{
         cs => view_cstate(redwall_dst:cstate(CState)),
-        logs => maps:from_list([{Id, view_log(Log)} || {Id, Log} <- redwall_dst:logs(Tab)]),
         epochs => maps:from_list(
             lists:append([
                 view_epoch(Pid)
@@ -178,27 +172,44 @@ view(Tab, CState) ->
         )
     }.
 
-%% The state of a StorageServer. `rows' has the LSNs of the writes that
-%% the store of the StorageServer has. `copied' is `true' when the
-%% StorageServer has copied from a peer or has removed its data after a
-%% reset of the database.
+%% The state of a StorageServer. `rows' has the LSNs of the writes that the
+%% store of the StorageServer has, and `records' the previous LSN of each
+%% record of its log. `floor' is the last LSN that the log does not have. An epoch that the StorageServer does not have is 0.
 view_storage(Tab, Pid) ->
     case eta_observe:read(Pid) of
-        #{version := Version, oldest := Oldest, rollbacks := Rollbacks, copies := Copies, resets := Resets, engine := Engine, view := View, system := System} ->
-            Epoch =
-                case System of
-                    #{epoch := E} -> E;
-                    _ -> 0
-                end,
-            Rows = rows(Tab, Pid, {Version, Rollbacks, Oldest}, Engine, View),
-            [{Pid, #{epoch => Epoch, version => Version, copied => Copies + Resets > 0, rows => Rows}}];
+        State = #{version := Version, oldest := Oldest, rollbacks := Rollbacks, copy := Copy, copies := Copies, engine := Engine, view := View, log := Log, floor := Floor} ->
+            #{kcv := KCV, epoch := Epoch, joined := Joined, promised := Promised} = State,
+            [
+                {Pid, #{
+                    version => Version,
+                    kcv => KCV,
+                    epoch => epoch_or_0(Epoch),
+                    joined => epoch_or_0(Joined),
+                    promised => epoch_or_0(Promised),
+                    copying => Copy =/= undefined,
+                    copies => Copies,
+                    records => records(Log),
+                    floor => Floor,
+                    rows => rows(Tab, Pid, {Version, Rollbacks, Oldest, Copies}, Engine, View)
+                }}
+            ];
         _ ->
             []
     end.
 
+epoch_or_0(undefined) -> 0;
+epoch_or_0(Epoch) -> Epoch.
+
+records(Log) ->
+    try
+        #{LSN => Prev || {LSN, Prev, _Body, _Size} <- ets:tab2list(Log)}
+    catch
+        error:badarg -> #{}
+    end.
+
 %% The LSNs of the writes of a store, in their order. The table of the run
-%% keeps the result for the version, the number of rollbacks and the
-%% oldest version of the StorageServer, because a read of the store reads
+%% keeps the result for the version, the oldest version and the number of
+%% rollbacks and of copies of the StorageServer, because a read of the store reads
 %% every row.
 rows(Tab, Pid, Key, Engine, View) ->
     case ets:lookup(Tab, {trace_rows, Pid}) of
@@ -230,22 +241,15 @@ view_cstate(#{count := Count, current := Current, old := Old}) ->
                 #{epoch := Epoch} -> Epoch;
                 undefined -> 0
             end,
+        members =>
+            case Current of
+                #{members := Members} -> Members;
+                undefined -> []
+            end,
         ends => maps:from_list([{Epoch, End} || #{epoch := Epoch, end_version := End} <- Old])
     };
 view_cstate(_NoState) ->
-    #{count => 0, current => 0, ends => #{}}.
-
-view_log(#{dv := DV, kcv := KCV, stopped_by := Stopped, records := Tree}) ->
-    #{
-        dv => DV,
-        kcv => KCV,
-        stopped_by =>
-            case Stopped of
-                undefined -> 0;
-                _ -> Stopped
-            end,
-        records => #{LSN => {Prev, Body =/= empty} || {LSN, {Prev, Body}} <- gb_trees:to_list(Tree)}
-    }.
+    #{count => 0, current => 0, members => [], ends => #{}}.
 
 %% The state of the process of an epoch, after its recovery has ended.
 view_epoch(Pid) ->
@@ -276,9 +280,9 @@ states(Table) ->
 %% Derivation of the actions.
 %% ---------------------------------------------------------------------------
 
--define(LOGS, 3).
--define(K, 2).
--define(MIN_REPLIES, 2).
+%% The difference between the first LSN of an epoch and its Recovery Version in
+%% the code.
+-define(EPOCH_GAP, 100000000).
 
 %% Returns `{Constants, Actions}' for the states of a run, or `empty' for
 %% a run without a write of the coordinated state.
@@ -292,95 +296,118 @@ actions(States) ->
             empty;
         [First = #{cs := #{current := E1}} | Rest] ->
             All = [First | Rest],
+            Indexed = maps:from_list(lists:enumerate(All)),
+            Members = maps:from_list([{Epoch, Pids} || #{cs := #{current := Epoch, members := Pids}} <- All]),
+            #{E1 := FirstMembers} = Members,
             S0 = #{
                 %% The epoch of the code that is the epoch 1 of the model.
                 e1 => E1,
                 gap => gap(All, E1),
+                %% The kept states, the number of the state that `step/4'
+                %% handles, and the members of each epoch.
+                states => Indexed,
+                index => 1,
+                members => Members,
+                %% The previous LSN of each LSN.
+                prev => previous(All),
+                %% For each epoch: the epoch that the coordinated state had
+                %% when the recovery count became the epoch.
+                recovers => recovers(All),
+                %% The Recovery Version of each epoch that a StorageServer has
+                %% joined, and the state in which each epoch wrote the
+                %% coordinated state.
+                joined_at => joined_at(All),
+                written_at => written_at(Indexed),
+                %% The epochs with an `EndEpoch' action.
+                ended => #{},
                 %% The number of the model for each LSN of the code.
                 m => #{0 => 0},
                 %% The LSN of the recovery transaction of each epoch.
                 first => #{},
-                %% The Recovery Version of each epoch, as an LSN of the code.
+                %% The Recovery Version of each epoch that wrote the
+                %% coordinated state, as an LSN of the code.
                 rv => #{E1 => 0},
-                %% For each epoch: the LogServers of the previous epoch
-                %% that the epoch stopped, with the Durable Version and
-                %% the Known Committed Version of each.
-                locked => #{},
                 %% The LSNs that the process of each epoch has assigned.
                 assigned => #{},
                 %% The highest LSN of each epoch with an `Ack' action, and
                 %% the epochs with an `Accept' action.
                 acked => #{},
                 accepted => #{},
-                %% The Known Committed Version of the LogServers of each
-                %% epoch after each LSN. See `step_epoch/4'.
+                %% The Known Committed Version of the members of each epoch
+                %% after each LSN. See `step_epoch/4'.
                 kcv_after => kcv_after(All),
-                %% The Known Committed Version of the new LogServers of
-                %% each epoch: the previous epoch's end version.
-                pev => pev(All),
-                %% The LogServers of each epoch that a `LockLog' action
-                %% has stopped.
-                stopped => #{},
-                %% The records of each epoch that a LogServer has stored:
-                %% the previous LSN of each LSN, and the LogServers with
-                %% the body of each LSN.
-                recs => #{},
-                bodies => #{},
                 %% The number of the model for each confirmation of the
-                %% process of an epoch. For each number: the LogServers
-                %% of the epoch that no `LockLog' action had stopped at
-                %% the start, and the number of confirmations that the
-                %% Proxy has counted.
+                %% process of an epoch. For each number: the members of the
+                %% epoch that no Sequencer had locked at the start, and the
+                %% number of confirmations that the Proxy has counted.
                 rid => #{},
                 cands => #{},
                 filled => #{},
-                %% The number of the trace spec for each StorageServer,
-                %% the StorageServers that the trace does not follow, the
-                %% epoch and the version of each StorageServer, and the
-                %% StorageServer whose variables the model has.
-                sid => #{},
-                skipped => #{},
+                %% The number of the model for each StorageServer, and the
+                %% state of each StorageServer after its last change.
+                sid => maps:from_list([{Pid, I} || {I, Pid} <- lists:enumerate(FirstMembers)]),
                 ss => #{},
-                cur => 1,
-                %% For each epoch that has written the coordinated state:
-                %% the epoch that it ended, with the previous epoch's end
-                %% version and the Recovery Version. The new LogServers
-                %% whose copied records the trace has compared.
-                ended => #{},
-                copies => #{},
                 %% The confirmations that the process of an epoch started
                 %% in the change that `step_epoch/4' handles.
                 pending => none,
-                acts => []
+                %% The actions with their positions, and the number of actions.
+                acts => [],
+                count => 0
             },
-            Empty = #{cs => maps:get(cs, First), logs => #{}, epochs => #{}, storages => #{}},
-            S1 = step(Empty#{cs := (maps:get(cs, First))#{count := E1}}, First, S0),
+            Empty = #{cs => (maps:get(cs, First))#{count := E1}, epochs => #{}, storages => #{}},
+            S1 = step(Empty, First, S0),
             S2 = #{acts := Acts, m := M, e1 := E1, gap := Gap, rid := Rids, sid := Sids} = walk(First, Rest, S1),
-            Actions = confirmations(lists:reverse(Acts), S2),
+            Actions = confirmations([Action || {_Position, Action} <- lists:keysort(1, Acts)], S2),
             Epochs = lists:max([1 | [maps:get(e, A) || A <- Actions, is_map_key(e, A)]]),
             {
                 #{
                     max_epoch => Epochs + 1,
                     max_version => lists:max(maps:values(M)) + Gap + 1,
                     gap => Gap,
-                    k => ?K,
-                    min_replies => ?MIN_REPLIES,
                     reads => map_size(Rids),
-                    storages => max(1, map_size(Sids)),
-                    %% The StorageServers that the trace follows from
-                    %% their start, and the StorageServers that it does
-                    %% not follow or stops to follow.
-                    followed => map_size(Sids),
-                    skipped => map_size(maps:get(skipped, S2))
+                    stores => map_size(Sids),
+                    members => lists:seq(1, length(FirstMembers))
                 },
                 Actions
             }
     end.
 
+%% The previous LSN of each LSN, from the logs of the StorageServers and from
+%% the batches of the processes of the epochs. Two epochs have a common LSN only
+%% for a recovery transaction, and the previous LSNs are then equal.
+previous(States) ->
+    lists:foldl(
+        fun(#{storages := Storages, epochs := Epochs}, Acc0) ->
+            Acc1 = maps:fold(fun(_Pid, #{records := Records}, Acc) -> maps:merge(Acc, Records) end, Acc0, Storages),
+            maps:fold(fun(_Epoch, #{commits := Commits}, Acc) -> maps:merge(Acc, Commits) end, Acc1, Epochs)
+        end,
+        #{},
+        States
+    ).
+
+recovers(States) ->
+    lists:foldl(fun(#{cs := #{count := Count, current := Current}}, Acc) -> maps:merge(#{Count => Current}, Acc) end, #{}, States).
+
+joined_at(States) ->
+    lists:foldl(
+        fun(#{storages := Storages}, Acc) ->
+            maps:merge(#{Joined => Version || _Pid := #{joined := Joined, version := Version} <- Storages}, Acc)
+        end,
+        #{},
+        States
+    ).
+
+written_at(Indexed) ->
+    maps:fold(
+        fun(I, #{cs := #{current := Epoch}}, Acc) -> Acc#{Epoch => min(I, maps:get(Epoch, Acc, I))} end,
+        #{},
+        Indexed
+    ).
+
 walk(_Prev, [], S) ->
     S;
-walk(Prev, [Next | Rest], S) ->
-    walk(Next, Rest, step(Prev, Next, S)).
+walk(Prev, [Next | Rest], S = #{index := Index}) ->
+    walk(Next, Rest, step(Prev, Next, S#{index := Index + 1})).
 
 %% The changes between two kept states. One step of the scheduler changes
 %% the state of one process.
@@ -391,15 +418,9 @@ step(Prev, Next, S0) ->
         S1,
         maps:get(epochs, Next)
     ),
-    S3 = maps:fold(
-        fun(Id, View, S) -> step_log(Id, maps:get(Id, maps:get(logs, Prev), undefined), View, S) end,
-        S2,
-        maps:get(logs, Next)
-    ),
-    #{cs := #{ends := Ends}} = Next,
     lists:foldl(
-        fun({Pid, View}, S) -> step_storage(Pid, maps:get(Pid, maps:get(storages, Prev), undefined), View, Ends, S) end,
-        S3,
+        fun({Pid, View}, S) -> step_storage(Pid, maps:get(Pid, maps:get(storages, Prev), undefined), View, S) end,
+        S2,
         lists:sort(maps:to_list(maps:get(storages, Next)))
     ).
 
@@ -444,63 +465,37 @@ step_cstate(#{count := C0, current := U0, ends := Ends0}, CS = #{count := C1, cu
             end
     end.
 
-%% The write of the epoch `N': the `LockLog' actions, `Recruit' and
-%% `WriteCState'.
-write_cstate(N, #{ends := Ends}, S0 = #{locked := Locked, m := M, rv := RVs, pev := PEVs}) ->
+%% The write of the epoch `N'.
+write_cstate(N, #{ends := Ends}, S = #{m := M, rv := RVs}) ->
     %% The epoch that this write ended, and its end version.
     case [{O, End} || {O, End} <- maps:to_list(Ends), O < N, not lists:any(fun(Other) -> Other > O andalso Other < N end, maps:keys(Ends))] of
         [{Old, RV}] when is_map_key(RV, M) ->
-            PEV = maps:get(N, PEVs, unknown),
-            case replied(maps:get(N, Locked, #{}), Old, RV, PEV) of
-                none ->
-                    add(#{act => "Invalid", what => "no set of stopped LogServers gives the Recovery Version"}, S0);
-                Replied ->
-                    E = me(N, S0),
-                    S1 = lists:foldl(fun(L, S) -> add(#{act => "LockLog", e => E, l => L}, S) end, S0, Replied),
-                    Recruit = [{"rv", [E], maps:get(RV, M)}] ++ [{"pev", [E], maps:get(PEV, M)} || is_map_key(PEV, M)],
-                    S2 = add(#{act => "Recruit", e => E, chk => Recruit}, S1),
-                    S3 = add(#{act => "WriteCState", e => E, chk => [{"csCur", [], E}, {"csEnd", [me(Old, S0)], maps:get(RV, M)}]}, S2),
-                    Stopped = maps:get(stopped, S3),
-                    S3#{rv := RVs#{N => RV}, stopped := maps:merge(Stopped, #{{Old, L} => true || L <- Replied}), ended := (maps:get(ended, S3))#{N => {Old, PEV, RV}}}
-            end;
+            E = me(N, S),
+            Written = S#{rv := RVs#{N => RV}},
+            add(#{act => "WriteCState", e => E, chk => [{"csCur", [], E}, {"csEnd", [me(Old, S)], maps:get(RV, M)}]}, Written);
         _ ->
-            add(#{act => "Invalid", what => "end of the previous epoch"}, S0)
+            add(#{act => "Invalid", what => "end of the previous epoch"}, S)
     end.
-
-%% The largest set of the LogServers of the epoch `Old' that the Sequencer
-%% stopped whose Durable Versions have the minimum `RV' and whose Known
-%% Committed Versions have the maximum `PEV'. `none' without such a set of
-%% at least `?MIN_REPLIES' LogServers.
-replied(Locked, Old, RV, PEV) ->
-    Stopped = [{L, DV, KCV} || {{Epoch, L}, {DV, KCV}} <- maps:to_list(Locked), Epoch =:= Old],
-    Sets = [Set || Set <- subsets(Stopped), length(Set) >= ?MIN_REPLIES, lists:min([DV || {_, DV, _} <- Set]) =:= RV, PEV =:= unknown orelse lists:max([KCV || {_, _, KCV} <- Set]) =:= PEV],
-    case lists:sort(fun(A, B) -> length(A) >= length(B) end, Sets) of
-        [Set | _] -> lists:sort([L || {L, _, _} <- Set]);
-        [] -> none
-    end.
-
-subsets([]) -> [[]];
-subsets([X | Rest]) -> [[X | Set] || Set <- subsets(Rest)] ++ subsets(Rest).
 
 %% The process of an epoch.
 step_epoch(_Epoch, Same, Same, S) ->
     S;
-step_epoch(Epoch, undefined, View, S0 = #{first := Firsts, pev := PEVs}) ->
+step_epoch(Epoch, undefined, View, S0 = #{first := Firsts, rv := RVs}) ->
     %% The recovery has ended. The process starts with the recovery
-    %% transaction as its last LSN and with the previous epoch's end
-    %% version as its Known Committed Version. It can have assigned
+    %% transaction as its last LSN and with the Recovery Version as its
+    %% Known Committed Version. It can have assigned
     %% further LSNs in the same step.
     case Firsts of
         #{Epoch := First} ->
             S1 = accept(Epoch, S0),
-            Start = #{last => First, live => First, kcv => maps:get(Epoch, PEVs, 0), commits => #{}, reads => #{}, next_read => 1},
+            Start = #{last => First, live => First, kcv => maps:get(Epoch, RVs, 0), commits => #{}, reads => #{}, next_read => 1},
             S2 = S1#{assigned := maps:merge(#{Epoch => []}, maps:get(assigned, S1))},
             case View of
                 #{last := First} -> step_reads(Epoch, Start, View, check_epoch(Epoch, View, S2));
                 _ -> step_epoch(Epoch, Start, View, S2)
             end;
         _ ->
-            add(#{act => "Invalid", what => "an epoch accepts commits and no LogServer has its recovery transaction"}, S0)
+            add(#{act => "Invalid", what => "an epoch accepts commits and no member has its recovery transaction"}, S0)
     end;
 step_epoch(Epoch, Was = #{last := L0, kcv := K0}, View = #{last := L1, kcv := K1, commits := Commits}, S00 = #{assigned := Assigned, acked := Acked, kcv_after := After}) ->
     Had = maps:get(Epoch, Assigned, []),
@@ -517,11 +512,11 @@ step_epoch(Epoch, Was = #{last := L0, kcv := K0}, View = #{last := L1, kcv := K1
         _ ->
             %% The Known Committed Version that the record of an LSN
             %% carries is the Known Committed Version of the process at
-            %% the time of the `Assign'. The LogServers have it after the
+            %% the time of the `Assign'. The members have it after the
             %% record. An `Ack' of this change is before the `Assign' of
-            %% an LSN if the LogServers have a Known Committed Version at
+            %% an LSN if the members have a Known Committed Version at
             %% or above the acknowledged LSN after the next LSN for which
-            %% a LogServer was observed.
+            %% a member was observed.
             {Left, S1} = lists:foldl(
                 fun({Prev, V}, {Pending, S}) ->
                     Target = target(Epoch, V, After),
@@ -545,11 +540,11 @@ step_epoch(Epoch, Was = #{last := L0, kcv := K0}, View = #{last := L1, kcv := K1
 %% <li>A new confirmation gives `ReadStart' and `ReadSeq'. The process
 %%   takes its read version in the step in which it starts the
 %%   confirmation.</li>
-%% <li>The process counts the answers of the LogServers and does not keep
+%% <li>The process counts the answers of the members and does not keep
 %%   their names. Each counted answer gives one `ReadConfirm' action,
-%%   which is placed at the start of the confirmation, for a LogServer
-%%   that no `LockLog' action had stopped at that point. A LogServer that
-%%   is not stopped when it answers was not stopped at the start. See
+%%   which is placed at the start of the confirmation, for a member that
+%%   no Sequencer had locked at that point. A member that is not locked
+%%   when it answers was not locked at the start. See
 %%   `confirmations/2'.</li>
 %% <li>A confirmation that the process has removed gives `ReadDone'. The
 %%   process removes a confirmation only when it answers the clients.</li>
@@ -572,12 +567,13 @@ step_reads(Epoch, #{reads := Had, next_read := Next0}, #{reads := Reads, next_re
 read_start(Epoch, Id, _Now, S = #{rid := Rids}) when is_map_key({Epoch, Id}, Rids) ->
     %% `ack/3' has placed the start.
     S;
-read_start(Epoch, Id, Now, S0 = #{rid := Rids, cands := Cands, filled := Filled, stopped := Stopped}) ->
+read_start(Epoch, Id, Now, S0 = #{rid := Rids, cands := Cands, filled := Filled}) ->
     R = map_size(Rids) + 1,
-    Running = [L || L <- lists:seq(1, ?LOGS), not is_map_key({Epoch, L}, Stopped)],
+    Members = members(Epoch, S0),
+    Running = [store(Pid, S0) || Pid <- Members, #{joined := J, promised := P} <- [state_of(Pid, S0)], J =:= Epoch, P =:= Epoch],
     S1 = add(#{act => "ReadStart", q => R, e => me(Epoch, S0)}, S0#{rid := Rids#{{Epoch, Id} => R}, cands := Cands#{R => Running}, filled := Filled#{R => 0}}),
     %% The places of the `ReadConfirm' actions of this confirmation.
-    S2 = lists:foldl(fun(J, S) -> add(#{act => slot, q => R, j => J}, S) end, S1, lists:seq(1, ?K)),
+    S2 = lists:foldl(fun(J, S) -> add(#{act => slot, q => R, j => J}, S) end, S1, lists:seq(1, length(Members))),
     %% A confirmation that the process started and removed in one change
     %% is not in the state. The trace does not have its read version.
     #{m := M} = S2,
@@ -606,8 +602,8 @@ confirmations(Actions, #{filled := Filled, cands := Cands}) ->
             (#{act := slot, q := R, j := J}) ->
                 case {J =< maps:get(R, Filled), lists:sublist(maps:get(R, Cands), J, 1)} of
                     {false, _} -> false;
-                    {true, [L]} -> {true, #{act => "ReadConfirm", q => R, l => L, chk => []}};
-                    {true, []} -> {true, #{act => "Invalid", what => "more confirmations than LogServers that were not stopped at the start", chk => []}}
+                    {true, [Store]} -> {true, #{act => "ReadConfirm", q => R, s => Store, chk => []}};
+                    {true, []} -> {true, #{act => "Invalid", what => "more confirmations than members that were not locked at the start", chk => []}}
                 end;
             (_Action) ->
                 true
@@ -652,7 +648,7 @@ ack(Epoch, V, S0) ->
 assign(Epoch, Prev, V, S = #{m := M}) ->
     case M of
         #{Prev := Number} ->
-            add(#{act => "Assign", e => me(Epoch, S), r => replicas(V), chk => [{"last", [me(Epoch, S)], Number + 1}]}, S#{m := M#{V => Number + 1}});
+            add(#{act => "Assign", e => me(Epoch, S), chk => [{"last", [me(Epoch, S)], Number + 1}]}, S#{m := M#{V => Number + 1}});
         _ ->
             add(#{act => "Invalid", what => "the previous LSN of an assigned LSN is unknown"}, S)
     end.
@@ -662,82 +658,230 @@ check_epoch(Epoch, #{last := Last, live := Live, kcv := KCV}, S = #{m := M}) ->
     E = me(Epoch, S),
     case M of
         #{Last := ML, Live := MV, KCV := MK} ->
-            check([{"last", [E], ML}, {"live", [E], MV}, {"pkcv", [E], MK}], S);
+            check([{"last", [E], ML}, {"live", [E], MV}, {"pkcv", [E], MK}], now(S));
         _ ->
             add(#{act => "Invalid", what => "the process of an epoch has an unknown LSN"}, S)
     end.
 
-%% A LogServer.
-step_log(_Id, Same, Same, S) ->
+%% The change has an action to which `check/2' can add. The action `Check' of the
+%% trace spec changes no variable of the model.
+now(S = #{acts := [{{Index, 1, _Count}, _Action} | _], index := Index}) ->
     S;
-step_log({Epoch, _L}, _Prev, _View, S = #{e1 := E1}) when Epoch < E1 ->
+now(S) ->
+    add(#{act => "Check"}, S).
+
+%% A StorageServer. The actions are derived from the epochs and the version
+%% before and after the change, in this order:
+%%
+%% <ul>
+%% <li>A new joined epoch gives `Join'.</li>
+%% <li>A later known epoch gives `Follow', unless the change has the first
+%%   record of the epoch that the StorageServer has joined. `Persist' then
+%%   enters the epoch.</li>
+%% <li>A higher version gives `Persist' for a member, and `Tail' for a
+%%   follower.</li>
+%% <li>A new promised epoch that the StorageServer has not joined and does not
+%%   know gives `LockMember'.</li>
+%% </ul>
+%%
+%% The last action carries the epoch, the version and the Known Committed
+%% Version of the StorageServer, and a check that the model has applied the
+%% record of each new write of the store. After a rollback and after a copy the
+%% check has every write of the store at or below the version.
+step_storage(_Pid, Same, Same, S) ->
     S;
-step_log({Epoch, _L}, Prev0, #{dv := DV}, S = #{rv := RVs}) when not is_map_key(Epoch, RVs) ->
-    %% A LogServer of an epoch that has not written the coordinated state.
-    %% It must not store a record.
-    case Prev0 of
-        #{dv := DV0} when DV0 =/= DV -> add(#{act => "Invalid", what => "a LogServer of an epoch that has not written the coordinated state has a new record"}, S);
-        _ -> S
-    end;
-step_log(Id = {Epoch, L}, Prev0, #{dv := DV, kcv := KCV, stopped_by := Stopped, records := Records}, S0 = #{rv := RVs, locked := Locked}) ->
-    case RVs of
-        #{Epoch := RV} ->
-            %% A LogServer that the trace sees for the first time has the
-            %% Recovery Version as its Durable Version before its first
-            %% record.
-            #{dv := DV0, stopped_by := Stopped0} =
-                case Prev0 of
-                    undefined -> #{dv => RV, stopped_by => 0};
-                    _ -> Prev0
-                end,
-            New = lists:sort([{LSN, Prev, Body} || LSN := {Prev, Body} <- Records, LSN > DV0, LSN > RV]),
-            S1 =
-                case New =/= [] andalso Stopped0 =/= 0 of
-                    true -> add(#{act => "Invalid", what => "a stopped LogServer has a new record"}, S0);
-                    false -> lists:foldl(fun(Record, S) -> persist(Epoch, L, RV, Record, S) end, S0, New)
-                end,
-            #{m := M} = S1,
-            S2 =
-                case M of
-                    #{DV := MD, KCV := MK} -> copied(Id, Records, check([{"dv", [me(Epoch, S1), L], MD}, {"kcv", [me(Epoch, S1), L], MK}], S1));
-                    _ -> add(#{act => "Invalid", what => "a LogServer has an unknown LSN"}, S1)
-                end,
-            %% A Sequencer has stopped the LogServer. The `LockLog' action
-            %% follows at the write of that Sequencer.
-            case Stopped =/= Stopped0 of
-                true -> S2#{locked := Locked#{Stopped => (maps:get(Stopped, Locked, #{}))#{Id => {DV, KCV}}}};
-                false -> S2
-            end;
+%% A StorageServer removes its data at the start of a copy. The action `Copy'
+%% gives the end of the copy.
+step_storage(Pid, _Prev, #{copying := true}, S) ->
+    S#{{copying, Pid} => true};
+step_storage(Pid, Prev, View0 = #{copies := Copies}, S00) ->
+    S0 = #{sid := Sids} = failed_copy(Pid, Copies, S00),
+    Known = S0#{sid := maps:merge(#{Pid => map_size(Sids) + 1}, Sids)},
+    Was = state_of(Pid, Known),
+    View = normal(Pid, View0, Known),
+    Before = maps:get(count, Known),
+    S1 = complete_log(View, changes(Pid, Was, View, Known)),
+    S2 = #{m := M, ss := SS} = S1,
+    #{version := V0} = Was,
+    #{version := Version, epoch := Epoch, kcv := KCV, rows := Rows} = View,
+    S3 = S2#{ss := SS#{Pid => maps:with([version, epoch, joined, promised, kcv, copies], View)}},
+    case maps:get(count, S3) of
+        Before ->
+            S3;
         _ ->
-            add(#{act => "Invalid", what => "a LogServer of an epoch that has not written the coordinated state"}, S0)
+            Old =
+                case Prev of
+                    undefined -> [];
+                    #{rows := Had} -> Had
+                end,
+            %% The StorageServer publishes its state at the end of a
+            %% callback, and writes to its store during the callback. The
+            %% store can therefore have writes above the published
+            %% version. A write is checked when the version reaches it.
+            Copied = maps:get(copies, View) =/= maps:get(copies, Was),
+            Checked = [LSN || LSN <- Rows, LSN =< Version, Copied orelse Version < V0 orelse LSN > V0 orelse not lists:member(LSN, Old)],
+            Store = store(Pid, S3),
+            case {M, [LSN || LSN <- Checked, not is_map_key(LSN, M)]} of
+                {#{Version := Number, KCV := Committed}, []} ->
+                    State = [{"ep", [Store], me(Epoch, S3)}, {"ver", [Store], Number}, {"kcv", [Store], Committed}],
+                    check(State ++ [{"has", [Store, maps:get(LSN, M)], true} || LSN <- Checked], S3);
+                _ ->
+                    add(#{act => "Invalid", what => "a StorageServer has a version or a write of an unknown LSN"}, S3)
+            end
     end.
 
-%% The records that the recovery copied to a new LogServer. The model
-%% copies each record of the previous epoch above the previous epoch's
-%% end version, up to the Recovery Version, whose body a LogServer that
-%% answered the recovery has. The new LogServer of the code must have the
-%% body of the same records. The check is made once for each LogServer,
-%% when the trace has the first state of the LogServer after the write of
-%% the coordinated state.
-copied(Id, _Records, S = #{copies := Copies}) when is_map_key(Id, Copies) ->
-    S;
-copied(Id = {Epoch, L}, Records, S = #{copies := Copies, ended := Ended, recs := Recs, m := M}) ->
-    Checks =
-        case Ended of
-            #{Epoch := {Old, PEV, RV}} when is_integer(PEV) ->
-                [
-                    {"data", [me(Epoch, S), L, maps:get(LSN, M)], case Records of #{LSN := {_Prev, Body}} -> Body; _ -> false end}
-                 || LSN <- lists:sort(maps:keys(maps:get(Old, Recs, #{}))), LSN > PEV, LSN =< RV, is_map_key(LSN, M)
-                ];
-            _ ->
-                []
-        end,
-    check(Checks, S#{copies := Copies#{Id => true}}).
+%% The version of a StorageServer gives the actions `Persist' and `Tail' for
+%% each record up to that version. The log must have these records. The previous
+%% LSN of each record is therefore in the log, or at or below its floor.
+complete_log(#{records := Records, floor := Floor}, S) ->
+    case [LSN || LSN := Prev <- Records, Prev > Floor, not is_map_key(Prev, Records)] of
+        [] -> S;
+        _ -> add(#{act => "Invalid", what => "the log of a StorageServer does not have the previous record of a record"}, S)
+    end.
 
-persist(Epoch, L, RV, {LSN, Prev, Body}, S0 = #{m := M0, first := Firsts, gap := Gap}) ->
+%% A StorageServer has no data after a copy that failed. The model has another
+%% StorageServer for it, which has taken no action.
+failed_copy(Pid, Copies, S0 = #{sid := Sids, ss := SS}) ->
+    case maps:take({copying, Pid}, S0) of
+        {true, S} ->
+            case state_of(Pid, S0) of
+                #{copies := Copies, joined := Joined} ->
+                    Number = map_size(Sids) + 1,
+                    Empty = (state_of(none, S0))#{joined := Joined, copies := Copies},
+                    S#{sid := (maps:put({replaced, Number}, maps:get(Pid, Sids), Sids))#{Pid := Number}, ss := SS#{Pid => Empty}};
+                _ ->
+                    S
+            end;
+        error ->
+            S0
+    end.
+
+%% The state of a StorageServer after its last change. A StorageServer without
+%% a change has no data, and has joined the first epoch if it is a member of
+%% that epoch.
+state_of(Pid, S = #{ss := SS, e1 := E1}) ->
+    case SS of
+        #{Pid := State} ->
+            State;
+        _ ->
+            Joined =
+                case lists:member(Pid, members(E1, S)) of
+                    true -> E1;
+                    false -> 0
+                end,
+            #{version => 0, epoch => E1, joined => Joined, promised => E1, kcv => 0, copies => 0}
+    end.
+
+%% The model has no epoch before the first one. A StorageServer that has joined
+%% the first epoch and is not one of its members is a follower in the model.
+normal(Pid, View = #{epoch := Epoch, joined := Joined, promised := Promised}, S = #{e1 := E1}) ->
+    IsMember = Joined > E1 orelse (Joined =:= E1 andalso lists:member(Pid, members(E1, S))),
+    View#{
+        epoch := max(E1, Epoch),
+        promised := max(E1, Promised),
+        joined :=
+            case IsMember of
+                true -> Joined;
+                false -> 0
+            end
+    }.
+
+%% The change can contain the end of a copy and a join. The Known Committed
+%% Version after the change is then the version of the copy.
+changes(Pid, Was = #{copies := C0}, View = #{copies := C1, kcv := KCV, epoch := Epoch}, S) when C1 =/= C0 ->
+    Copied = Was#{copies := C1, version := KCV, kcv := KCV, epoch := Epoch},
+    changes(Pid, Copied, View, copy(Pid, Was, Copied, S));
+changes(Pid, Was = #{joined := J0, version := V0}, View = #{joined := J1}, S0 = #{e1 := E1, joined_at := JoinedAt}) ->
+    {V, S1} =
+        case J1 =/= J0 andalso J1 > E1 of
+            true -> {maps:get(J1, JoinedAt), join(Pid, J1, S0)};
+            false -> {V0, S0}
+        end,
+    locked(Pid, Was, View, records(Pid, Was, View, V, S1)).
+
+%% The change of the known epoch and of the version, from the version `V'.
+records(Pid, #{epoch := K, kcv := KCV0}, #{epoch := K, joined := J, version := V1, kcv := KCV1}, V, S) ->
+    if
+        V1 =:= V -> S;
+        V1 < V -> add(#{act => "Invalid", what => "a StorageServer has a lower version in its epoch"}, S);
+        J =:= K -> persists(Pid, K, V, V1, S);
+        true -> tails(Pid, K, {V, KCV0}, {V1, KCV1}, S)
+    end;
+records(Pid, #{epoch := K0}, #{epoch := K1, joined := K1, version := V1}, V, S) when K1 > K0, V1 > V ->
+    persists(Pid, K1, V, V1, S);
+records(Pid, Was = #{epoch := K0}, View = #{epoch := K1}, V, S0 = #{states := States, index := Index}) when K1 > K0 ->
+    #{Index := #{cs := #{ends := Ends}}} = States,
+    case Ends of
+        #{K0 := End} ->
+            Entered = min(V, End),
+            S1 = act(Pid, #{act => "Follow", s => store(Pid, S0), e => me(K1, S0)}, S0),
+            records(Pid, Was#{epoch := K1}, View, Entered, S1);
+        _ ->
+            add(#{act => "Invalid", what => "a StorageServer leaves an epoch that has not ended"}, S0)
+    end;
+records(_Pid, _Was, _View, _V, S) ->
+    add(#{act => "Invalid", what => "a StorageServer knows an earlier epoch"}, S).
+
+%% The StorageServer has joined the epoch `N'. The first StorageServer that
+%% joins an epoch gives the `EndEpoch' action. If the StorageServer is not a
+%% member of the epoch, the action follows the write of the coordinated state.
+join(Pid, N, S0 = #{ended := Ended, joined_at := JoinedAt, written_at := WrittenAt, index := Index}) ->
+    #{N := RV} = JoinedAt,
+    E = me(N, S0),
+    S1 =
+        case {Ended, S0} of
+            {#{N := true}, _} -> S0;
+            {_, #{m := #{RV := Number}}} -> add(#{act => "EndEpoch", e => E, chk => [{"rv", [E], Number}]}, S0#{ended := Ended#{N => true}});
+            _ -> add(#{act => "Invalid", what => "the Recovery Version of an epoch is unknown"}, S0)
+        end,
+    Action = #{act => "Join", s => store(Pid, S1), e => E},
+    case WrittenAt of
+        #{N := Written} when Written > Index ->
+            case lists:member(Pid, members(N, S1)) of
+                true -> act(Pid, Action, S1);
+                false -> add_at(Written, Action, S1)
+            end;
+        _ ->
+            act(Pid, Action, S1)
+    end.
+
+%% A Sequencer has locked the StorageServer for the epoch `N'. The Sequencer has
+%% not received the answer if the version is below the Recovery Version, or if
+%% the epoch has an `EndEpoch' action.
+%%
+%% The StorageServer can handle the locks of several epochs in one step of the
+%% scheduler. The state then has the last epoch only. An earlier epoch gives an
+%% action if a StorageServer has joined it.
+locked(Pid, #{promised := P0}, View = #{promised := N}, S = #{joined_at := JoinedAt}) when N > P0 ->
+    Epochs = [E || E <- lists:seq(P0 + 1, N - 1), is_map_key(E, JoinedAt)] ++ [N],
+    lists:foldl(fun(E, Acc) -> lock_member(Pid, E, View, Acc) end, S, Epochs);
+locked(_Pid, _Was, _View, S) ->
+    S.
+
+lock_member(_Pid, N, #{joined := J, epoch := K}, S) when N =:= J; N =:= K ->
+    S;
+lock_member(Pid, N, #{version := Version}, S) ->
+    #{ended := Ended, joined_at := JoinedAt, recovers := Recovers, index := Index, count := Count} = S,
+    IsMember = lists:member(Pid, members(maps:get(N, Recovers, 0), S)),
+    case IsMember andalso not is_map_key(N, Ended) andalso Version >= maps:get(N, JoinedAt, 0) of
+        true ->
+            First = maps:get({lock, Pid, Index}, S, Count),
+            act(Pid, #{act => "LockMember", s => store(Pid, S), e => me(N, S)}, S#{{lock, Pid, Index} => First});
+        false ->
+            S
+    end.
+
+persists(Pid, Epoch, V, V1, S0 = #{prev := Previous}) ->
+    case chain(V1, V, Previous, []) of
+        invalid -> add(#{act => "Invalid", what => "a member has a version without a chain of records"}, S0);
+        Chain -> lists:foldl(fun(Record, S) -> persist(Epoch, Pid, Record, S) end, S0, Chain)
+    end.
+
+persist(Epoch, Pid, {Prev, LSN}, S0 = #{m := M0, first := Firsts, gap := Gap, rv := RVs}) ->
     E = me(Epoch, S0),
+    RV = maps:get(Epoch, RVs, none),
     %% The recovery transaction is the record whose previous LSN is the
-    %% Recovery Version. The first LogServer that has it gives the
+    %% Recovery Version. The first member that has it gives the
     %% `RecoveryTxn' action.
     S1 =
         case Prev =:= RV andalso not is_map_key(Epoch, Firsts) of
@@ -749,7 +893,7 @@ persist(Epoch, L, RV, {LSN, Prev, Body}, S0 = #{m := M0, first := Firsts, gap :=
                                 0 -> 1;
                                 _ -> Before + Gap
                             end,
-                        add(#{act => "RecoveryTxn", e => E, r => replicas(LSN), chk => [{"first", [E], Number}]}, S0#{m := M0#{LSN => Number}, first := Firsts#{Epoch => LSN}});
+                        add(#{act => "RecoveryTxn", e => E, chk => [{"first", [E], Number}]}, S0#{m := M0#{LSN => Number}, first := Firsts#{Epoch => LSN}});
                     _ ->
                         add(#{act => "Invalid", what => "the Recovery Version of a recovery transaction is unknown"}, S0)
                 end;
@@ -758,22 +902,18 @@ persist(Epoch, L, RV, {LSN, Prev, Body}, S0 = #{m := M0, first := Firsts, gap :=
         end,
     S2 = unseen_assign(Epoch, Prev, LSN, S1),
     case S2 of
-        #{m := #{LSN := V}, recs := Recs, bodies := Bodies} ->
-            Has = [L || Body] ++ maps:get({Epoch, LSN}, Bodies, []),
-            S3 = S2#{recs := Recs#{Epoch => (maps:get(Epoch, Recs, #{}))#{LSN => Prev}}, bodies := Bodies#{{Epoch, LSN} => lists:usort(Has)}},
-            add(#{act => "Persist", e => E, l => L, v => V, chk => [{"data", [E, L, V], Body}]}, S3);
-        _ ->
-            add(#{act => "Invalid", what => "a LogServer has a record that no Sequencer assigned"}, S2)
+        #{m := #{LSN := V}} -> act(Pid, #{act => "Persist", e => E, s => store(Pid, S2), v => V}, S2);
+        _ -> add(#{act => "Invalid", what => "a member has a record that no Sequencer assigned"}, S2)
     end.
 
-%% A LogServer has a record whose `Assign' the trace has not seen. The
+%% A member has a record whose `Assign' the trace has not seen. The
 %% process of an epoch can assign an LSN and stop before the harness reads
 %% its state: the harness kills a node between two steps, and the process
 %% stops itself after an error. If the previous LSN of the record is the
 %% last LSN of the epoch in the trace, the record gives the `Assign'
 %% action. The actions that the process took before it in the same step
 %% are added: `Accept', and the `Ack' of each LSN at or below the Known
-%% Committed Version that the LogServers have after the record. The model
+%% Committed Version that the members have after the record. The model
 %% checks each of them.
 unseen_assign(_Epoch, _Prev, LSN, S = #{m := M}) when is_map_key(LSN, M) ->
     S;
@@ -796,207 +936,153 @@ unseen_assign(Epoch, Prev, LSN, S0 = #{m := M, first := Firsts, assigned := Assi
             S0
     end.
 
-%% A StorageServer. The trace follows a StorageServer from its start. The
-%% model has one StorageServer, which starts without data in the epoch 1.
-%% The trace does not follow a StorageServer after it has copied from a
-%% peer or has removed its data after a reset of the database.
-%%
-%% The actions are derived from the epoch and the version before and after
-%% the change:
-%%
-%% <ul>
-%% <li>A higher version in the same epoch gives `SSApply' for each record
-%%   of the chain of the epoch between the two versions, with a LogServer
-%%   of the epoch that has the body.</li>
-%% <li>A lower version gives `SSFollow': the rollback.</li>
-%% <li>A later epoch gives, for each epoch between: `SSApply' up to the
-%%   end version of the epoch or up to the version after the change, or
-%%   `SSFollow' down to the end version, and then `SSFollow' to the next
-%%   epoch. The model allows the last action only at or above the previous
-%%   epoch's end version of the next epoch.</li>
-%% </ul>
-%%
-%% The last action carries the epoch and the version of the StorageServer,
-%% and a check that the model has applied the record of each write of the
-%% store between the two versions. After a rollback the check has every
-%% write of the store at or below the version.
-step_storage(_Pid, Same, Same, _Ends, S) ->
-    S;
-step_storage(Pid, Prev, View = #{copied := Copied}, Ends, S0 = #{sid := Sids, skipped := Skipped, ss := SS, e1 := E1}) ->
-    case {Skipped, Sids} of
-        {#{Pid := true}, _} -> S0;
-        _ when Copied -> S0#{skipped := Skipped#{Pid => true}};
-        {_, #{Pid := _}} -> storage_path(Pid, Prev, View, Ends, S0);
-        _ -> storage_path(Pid, Prev, View, Ends, S0#{sid := Sids#{Pid => map_size(Sids) + 1}, ss := SS#{Pid => {E1, 0}}})
+%% A follower has applied the records of an answer of a member of the epoch.
+tails(Pid, Epoch, {V, KCV0}, {V1, KCV1}, S0 = #{prev := Previous}) ->
+    HadRecords = fun(#{version := Version, kcv := KCV}) -> Version >= V1 andalso max(KCV0, KCV) =:= KCV1 end,
+    case {chain(V1, V, Previous, []), answered_at(Pid, Epoch, HadRecords, S0)} of
+        {invalid, _} ->
+            add(#{act => "Invalid", what => "a follower has a version without a chain of records"}, S0);
+        {_, none} ->
+            add(#{act => "Invalid", what => "a follower has records that no member had"}, S0);
+        {Chain, {Index, Member}} ->
+            Action = #{act => "Tail", s => store(Pid, S0), q => store(Member, S0)},
+            lists:foldl(fun(_Record, S) -> add_tail(Index, Member, Action, S) end, S0, Chain)
     end.
 
-storage_path(Pid, Prev, #{epoch := Epoch, version := Version, rows := Rows}, Ends, S0 = #{ss := SS, sid := Sids}) ->
-    {E0, V0} = maps:get(Pid, SS),
-    %% A StorageServer that has not read the coordinated state has no
-    %% epoch.
-    Target =
-        case Epoch of
-            0 -> E0;
-            _ -> Epoch
-        end,
-    Count = length(maps:get(acts, S0)),
-    S1 = path(maps:get(Pid, Sids), E0, V0, Target, Version, Ends, S0),
-    S2 = S1#{ss := SS#{Pid => {Target, Version}}},
-    case length(maps:get(acts, S2)) of
-        Count ->
-            S2;
+%% A follower has ended a copy of the data of a member of the epoch.
+copy(Pid, #{epoch := Epoch}, #{version := Version, epoch := Copied}, S) ->
+    Offered = fun(#{version := V, kcv := KCV, epoch := K, copying := C}) -> not C andalso min(V, KCV) =:= Version andalso K =:= Copied end,
+    case state_at(Pid, Epoch, Offered, S) of
+        none -> add(#{act => "Invalid", what => "a follower has a copy that no member offered"}, S);
+        {Index, Member} -> add_at(Index, #{act => "Copy", s => store(Pid, S), q => store(Member, S)}, S)
+    end.
+
+%% The last state before the change in which a member of the epoch that
+%% no Sequencer had locked had a state with `Fun(State)', and that member. The
+%% state is not before the last action of the follower.
+%%
+%% A member can store a record, answer the follower and handle a lock in one
+%% step of the scheduler. The state after the step has the record and the lock.
+answered_at(Pid, Epoch, Fun, S) ->
+    Serves = fun(View = #{joined := J, promised := P}) -> J =:= Epoch andalso P =:= Epoch andalso Fun(View) end,
+    case state_at(Pid, Epoch, Serves, S) of
+        none ->
+            Locked = fun(View = #{joined := J, promised := P}) -> J =:= Epoch andalso P > Epoch andalso Fun(View) end,
+            locked_with_record(state_at(Pid, Epoch, Locked, S), Epoch, S);
+        Found ->
+            Found
+    end.
+
+%% The step in which the member stored its last record and handled a lock.
+locked_with_record(none, _Epoch, _S) ->
+    none;
+locked_with_record({Index, Member}, Epoch, S = #{states := States}) ->
+    #{Index := #{storages := #{Member := #{version := Version}}}} = States,
+    case States of
+        #{(Index - 1) := #{storages := #{Member := Before0}}} ->
+            case normal(Member, Before0, S) of
+                #{promised := Epoch, version := Before} when Before < Version -> {Index, Member};
+                #{version := Version, promised := P} when P > Epoch -> locked_with_record({Index - 1, Member}, Epoch, S);
+                _ -> none
+            end;
         _ ->
-            Old =
-                case Prev of
-                    undefined -> [];
-                    #{rows := Had} -> Had
-                end,
-            %% The StorageServer publishes its state at the end of a
-            %% callback, and writes to its store during the callback. The
-            %% store can therefore have writes above the published
-            %% version. A write is checked when the version reaches it.
-            Checked = [LSN || LSN <- Rows, LSN =< Version, Version < V0 orelse LSN > V0 orelse not lists:member(LSN, Old)],
-            #{m := M} = S2,
-            case {M, [LSN || LSN <- Checked, not is_map_key(LSN, M)]} of
-                {#{Version := Number}, []} ->
-                    check([{"ssEpoch", [], me(Target, S2)}, {"ssVersion", [], Number}] ++ [{"ssHas", [maps:get(LSN, M)], true} || LSN <- Checked], S2);
-                _ ->
-                    add(#{act => "Invalid", what => "a StorageServer has a version or a write of an unknown LSN"}, S2)
+            none
+    end.
+
+%% The last state before the change in which a member of the epoch had a
+%% state with `Fun(State)', and that member.
+state_at(Pid, Epoch, Fun, S = #{index := Index, states := States}) ->
+    First = maps:get({last, Pid}, S, 1),
+    Members = members(Epoch, S),
+    Search = fun
+        Search(I) when I < First ->
+            none;
+        Search(I) ->
+            #{I := #{storages := Storages}} = States,
+            Found = [
+                Member
+             || Member <- Members,
+                #{Member := View0} <- [Storages],
+                Fun(normal(Member, View0, S))
+            ],
+            case Found of
+                [Member | _] -> {I, Member};
+                [] -> Search(I - 1)
             end
-    end.
+    end,
+    Search(Index - 1).
 
-%% The actions from the version `V' of the epoch `E' to the version `Vt'
-%% of the epoch `Et'.
-path(_Id, E, V, E, V, _Ends, S) ->
-    S;
-path(Id, E, V, E, Vt, _Ends, S) when Vt > V ->
-    applies(Id, E, V, Vt, S);
-path(Id, E, _V, E, _Vt, _Ends, S) ->
-    storage(Id, #{act => "SSFollow"}, S);
-path(Id, E, V, Et, Vt, Ends, S0 = #{rv := RVs}) when E < Et ->
-    %% The epochs that have written the coordinated state after `E'.
-    case {Ends, [N || N <- maps:keys(RVs), N > E]} of
-        {#{E := End}, Later = [_ | _]} ->
-            %% The records up to `Vt' at the most: the StorageServer can
-            %% leave the epoch below its end version.
-            UpTo = min(End, max(V, Vt)),
-            S1 =
-                if
-                    V < UpTo -> applies(Id, E, V, UpTo, S0);
-                    V > End -> storage(Id, #{act => "SSFollow"}, S0);
-                    true -> S0
-                end,
-            path(Id, lists:min(Later), UpTo, Et, Vt, Ends, storage(Id, #{act => "SSFollow"}, S1));
-        _ ->
-            add(#{act => "Invalid", what => "a StorageServer leaves an epoch that has not ended"}, S0)
-    end;
-path(_Id, _E, _V, _Et, _Vt, _Ends, S) ->
-    add(#{act => "Invalid", what => "a StorageServer reads an earlier epoch"}, S).
+members(Epoch, #{members := Members}) ->
+    maps:get(Epoch, Members, []).
 
-applies(Id, Epoch, V, Vt, S0) ->
-    case chain(Vt, V, records_of(Epoch, S0), []) of
-        invalid ->
-            add(#{act => "Invalid", what => "a StorageServer has a version without a chain of records of its epoch"}, S0);
-        Chain ->
-            lists:foldl(
-                fun({_Prev, LSN}, S = #{m := M, bodies := Bodies}) ->
-                    case {M, with_body(Epoch, LSN, Bodies, S)} of
-                        {#{LSN := Number}, [L | _]} -> storage(Id, #{act => "SSApply", l => L, v => Number}, S);
-                        _ -> add(#{act => "Invalid", what => "a StorageServer applied a record whose body no LogServer has"}, S)
-                    end
-                end,
-                S0,
-                Chain
-            )
-    end.
-
-%% The previous LSN of each record of the LogServers of an epoch: the
-%% records that the epoch assigned, and the records of the epochs before it
-%% that a recovery can have copied.
-records_of(Epoch, S = #{recs := Recs, ended := Ended}) ->
-    Own = maps:get(Epoch, Recs, #{}),
-    case Ended of
-        #{Epoch := {Old, _PEV, RV}} ->
-            maps:merge(#{LSN => Prev || LSN := Prev <- records_of(Old, S), LSN =< RV}, Own);
-        _ ->
-            Own
-    end.
-
-%% The LogServers of an epoch with the body of an LSN. A recovery copies a
-%% record to every LogServer of its epoch. The model does not allow the
-%% action if the recovery did not copy the record.
-with_body(Epoch, LSN, Bodies, #{rv := RVs}) ->
-    case maps:get(Epoch, RVs, 0) of
-        RV when LSN =< RV -> [1];
-        _ -> maps:get({Epoch, LSN}, Bodies, [])
-    end.
-
-%% Adds an action of the StorageServer `Id'. The model has the variables
-%% of one StorageServer. A `Switch' step of the trace spec exchanges them.
-storage(Id, Action, S = #{cur := Id}) ->
-    add(Action, S);
-storage(Id, Action, S) ->
-    add(Action, add(#{act => "Switch", q => Id}, S#{cur := Id})).
-
-%% The indexes of the LogServers that receive the body of an LSN. See
-%% `redwall_log:replicas/3'.
-replicas(LSN) ->
-    lists:sort(redwall_log:replicas(lists:seq(1, ?LOGS), ?K, LSN)).
+%% The number of the model for a StorageServer.
+store(Pid, #{sid := Sids}) ->
+    maps:get(Pid, Sids).
 
 %% The epoch of the model for an epoch of the code.
 me(Epoch, #{e1 := E1}) ->
     Epoch - E1 + 1.
 
-add(Action, S = #{acts := Acts}) ->
-    S#{acts := [maps:merge(#{chk => []}, Action) | Acts]}.
+%% Adds an action of the change to the state that `step/3' handles.
+add(Action, S = #{acts := Acts, count := Count, index := Index}) ->
+    S#{acts := [{{Index, 1, Count}, maps:merge(#{chk => []}, Action)} | Acts], count := Count + 1}.
+
+%% Adds an action of a StorageServer.
+act(Pid, Action, S = #{index := Index}) ->
+    add(Action, S#{{last, Pid} => Index}).
+
+%% Adds an action after the actions of the state `Index', which can be an
+%% earlier or a later state.
+add_at(Index, Action, S = #{acts := Acts, count := Count}) ->
+    S#{acts := [{{Index, 2, Count}, maps:merge(#{chk => []}, Action)} | Acts], count := Count + 1}.
+
+%% Adds a `Tail' action after the actions of the state `Index', or before the
+%% lock of the member in that state.
+add_tail(Index, Member, Action, S = #{acts := Acts, count := Count}) ->
+    case S of
+        #{{lock, Member, Index} := Lock} ->
+            %% The positions of several actions before one lock keep the order
+            %% of the actions.
+            Position = {Index, 1, Lock - 0.5 + Count * 1.0e-9},
+            S#{acts := [{Position, maps:merge(#{chk => []}, Action)} | Acts], count := Count + 1};
+        _ ->
+            add_at(Index, Action, S)
+    end.
 
 %% Adds `Checks' to the last action.
-check(Checks, S = #{acts := [Action = #{chk := Chk} | Acts]}) ->
-    S#{acts := [Action#{chk := Chk ++ Checks} | Acts]};
+check(Checks, S = #{acts := [{Position, Action = #{chk := Chk}} | Acts]}) ->
+    S#{acts := [{Position, Action#{chk := Chk ++ Checks}} | Acts]};
 check(_Checks, S = #{acts := []}) ->
     S.
 
-%% For each epoch: `{LSN, KCV}' for each time that a LogServer of the
-%% epoch had the Durable Version `LSN' after a change, with its Known
-%% Committed Version, in the order of the LSNs.
+%% For each epoch: `{LSN, KCV}' for each time that a member of the epoch had the
+%% version `LSN' after a change, with its Known Committed Version, in the order
+%% of the LSNs.
 kcv_after(States) ->
-    Pairs = lists:usort([{Epoch, DV, KCV} || #{logs := Logs} <- States, {Epoch, _L} := #{dv := DV, kcv := KCV} <- Logs]),
-    maps:groups_from_list(fun({Epoch, _, _}) -> Epoch end, fun({_, DV, KCV}) -> {DV, KCV} end, Pairs).
-
-%% For each epoch: the Known Committed Version of a LogServer of the epoch
-%% in the first state that has such a LogServer.
-pev(States) ->
-    lists:foldl(
-        fun(#{logs := Logs}, Acc) ->
-            maps:fold(fun({Epoch, _L}, #{kcv := KCV}, A) -> maps:merge(#{Epoch => KCV}, A) end, Acc, Logs)
-        end,
-        #{},
-        States
-    ).
+    Pairs = lists:usort([{Epoch, Version, KCV} || #{storages := Storages} <- States, _Pid := #{joined := Epoch, epoch := Epoch, version := Version, kcv := KCV} <- Storages]),
+    maps:groups_from_list(fun({Epoch, _, _}) -> Epoch end, fun({_, Version, KCV}) -> {Version, KCV} end, Pairs).
 
 %% 1 plus the highest number of LSNs that an epoch assigned above the
 %% Recovery Version that ended it.
 gap(States, E1) ->
     #{cs := #{ends := Ends}} = lists:last(States),
-    LSNs = lists:usort(
-        [{Epoch, LSN} || #{logs := Logs} <- States, {Epoch, _L} := #{records := Records} <- Logs, LSN <- maps:keys(Records)] ++
-            [{Epoch, LSN} || #{epochs := Epochs} <- States, Epoch := #{last := Last, commits := Commits} <- Epochs, LSN <- [Last | maps:keys(Commits)]]
-    ),
-    1 + lists:max([0 | [length([LSN || {Epoch, LSN} <- LSNs, Epoch =:= Ended, LSN > End]) || Ended := End <- Ends, Ended >= E1]]).
+    Last = [LSN || #{epochs := Epochs} <- States, _Epoch := #{last := LSN} <- Epochs],
+    LSNs = lists:usort(maps:keys(previous(States)) ++ Last),
+    1 + lists:max([0 | [length([LSN || LSN <- LSNs, LSN > End, LSN < End + ?EPOCH_GAP]) || Ended := End <- Ends, Ended >= E1, End > 0]]).
 
 %% ---------------------------------------------------------------------------
 %% Output.
 %% ---------------------------------------------------------------------------
 
 %% Writes `TraceData.tla', `TraceData.len' and `events.txt' to `Dir'.
-write(Dir, {#{max_epoch := MaxEpoch, max_version := MaxVersion, gap := Gap, k := K, min_replies := MinReplies, reads := Reads, storages := Storages}, Actions}) ->
+write(Dir, {#{max_epoch := MaxEpoch, max_version := MaxVersion, gap := Gap, reads := Reads, stores := Stores, members := Members}, Actions}) ->
     ok = filelib:ensure_path(Dir),
     Data = [
         "---- MODULE TraceData ----\n",
         "EXTENDS Naturals, Sequences\n",
-        io_lib:format("TraceLogs == {1, 2, 3}~nTraceK == ~b~nTraceMinReplies == ~b~n", [K, MinReplies]),
+        io_lib:format("TraceStores == 1..~b~nTraceMembers == {~s}~n", [Stores, lists:join(", ", [integer_to_list(Member) || Member <- Members])]),
         io_lib:format("TraceMaxEpoch == ~b~nTraceMaxVersion == ~b~nTraceGap == ~b~n", [MaxEpoch, MaxVersion, Gap]),
-        io_lib:format("TraceReads == 1..~b~nTraceStorages == ~b~n", [Reads, Storages]),
+        io_lib:format("TraceReads == 1..~b~n", [Reads]),
         "Trace == <<\n",
         lists:join(",\n", [tla(Action) || Action <- Actions]),
         "\n>>\n====\n"
@@ -1007,14 +1093,13 @@ write(Dir, {#{max_epoch := MaxEpoch, max_version := MaxVersion, gap := Gap, k :=
 
 tla(Action = #{act := Act, chk := Chk}) ->
     io_lib:format(
-        "[act |-> \"~s\", e |-> ~b, q |-> ~b, l |-> ~b, v |-> ~b, r |-> {~s}, chk |-> <<~s>>]",
+        "[act |-> \"~s\", e |-> ~b, q |-> ~b, s |-> ~b, v |-> ~b, chk |-> <<~s>>]",
         [
             Act,
             maps:get(e, Action, 0),
             maps:get(q, Action, 0),
-            maps:get(l, Action, 0),
+            maps:get(s, Action, 0),
             maps:get(v, Action, 0),
-            lists:join(", ", [integer_to_list(L) || L <- maps:get(r, Action, [])]),
             lists:join(", ", [tla_check(Check) || Check <- Chk])
         ]
     ).
@@ -1029,9 +1114,9 @@ tla_value(false) -> "FALSE";
 tla_value(Value) when is_integer(Value) -> integer_to_list(Value).
 
 %% The number of actions of each kind.
-counts({#{followed := Followed, skipped := Skipped}, Actions}) ->
+counts({#{stores := Stores}, Actions}) ->
     lists:foldl(
         fun(#{act := Act}, Acc) -> maps:update_with(Act, fun(N) -> N + 1 end, 1, Acc) end,
-        #{"StorageServers followed" => Followed, "StorageServers not followed" => Skipped},
+        #{"StorageServers" => Stores},
         Actions
     ).

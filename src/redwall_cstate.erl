@@ -29,9 +29,8 @@
 %%   `undefined' before the first epoch.</li>
 %% <li>`old' holds the log systems of the epochs that have ended, newest
 %%   first. Each has `end_version', the Recovery Version that ended the
-%%   epoch. A StorageServer reads the records up to the previous epoch's
-%%   end version of the next epoch from these LogServers. It reads the
-%%   records after that version from the LogServers of the next epoch.</li>
+%%   epoch. A StorageServer that was in an ended epoch compares its version
+%%   with the end version.</li>
 %% <li>`controller' is `{Term, Pid}': the number of elections of a
 %%   ClusterController, and the process that won the last election. See
 %%   {@link redwall_cluster_controller}.</li>
@@ -115,32 +114,18 @@
 %% A term that identifies one Sequencer, for example a reference.
 -type owner() :: term().
 
-%% The LogServers of one epoch. `logs' holds one entry `{Id, Pid}' for
-%% each LogServer: the identifier (`redwall_log:id()') and the process
-%% that the recovery started. A process that reads the coordinated state
-%% has the process of each LogServer. `logs' and `replication' are not
-%% interpreted by this module.
+%% The members of one epoch: the processes of the StorageServers that receive
+%% each record from the Proxy. This module does not interpret `members'. A log
+%% system of an earlier version of redwall has the key `logs' and no key
+%% `members'. See "Epochs of an earlier version" in {@link redwall_recovery}.
 -type log_system() :: #{
     epoch := epoch(),
-    logs := [term()],
-    replication := pos_integer(),
-    %% Where the LogServers of the epoch keep their records
-    %% (`redwall_log:durability/0'). A log system without the key has
-    %% LogServers that keep their records in memory.
-    durability => memory | disk,
-    %% Each LogServer of the epoch started with the records above this
-    %% version, up to the Recovery Version. A StorageServer with a version
-    %% at or above it does not need the LogServers of the previous epoch. A
-    %% log system of a redwall before 2026-12-28 does not have the key.
-    previous_epoch_end_version => version()
+    members := [pid()]
 }.
 
 -type old_log_system() :: #{
     epoch := epoch(),
-    logs := [term()],
-    replication := pos_integer(),
-    durability => memory | disk,
-    previous_epoch_end_version => version(),
+    members := [pid()],
     end_version := version()
 }.
 
@@ -158,7 +143,7 @@
     %% its node takes its place or `forget_storage/3' removes the node.
     storages := #{node() => pid()},
     %% The number of resets of the database. A reset removes every log
-    %% system, after the loss of the LogServers of an epoch. A
+    %% system, after the loss of the members of an epoch. A
     %% StorageServer removes its data when this number changes.
     generation := non_neg_integer(),
     %% The number of changes of the list of the coordinators, and the

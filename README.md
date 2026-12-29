@@ -58,10 +58,9 @@ VERIFIED.md first.
 | Transactions: read versions, commits, conflict checks | Done |
 | Recovery after the failure of a role | Done |
 | Election of a ClusterController, and recruitment of the roles on the nodes | Done |
-| Replication of the log on several nodes | Done, in memory |
-| Replication of the data on several nodes | Done. Each StorageServer has every key |
+| Replication of the data on several nodes | Done, in memory. Each StorageServer has every key, and up to 3 StorageServers have a record before its commit is acknowledged |
 | Selection of a storage engine for a cluster | Done: the interface of an engine, and the setting `storage_engine`. Redwall has one engine, `ets`, with the data in memory |
-| Data on disk | Not done. No storage engine writes to disk, and the LogServers do not. Only the Coordinators write to disk |
+| Data on disk | Not done. No storage engine writes to disk, and the log of a StorageServer does not. Only the Coordinators write to disk |
 | Shards of the key space | Not done |
 | The whole API of erlfdb | In progress. See [docs/limitations.md](docs/limitations.md) |
 
@@ -203,7 +202,7 @@ Limitations of this approach:
 - The database keeps only the coordinated state. The data of redwall is
   lost after the stop of every node, and can be lost after the stop of 2
   nodes at the same time. The cluster then starts again without data. See
-  [docs/recovery.md](docs/recovery.md#reset-after-the-loss-of-logservers).
+  [docs/recovery.md](docs/recovery.md#reset-after-the-loss-of-the-members).
 - That start needs Erlang nodes with the names of the lost nodes. If
   every node returns with a new name, the cluster has no epoch until an
   operator removes the record of the cluster. See
@@ -236,7 +235,7 @@ the complete interface.
 
 | Feature | Description |
 |---|---|
-| Fault tolerance | With the defaults, each log record is on 2 of 3 LogServers on different nodes. The cluster starts a new epoch after the failure of a role. A new StorageServer copies the data from another StorageServer |
+| Fault tolerance | Each acknowledged commit is on every member of the epoch: on 3 StorageServers with the defaults. The cluster keeps its data while one of these members runs. The cluster starts a new epoch after the failure of a role. A new StorageServer copies the data from a member |
 | [Sessions](docs/cluster.md#sessions) | A worker holds a session with the ClusterController (`redwall_session`). A node that stops can end its session at once with `redwall_session:close/2`. FoundationDB has no such feature |
 | [Owned keys](docs/cluster.md#owned-keys) | A session can own keys of the application. The ClusterController clears the owned keys after the end of the session. (This feature was created with process registries in mind) |
 | [Storage engine](docs/storage-server.md#the-storage-engine) | A cluster is configured with a storage engine, as a cluster of FoundationDB is. The engine `ets` keeps the data in ETS tables in memory. A module with the behaviour `redwall_storage_engine` is another engine |
@@ -255,12 +254,16 @@ the complete interface.
 | Proxy | Gives read versions and commits transactions | [redwall_epoch](src/redwall_epoch.erl) |
 | Read version batcher | Asks the Proxy for the read versions of the transactions of a node, with one request for several transactions | [redwall_version_batcher](src/redwall_version_batcher.erl) |
 | Resolver | Checks a transaction for conflicts | [redwall_epoch](src/redwall_epoch.erl), [redwall_resolver](src/redwall_resolver.erl) |
-| LogServer | Stores the log records of an epoch | [redwall_log](src/redwall_log.erl) |
+| LogServer | Stores the log records of an epoch | Work of the StorageServers: [redwall_storage_log](src/redwall_storage_log.erl) |
 | StorageServer | Stores data and answers reads at a version | [redwall_storage](src/redwall_storage.erl), [redwall_storage_watches](src/redwall_storage_watches.erl), with a storage engine: [redwall_storage_engine](src/redwall_storage_engine.erl), [redwall_storage_ets](src/redwall_storage_ets.erl) |
 
-The largest departure from the paper: the Sequencer, the Proxy and the
-Resolver of an epoch are one Erlang process. A commit then has one round
-trip between nodes, to the LogServers.
+The two largest departures from the paper:
+
+- The Sequencer, the Proxy and the Resolver of an epoch are one Erlang
+  process. A commit then has one round trip between nodes.
+- Redwall has no LogServer. The Proxy sends each record to up to 3
+  StorageServers, the members of the epoch. See "No LogServer" in
+  [docs/architecture.md](docs/architecture.md).
 
 ## Documentation
 
@@ -269,10 +272,9 @@ The design is in [docs](docs/README.md):
 | Document | Contents |
 |---|---|
 | [docs/architecture.md](docs/architecture.md) | The roles, the process of an epoch, the coordinated state, and the departures from the paper |
-| [docs/log-server.md](docs/log-server.md) | The LogServer and the pop |
-| [docs/recovery.md](docs/recovery.md) | The recovery, the versions, and the reset after the loss of LogServers |
+| [docs/recovery.md](docs/recovery.md) | The recovery, the versions, and the reset after the loss of the members |
 | [docs/transactions.md](docs/transactions.md) | The Proxy, the batches, the read versions and the Resolver |
-| [docs/storage-server.md](docs/storage-server.md) | The StorageServer, the storage engine, select and the watches |
+| [docs/storage-server.md](docs/storage-server.md) | The StorageServer, the members of an epoch, the storage engine, select and the watches |
 | [docs/client.md](docs/client.md) | The client, the kinds of key, the watches and the idempotency ids |
 | [docs/cluster.md](docs/cluster.md) | The ClusterController, the start of a node, the coordinators and the status |
 | [docs/verification.md](docs/verification.md) | The simulation, its invariants and its results |
@@ -285,15 +287,14 @@ Each module also has its design in its module documentation.
 
 | Level | What it checks | Command |
 |---|---|---|
-| Unit tests | Each module, and clusters on one node, on two Erlang nodes and on four Erlang nodes. 175 tests | `make test` |
+| Unit tests | Each module, and clusters on one node, on two Erlang nodes and on four Erlang nodes. 170 tests | `make test` |
 | Mutations | The 8 unit tests with random inputs that VERIFIED.md names can fail. Each of 10 changes of the source makes one of these tests fail | `make mutations` |
-| Unit tests of `redwall_peace`, `redwall_ra` and `redwall_postgres` | The coordinated state in a peace cluster, on one node and on two Erlang nodes. The coordinated state in a ra cluster, on one node and on three Erlang nodes. The coordinated state in PostgreSQL, on one node and on three Erlang nodes, and with a failover of PostgreSQL. | `make coordinators` |
+| Unit tests of `redwall_peace`, `redwall_ra` and `redwall_postgres` | The coordinated state in a peace cluster, on one node, on two Erlang nodes and on three Erlang nodes. The coordinated state in a ra cluster, on one node and on three Erlang nodes. The coordinated state in PostgreSQL, on one node and on three Erlang nodes, and with a failover of PostgreSQL. | `make coordinators` |
 | Unit tests of `redwall_erlfdb` | The coordinated state in FoundationDB, on one node and on three Erlang nodes. | `make coordinators-erlfdb` |
 | Simulation | The whole system under the scheduler and the simulated network of [eta](https://github.com/jessestimpson/eta), with kills, partitions, disconnects and delayed messages, with planted defects. | `make dst` |
 | Strict serializability | The client histories of simulation runs, with [Porcupine](https://github.com/anishathalye/porcupine), a checker that shares no code with Redwall. Includes planted defects. | `make porcupine` |
 | Trace validation | Simulation runs are verified to be behaviours of the TLA+ model of the logging protocol, the recovery, the read versions and the StorageServer, and sessions, all checked with TLC. Includes planted defects | `make trace` |
 | Model checking | TLA+ models with TLC: the logging protocol, the recovery, the read versions and the StorageServer; the Resolver; the watch; the sessions; and the owned keys of a session. Includes planted bugs. | `make tlc` |
-| Model checking | The recovery with 3 epochs | `make tlc-long` |
 
 The simulation checks a set of invariants after every step, for example: no
 acknowledged transaction is lost by a recovery, no two acknowledged
@@ -329,19 +330,20 @@ supports no entry of [VERIFIED.md](VERIFIED.md).
 
 ## Performance
 
-`make bench` runs a cluster of 7 Erlang nodes on one computer
-([bench/redwall_bench.erl](bench/redwall_bench.erl)). Each value is
-the median of 3 runs on 2026-12-27 on a computer with 10 cores and AC power. The cluster has the storage engine `ets`, so every node keeps its data
-in memory, and a message between two nodes has no network delay.
+`make bench` runs a cluster of 6 Erlang nodes on one computer, and the clients
+on one more Erlang node ([bench/redwall_bench.erl](bench/redwall_bench.erl)).
+Each value is the median of 3 runs on 2026-12-29 on a computer with 10 cores
+and AC power. The cluster has the storage engine `ets`, so every StorageServer
+keeps its data in memory, and a message between two nodes has no network delay.
 
 | Operation | Clients | Operations per second | p50 |
 |---|---|---|---|
-| Transaction with one write | 1 | 11,356 | 88 us |
-| Transaction with one write | 64 | 104,140 | 595 us |
-| Transaction with one read and one write | 64 | 42,778 | 1,490 us |
-| Read of one key by message | 1 | 35,489 | 28 us |
-| 5 async reads by message, as one operation | 1 | 13,863 | 74 us |
-| Read of one key on the node of the StorageServer | 1 | 559,501 | 2 us |
+| Transaction with one write | 1 | 11,891 | 85 us |
+| Transaction with one write | 64 | 80,604 | 790 us |
+| Transaction with one read and one write | 64 | 38,174 | 1,675 us |
+| Read of one key by message | 1 | 33,463 | 30 us |
+| 5 async reads by message, as one operation | 1 | 14,023 | 72 us |
+| Read of one key on the node of the StorageServer | 1 | 604,784 | 2 us |
 
 ## Development
 
@@ -365,8 +367,7 @@ in memory, and a message between two nodes has no network delay.
 | `make porcupine` | Check the client histories of simulation runs with Porcupine |
 | `make trace` | Validate simulation runs against `formal/Recovery.tla` and `formal/Session.tla` with TLC |
 | `make bench` | Run the benchmark |
-| `make tlc` | Run the quick TLC configs |
-| `make tlc-long` | Run the 2 TLC configs with three epochs |
+| `make tlc` | Run the TLC configs |
 
 ### Build Requirements
 
@@ -376,7 +377,7 @@ in memory, and a message between two nodes has no network delay.
 | Go | `make porcupine` | |
 | The programs of a PostgreSQL server | `make coordinators` | The tests start a server of their own. `PG_BIN` names the directory of the programs if the tests do not find it |
 | The client and the server of FoundationDB | `make coordinators-erlfdb` | The tests start a server of their own. `FDBSERVER` and `FDBCLI` name the programs if the tests do not find them |
-| Java | `make trace`, `make tlc` and `make tlc-long` | |
+| Java | `make trace` and `make tlc` | |
 - Java 11 or later for the TLC targets. The TLC jar is in `formal/vendor`.
 
 ### Source layout
@@ -403,8 +404,8 @@ decision of the Resolver:
 
 | Run | Outcome | Rows at seed 1 |
 |---|---|---|
-| Healthy: the Resolver checks each transaction | `ok` | 223 |
-| Planted defect `no_check`: the Resolver admits every transaction | `no_conflict` fails | 219 |
+| Healthy: the Resolver checks each transaction | `ok` | 224 |
+| Planted defect `no_check`: the Resolver admits every transaction | `no_conflict` fails | 224 |
 
 In both runs, a recovery starts epoch 1. Then 2 clients start at the same
 time. Each client gets a read version, reads key `k1` from the
@@ -435,18 +436,18 @@ To compare the two pages:
 4. Find the `commit` call of each client. Both transactions read `k1` at
    version 1 and set `k1`.
 5. The Proxy puts both transactions in one batch with commit version
-   305001. In the healthy run, the Resolver checks the second transaction
+   15001. In the healthy run, the Resolver checks the second transaction
    of the batch against the first. `client-21` gets
    `{error,not_committed}`, and the batch that the Proxy pushes to the
-   LogServers holds only the write of `client-22`.
+   members holds only the write of `client-22`.
 6. In the run with `no_check`, the batch holds the writes of both
-   clients, and both clients get `{ok,305001,...}`. The last row shows the
+   clients, and both clients get `{ok,15001,...}`. The last row shows the
    violation of `no_conflict`: `client-21` read `k1` at version 1, and
-   `client-22` wrote `k1` at version 305001, before the commit of
+   `client-22` wrote `k1` at version 15001, before the commit of
    `client-21`.
 
 Other seeds give other runs of the same workload. Seeds 1 to 20 give
-pages of 215 to 454 rows. A run of the random workload has many more
+pages of 224 to 803 rows. A run of the random workload has many more
 rows.
 
 ## License

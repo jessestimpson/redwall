@@ -29,7 +29,7 @@ c(Ids) ->
     redwall_peace:coordinators(Ids).
 
 logs(Epoch) ->
-    #{epoch => Epoch, logs => [{log, Epoch, N} || N <- [1, 2, 3]], replication => 2}.
+    #{epoch => Epoch, members => [{member, Epoch, N} || N <- [1, 2, 3]]}.
 
 %% Starts a coordinator without a link to the test process.
 start(Id, Dir) ->
@@ -405,6 +405,7 @@ controller() ->
     Options = #{coordinators => C, poll_ms => 50, retry_ms => 10, proxy => #{lock_timeout_ms => 100, versions_per_second => 0}},
     process_flag(trap_exit, true),
     {ok, Worker} = redwall_worker:start_link(#{name => redwall_worker_test, coordinators => C, poll_ms => 50}),
+    {ok, Storage} = redwall_storage:start(#{coordinators => C, worker => redwall_worker_test, poll_ms => 5}),
     {ok, A} = redwall_cluster_controller:start_link(Options),
     {ok, B} = redwall_cluster_controller:start_link(Options),
     try
@@ -414,7 +415,6 @@ controller() ->
         [Other] = [A, B] -- [Leader],
         ?assertMatch(#{role := leader}, redwall_cluster_controller:info(Leader)),
         ?assertMatch(#{role := candidate}, redwall_cluster_controller:info(Other)),
-        {ok, Storage} = redwall_storage:start(#{coordinators => C, poll_ms => 5}),
         Db = redwall:open(#{proxy => fun() -> hd(maps:get(proxies, redwall_worker:db_info(redwall_worker_test))) end, storage => Storage}),
         ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, a, 1) end),
         %% The leader stops. The other candidate recruits the epoch 2.

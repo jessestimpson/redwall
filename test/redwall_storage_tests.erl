@@ -4,7 +4,7 @@
 
 %% Each test has a new `redwall_cstate_local' process as the coordinated
 %% state, with
-%% 3 LogServers and a replication degree of 2.
+%% 3 members.
 storage_test_() ->
     {foreach, fun setup/0, fun cleanup/1, [
         fun(Servers) -> {timeout, 30, fun() -> reads(Servers) end} end,
@@ -20,9 +20,11 @@ storage_test_() ->
         fun(Servers) -> {timeout, 30, fun() -> many_versions(Servers) end} end,
         fun(Servers) -> {timeout, 30, fun() -> removal_after_window(Servers) end} end,
         fun(Servers) -> {timeout, 60, fun() -> copy(Servers) end} end,
-        fun(Servers) -> {timeout, 60, fun() -> copy_without_logs(Servers) end} end,
-        fun(Servers) -> {timeout, 60, fun() -> copied_by_recovery(Servers) end} end,
-        fun(Servers) -> {timeout, 60, fun() -> pop(Servers) end} end,
+        fun(Servers) -> {timeout, 60, fun() -> copy_again(Servers) end} end,
+        fun(Servers) -> {timeout, 60, fun() -> log_size(Servers) end} end,
+        fun(Servers) -> {timeout, 60, fun() -> member(Servers) end} end,
+        fun(Servers) -> {timeout, 60, fun() -> joins(Servers) end} end,
+        fun(Servers) -> {timeout, 60, fun() -> late_join(Servers) end} end,
         fun(Servers) -> {timeout, 60, fun() -> reset(Servers) end} end,
         fun(Servers) -> {timeout, 30, fun() -> committed_at_epoch_end(Servers) end} end,
         fun(Servers) -> {timeout, 60, fun() -> watches(Servers) end} end,
@@ -175,9 +177,9 @@ cleanup({local, CState}) ->
 %% Starts the process of a new epoch. Each commit version is
 %% the previous one plus 1.
 epoch(Servers) ->
-    Options = #{coordinators => Servers, logs => 3, replication => 2, lock_timeout_ms => 200, versions_per_second => 0},
+    Options = redwall_test_members:options(Servers),
     {ok, Proxy} = redwall_epoch:start(Options),
-    {ok, #{log_system := #{logs := Logs}}} = redwall_epoch:recovered(Proxy),
+    {ok, #{log_system := #{members := Logs}}} = redwall_epoch:recovered(Proxy),
     {Proxy, Logs}.
 
 storage(Servers) ->
@@ -209,7 +211,7 @@ reads(Servers) ->
     {ok, 4} = redwall_epoch:commit(Proxy, blind),
     {error, not_committed} = redwall_epoch:commit(Proxy, #{read_version => 2, reads => [x], writes => [{x, 3}]}),
     %% The rejected transaction has the LSN 5. The client receives the
-    %% answer before the LogServers store the record.
+    %% answer before the members store the record.
     {ok, ReadVersion} = redwall_epoch:read_version(Proxy),
     ?assert(lists:member(ReadVersion, [4, 5]), ReadVersion),
     ?assertEqual({ok, 2}, redwall_storage:read(Storage, x, ReadVersion)),
@@ -333,7 +335,7 @@ window(Servers) ->
     {ok, 2} = redwall_epoch:commit(Proxy, #{writes => [{x, 1}, {y, 1}]}),
     [{ok, _} = redwall_epoch:commit(Proxy, #{writes => [{x, N}]}) || N <- lists:seq(2, 30)],
     ok = await_version(Storage, 31),
-    %% The LogServers have the Known Committed Version 30 with the record
+    %% The members have the Known Committed Version 30 with the record
     %% 31. The oldest version is 31 - 10.
     ?assertMatch(#{version := 31, oldest := 21}, redwall_storage:info(Storage)),
     ?assertEqual({ok, 30}, redwall_storage:read(Storage, x, 31)),
@@ -360,7 +362,7 @@ all_data(Storage) ->
 %% Two transactions of one batch write the key `x'. A read returns the
 %% write of the transaction with the higher index.
 batch(Servers) ->
-    Options = #{coordinators => Servers, logs => 3, replication => 2, lock_timeout_ms => 200, versions_per_second => 0},
+    Options = redwall_test_members:options(Servers),
     {ok, Proxy} = redwall_epoch:start(Options#{batch_ms => 300, batch_idle => false}),
     Storage = storage(Servers),
     Self = self(),
@@ -412,14 +414,14 @@ epochs(Servers) ->
     ?assertEqual({ok, 3}, redwall_storage:read(Storage, y, 2004)),
     ?assertMatch(#{version := 2004, epoch := 3, rollbacks := 0}, redwall_storage:info(Storage)).
 
-%% The record 3 of epoch 1 is on 2 of the 3 LogServers. The StorageServer
+%% The record 3 of epoch 1 is on 2 of the 3 members. The StorageServer
 %% applies it. The recovery discards it, because the Recovery Version is 2.
 %% The StorageServer removes the write.
 rollback(Servers) ->
     {P1, [L1, L2, _L3]} = epoch(Servers),
     Storage = storage(Servers),
     {ok, 2} = redwall_epoch:commit(P1, #{writes => [{x, 1}]}),
-    [{ok, 3} = redwall_log:push(redwall_log:ref(L), 1, 2, 3, 2, {body, [{x, discarded}]}) || L <- [L1, L2]],
+    [{ok, 3} = redwall_storage_log:push(L, 1, 2, 3, 2, [{x, discarded}]) || L <- [L1, L2]],
     ok = await_version(Storage, 3),
     {P2, _} = epoch(Servers),
     %% The Recovery Version is 2. The recovery transaction of epoch 2 has
@@ -430,12 +432,10 @@ rollback(Servers) ->
     ?assertEqual({ok, 1}, redwall_storage:read(Storage, x, 1003)),
     ?assertMatch(#{version := 1003, epoch := 2, rollbacks := 1}, redwall_storage:info(Storage)).
 
-%% The end version of an ended epoch is a Known Committed Version of the
-%% StorageServer. The LogServers send the Known Committed Version of a
-%% record with the next record, so after the last record of an epoch the
-%% stored version is below the version. After the start of the next
-%% epoch, without a commit, the stored version is the end version of the
-%% ended epoch, and a new StorageServer copies the data at that version.
+%% The members receive the Known Committed Version of a record with the next
+%% record, so after the last record of an epoch the stored version is below
+%% the version. The first record of the next epoch has the end version of the
+%% ended epoch as the Known Committed Version.
 committed_at_epoch_end(Servers) ->
     {P1, _} = epoch(Servers),
     Storage = storage(Servers),
@@ -449,10 +449,7 @@ committed_at_epoch_end(Servers) ->
     ok = await_version(Storage, 1003),
     {ok, #{stored := After}} = redwall_storage:stored(Storage, 1000),
     ?assertEqual(3, After),
-    {ok, Second} = redwall_storage:start(#{coordinators => Servers, poll_ms => 5, peers => [Storage]}),
-    ok = await_version(Second, 1003),
-    ?assertMatch(#{copies := 1}, redwall_storage:info(Second)),
-    ?assertEqual({ok, 2}, redwall_storage:read(Second, x, 1003)).
+    ?assertMatch(#{kcv := 3}, redwall_storage:info(Storage)).
 
 %% Starts a process that sends a watch to the StorageServer, and sends
 %% the answer to the caller.
@@ -523,13 +520,13 @@ watches(Servers) ->
     ok = await_watches(Storage, 1),
     {ok, 6} = redwall_epoch:commit(P1, #{mutations => [{clear, y}]}),
     ?assertEqual({ok, 6}, answer(D)),
-    %% The record 9 of epoch 1 is on 2 of the 3 LogServers. It sets `x'
+    %% The record 9 of epoch 1 is on 2 of the 3 members. It sets `x'
     %% back to the value of the watch, so the watch is not answered. The
     %% recovery discards the record. After the rollback the value differs,
     %% and the StorageServer answers the watch.
     {ok, 7} = redwall_epoch:commit(P1, #{writes => [{x, w}]}),
     {ok, 8} = redwall_epoch:commit(P1, #{writes => [{x, z}]}),
-    [{ok, 9} = redwall_log:push(redwall_log:ref(L), 1, 8, 9, 8, {body, {batch, [[{set, x, w}]]}}) || L <- [L1, L2]],
+    [{ok, 9} = redwall_storage_log:push(L, 1, 8, 9, 8, {batch, [[{set, x, w}]]}) || L <- [L1, L2]],
     ok = await_version(Storage, 9),
     ?assertEqual({ok, w}, redwall_storage:read(Storage, x, 9)),
     E = watcher(Storage, x, {ok, w}, 7),
@@ -568,7 +565,7 @@ watch_limits(Servers) ->
     ?assertMatch({error, _}, redwall_storage:watch_value(Storage, x, {ok, w}, 2, 1000)).
 
 %% A StorageServer that starts in the third epoch reads the records of the
-%% ended epochs from their LogServers.
+%% ended epochs from a member of the third epoch.
 starts_late(Servers) ->
     {P1, _} = epoch(Servers),
     {ok, 2} = redwall_epoch:commit(P1, #{writes => [{x, 1}]}),
@@ -584,11 +581,13 @@ starts_late(Servers) ->
     ?assertEqual({ok, 1}, redwall_storage:read(Storage, x, 3)).
 
 %% A StorageServer that is behind applies every record of an ended epoch
-%% and of the current epoch, when each answer of a LogServer has one
-%% record.
+%% and of the current epoch, when each answer of a member has one record.
 small_tail_answers(Servers) ->
-    Recruit = fun(LogOptions) -> redwall_log:start(LogOptions#{tail_bytes => 1}) end,
-    Options = #{coordinators => Servers, logs => 3, replication => 2, lock_timeout_ms => 200, versions_per_second => 0, recruit => Recruit},
+    Members = [
+        element(2, {ok, _} = redwall_storage:start(#{coordinators => Servers, poll_ms => 5, tail_bytes => 1}))
+     || _ <- [1, 2]
+    ],
+    Options = (redwall_test_members:options(Servers))#{candidates => Members},
     Commit = fun(Proxy, Keys) -> lists:last([element(2, {ok, _} = redwall_epoch:commit(Proxy, #{writes => [{K, K}]})) || K <- Keys]) end,
     {ok, P1} = redwall_epoch:start(Options),
     _ = Commit(P1, lists:seq(1, 50)),
@@ -597,7 +596,7 @@ small_tail_answers(Servers) ->
     Storage = storage(Servers),
     ok = await_version(Storage, Last),
     ?assertEqual({ok, [{K, K} || K <- lists:seq(1, 100)]}, redwall_storage:read_range(Storage, 0, 101, Last)),
-    [exit(Pid, kill) || Pid <- [Storage, P1, P2]].
+    [exit(Pid, kill) || Pid <- [Storage, P1, P2 | Members]].
 
 %% The writes before the oldest version rises for the first time do not
 %% raise the limit of the first removals.
@@ -614,19 +613,31 @@ removal_after_window(Servers) ->
     ?assertEqual(3000, ets:info(History, size)),
     Last = lists:last([Commit([0]) || _ <- lists:seq(1, 12)]),
     ?assertMatch(#{oldest := Oldest} when Oldest >= 5, redwall_storage:info(Storage)),
-    %% Each answer of the 3 LogServers removes at most 10 + 2 + 99 changes.
+    %% The application of a record removes at most 10 + 2 + 99 changes.
     ?assert(ets:info(History, size) > 0),
     ?assertEqual({ok, v}, redwall_storage:read(Storage, 1000, Last)),
     exit(Storage, kill).
 
-%% A StorageServer with peers copies the data from a peer that has data,
-%% and reads the log from the version of the copy.
+%% The options of an epoch with one member. By default, the member keeps the
+%% records above its Known Committed Version only.
+one_member(Servers) ->
+    one_member(Servers, 0).
+
+one_member(Servers, LogBytes) ->
+    {ok, Member} = redwall_storage:start(#{coordinators => Servers, poll_ms => 5, log_bytes => LogBytes}),
+    {Member, (redwall_test_members:options(Servers))#{candidates => [Member]}}.
+
+all(Storage, Version) ->
+    redwall_storage:read_range(Storage, 0, <<"z">>, Version).
+
+%% A StorageServer that needs records below the floor of the log of the
+%% member copies the data of the member, and reads the later records from the
+%% log.
 copy(Servers) ->
-    {Proxy, Logs} = epoch(Servers),
+    {Member, Options} = one_member(Servers, 5000),
+    {ok, Proxy} = redwall_epoch:start(Options),
     First = storage(Servers),
-    %% A StorageServer whose peer has no data reads the log from the
-    %% start.
-    {ok, FromLog} = redwall_storage:start(#{coordinators => Servers, poll_ms => 5, peers => [First]}),
+    ok = await_version(First, 1),
     %% 2,500 keys in 5 transactions, which is more than 2 pages of a copy,
     %% then clears and a second version of a key.
     lists:foreach(
@@ -638,175 +649,190 @@ copy(Servers) ->
     {ok, _} = redwall_epoch:commit(Proxy, #{mutations => [{clear, {k, 7}}, {set, {k, 8}, new}, {clear_range, {k, 100}, {k, 200}}]}),
     {ok, Last} = redwall_epoch:commit(Proxy, #{mutations => [{set, a, 1}]}),
     ok = await_version(First, Last),
-    ok = await_version(FromLog, Last),
-    ?assertMatch(#{copies := 0, copying := false}, redwall_storage:info(FromLog)),
-    All = fun(Storage, Version) -> redwall_storage:read_range(Storage, 0, <<"z">>, Version) end,
-    {ok, Rows} = All(First, Last),
+    {ok, Rows} = all(Member, Last),
     ?assertEqual(2500 - 1 - 100 + 1, length(Rows)),
-    ?assertEqual({ok, Rows}, All(FromLog, Last)),
-    %% A StorageServer whose peer has data copies it. The first peer of
-    %% its list does not run.
-    Dead = spawn(fun() -> ok end),
-    {ok, Second} = redwall_storage:start(#{coordinators => Servers, poll_ms => 5, peers => fun() -> [Dead, First] end}),
+    ?assertEqual({ok, Rows}, all(First, Last)),
+    %% The log has the records of the last 2 transactions.
+    ok = await_true(fun() -> maps:with([records, floor], redwall_storage:info(Member)) =:= #{records => 2, floor => Last - 2} end, 100),
+    Second = storage(Servers),
     ok = await_version(Second, Last),
-    %% The version of the copy is the Known Committed Version of the
-    %% peer, which is the last version or the version before it. The
-    %% StorageServer reads the later record from the log.
-    #{copies := 1, copying := false, oldest := Copied} = redwall_storage:info(Second),
-    ?assert(Copied =:= Last orelse Copied =:= Last - 1, Copied),
-    ?assertEqual({ok, Rows}, All(Second, Last)),
+    %% The version of the copy is the Known Committed Version of the member,
+    %% which is the version before the last one.
+    #{copies := 1, copying := false, behind_log := 1, oldest := Copied} = redwall_storage:info(Second),
+    ?assertEqual(Last - 1, Copied),
+    ?assertEqual({ok, Rows}, all(Second, Last)),
     ?assertEqual(not_found, redwall_storage:read(Second, {k, 7}, Last)),
     ?assertEqual({ok, new}, redwall_storage:read(Second, {k, 8}, Last)),
     %% A read below the version of the copy is too old.
     ?assertEqual({error, transaction_too_old}, redwall_storage:read(Second, a, Copied - 1)),
-    ?assertEqual({ok, 0}, redwall_storage:read(First, {k, 8}, Last - 2)),
-    %% The copy ends, so the first StorageServer raises its oldest
-    %% version again. Both StorageServers apply the later records.
+    ?assertEqual({ok, 0}, redwall_storage:read(Member, {k, 8}, Last - 2)),
+    %% Both StorageServers apply the later records.
     {ok, _} = redwall_epoch:commit(Proxy, #{mutations => [{set, {k, 8}, newer}, {clear, a}]}),
     {ok, Later} = redwall_epoch:commit(Proxy, #{mutations => [{set, b, 2}]}),
     ok = await_version(Second, Later),
-    ok = await_version(First, Later),
-    ?assertEqual(All(First, Later), All(Second, Later)),
+    ?assertEqual(all(Member, Later), all(Second, Later)),
     ?assertEqual({ok, newer}, redwall_storage:read(Second, {k, 8}, Later)),
     ?assertEqual({ok, new}, redwall_storage:read(Second, {k, 8}, Last)),
     ?assertEqual(not_found, redwall_storage:read(Second, a, Later)),
-    %% Every LogServer stops. A new StorageServer has no record to read,
-    %% and has the data from the copy.
-    exit(Proxy, kill),
-    [exit(Pid, kill) || {_Id, Pid} <- Logs],
-    {ok, Third} = redwall_storage:start(#{coordinators => Servers, poll_ms => 5, peers => [Second]}),
-    %% The version of the copy is the Known Committed Version of the
-    %% peer. The record after it is on no LogServer.
-    ok = await_copy(Third, 500),
-    #{copies := 1, version := Reached} = redwall_storage:info(Third),
-    ?assert(Reached =:= Later orelse Reached =:= Later - 1, Reached),
-    ?assertEqual(All(First, Reached), All(Third, Reached)),
-    %% A StorageServer without a peer that answers waits.
-    {ok, Alone} = redwall_storage:start(#{coordinators => Servers, poll_ms => 5, peers => [Dead]}),
-    timer:sleep(500),
-    ?assertMatch(#{version := 0, copying := true}, redwall_storage:info(Alone)),
-    [exit(Storage, kill) || Storage <- [First, FromLog, Second, Third, Alone]].
+    [exit(Pid, kill) || Pid <- [Proxy, Member, First, Second]].
 
-%% A StorageServer copies the data at a version below the previous epoch's
-%% end version of the next epoch, and no LogServer of that epoch runs. It asks its peers again
-%% at the next interval, and not at the second tenth interval, which is
-%% after 20 seconds here. The nightly sweep of the simulation found the wait
-%% on 2026-12-27.
-copy_without_logs(Servers) ->
-    {P1, Logs} = epoch(Servers),
-    First = storage(Servers),
+%% A member stops during a copy. The StorageServer removes the copied keys,
+%% and copies the data of a member of the next epoch.
+copy_again(Servers) ->
+    {First, Options} = one_member(Servers),
+    {Second, _} = one_member(Servers),
+    {ok, P1} = redwall_epoch:start(Options#{candidates => [First, Second]}),
+    [{ok, _} = redwall_epoch:commit(P1, #{mutations => [{set, {k, I}, N} || I <- lists:seq(1, 3000)]}) || N <- [1, 2, 3]],
+    %% A copy waits for its next page while the member is suspended.
+    Storage = storage(Servers),
+    ok = await_true(fun() -> maps:get(behind_log, redwall_storage:info(Storage)) > 0 end, 500),
+    exit(First, kill),
+    {ok, P2} = redwall_epoch:start(Options#{candidates => [First, Second]}),
+    {ok, Last} = redwall_epoch:commit(P2, #{writes => [{a, 1}]}),
+    ok = await_version(Storage, Last),
+    ?assertEqual(all(Second, Last), all(Storage, Last)),
+    [exit(Pid, kill) || Pid <- [P1, P2, Second, Storage]].
+
+%% A StorageServer removes the oldest records of its log above `log_bytes',
+%% and keeps the records above its Known Committed Version and above the
+%% version of a copy that another StorageServer reads.
+log_size(Servers) ->
+    {Member, Options} = one_member(Servers),
+    {ok, Proxy} = redwall_epoch:start(Options),
+    Commit = fun() -> element(2, {ok, _} = redwall_epoch:commit(Proxy, #{writes => [{x, 1}]})) end,
+    [2, 3, 4] = [Commit() || _ <- [1, 2, 3]],
+    ?assertMatch(#{version := 4, kcv := 3, floor := 3, records := 1}, redwall_storage:info(Member)),
+    ?assertEqual({removed, 3}, redwall_storage_log:peek(Member, 2, infinity)),
+    ?assertEqual({removed, 3}, redwall_storage_log:tail(Member, 1, 2, true)),
+    ?assertMatch({ok, [{4, 3, _}], true, 3}, redwall_storage_log:tail(Member, 1, 3, true)),
+    %% A copy at the version 3.
+    {ok, #{ref := Ref, version := 3, epoch := 1}} = gen_server:call(Member, copy_start),
+    [5, 6] = [Commit() || _ <- [1, 2]],
+    ?assertMatch(#{kcv := 5, floor := 3, records := 3}, redwall_storage:info(Member)),
+    ok = gen_server:cast(Member, {copy_done, Ref}),
+    7 = Commit(),
+    ?assertMatch(#{kcv := 6, floor := 6, records := 1}, redwall_storage:info(Member)),
+    %% A record that the log does not have any more is sent again.
+    ?assertEqual({ok, 5}, redwall_storage_log:push(Member, 1, 4, 5, 4, x)),
+    [exit(Pid, kill) || Pid <- [Proxy, Member]].
+
+join(Storage, Join) ->
+    redwall_storage_log:join(Storage, maps:merge(#{previous => undefined, generation => 0, version => 0, records => []}, Join)).
+
+%% Sends a push and returns the request.
+send(Member, Prev, LSN, KCV, Body) ->
+    gen_server:send_request(Member, {push, 1, Prev, LSN, KCV, Body}).
+
+reply(Request) ->
+    {reply, Reply} = gen_server:receive_response(Request, 1000),
+    Reply.
+
+%% The duties of a member, without the process of an epoch.
+member(Servers) ->
+    Member = storage(Servers),
+    Push = fun(Prev, LSN, KCV, Body) -> redwall_storage_log:push(Member, 1, Prev, LSN, KCV, Body) end,
+    ?assertEqual({error, {epoch, undefined}}, Push(0, 1, 0, a)),
+    ok = join(Member, #{epoch => 1}),
+    %% A record that arrives before the record with the previous LSN waits, and
+    %% does not raise the Known Committed Version.
+    R3 = send(Member, 2, 3, 1, c),
+    R2 = send(Member, 1, 2, 0, b),
+    ?assertEqual(timeout, gen_server:wait_response(R3, 50)),
+    ?assertMatch(#{version := 0, kcv := 0, member := true}, redwall_storage:info(Member)),
+    ?assertEqual({error, {conflict, 5}}, Push(2, 5, 0, x)),
+    ?assertEqual({ok, 1}, Push(0, 1, 0, a)),
+    ?assertEqual([{ok, 2}, {ok, 3}], [reply(R2), reply(R3)]),
+    ?assertMatch(#{version := 3, kcv := 1}, redwall_storage:info(Member)),
+    ?assertEqual({ok, [{2, 1, b}, {3, 2, c}]}, redwall_storage_log:peek(Member, 1, 3)),
+    %% A record that is sent a second time has no second effect.
+    ?assertEqual({ok, 1}, Push(0, 1, 0, a)),
+    ?assertEqual({error, {conflict, 1}}, Push(0, 1, 0, x)),
+    ?assertEqual({error, {conflict, 5}}, Push(1, 5, 0, x)),
+    %% The records for a follower.
+    ?assertEqual({ok, [{3, 2, c}], true, 1}, redwall_storage_log:tail(Member, 1, 2, true)),
+    ?assertEqual({ok, [], true, 1}, redwall_storage_log:tail(Member, 1, 3, false)),
+    T4 = gen_server:send_request(Member, {tail, 1, 3, true}),
+    ?assertEqual(timeout, gen_server:wait_response(T4, 50)),
+    ?assertEqual({ok, 4}, Push(3, 4, 3, d)),
+    ?assertEqual({ok, [{4, 3, d}], true, 3}, reply(T4)),
+    %% A lock ends the epoch. The requests that wait receive an answer.
+    ?assertEqual(ok, redwall_storage_log:confirm(Member, 1)),
+    ?assertEqual({error, {epoch, 1}}, redwall_storage_log:confirm(Member, 2)),
+    T5 = gen_server:send_request(Member, {tail, 1, 4, true}),
+    R6 = send(Member, 5, 6, 3, f),
+    ?assertEqual({ok, 4}, redwall_storage_log:lock(Member, 3)),
+    ?assertEqual([{error, stopped}, {error, stopped}], [reply(T5), reply(R6)]),
+    ?assertEqual({error, stopped}, Push(4, 5, 3, e)),
+    ?assertEqual({error, stopped}, redwall_storage_log:confirm(Member, 1)),
+    ?assertEqual({error, stopped}, redwall_storage_log:tail(Member, 1, 0, true)),
+    %% The Sequencer of a lower epoch gets no version.
+    ?assertEqual({error, {locked, 3}}, redwall_storage_log:lock(Member, 2)),
+    ?assertEqual({ok, 4}, redwall_storage_log:lock(Member, 4)),
+    exit(Member, kill).
+
+%% The answers of a StorageServer with the records 1 to 4 of the epoch 1 to a
+%% join.
+joins(Servers) ->
+    Storages = [A, B, C, D] = [storage(Servers) || _ <- [1, 2, 3, 4]],
+    [ok = join(Storage, #{epoch => 1}) || Storage <- Storages],
+    Set = fun(LSN) -> {batch, [[{set, x, LSN}]]} end,
+    [{ok, LSN} = redwall_storage_log:push(Storage, 1, LSN - 1, LSN, max(0, LSN - 2), Set(LSN)) || Storage <- Storages, LSN <- [1, 2, 3, 4]],
+    Join = fun(Storage, Options) -> join(Storage, maps:merge(#{epoch => 3, previous => 1}, Options)) end,
+    %% The Recovery Version is below the version of the StorageServer.
+    ?assertEqual(ok, Join(A, #{version => 3})),
+    ?assertMatch(#{version := 3, joined := 3, rollbacks := 1, records := 3}, redwall_storage:info(A)),
+    ?assertEqual({ok, 3}, redwall_storage:read(A, x, 3)),
+    %% The Recovery Version is above it.
+    Records = [{LSN, LSN - 1, Set(LSN)} || LSN <- [4, 5, 6]],
+    ?assertEqual({behind, 4}, Join(B, #{version => 6})),
+    ?assertEqual({error, missing_record}, Join(B, #{version => 6, records => [lists:last(Records)]})),
+    ?assertEqual({error, missing_record}, Join(B, #{version => 7, records => Records})),
+    ?assertEqual(ok, Join(B, #{version => 6, records => Records})),
+    ?assertEqual({ok, 6}, redwall_storage:read(B, x, 6)),
+    ?assertMatch(#{version := 6, joined := 3, records := 6}, redwall_storage:info(B)),
+    %% The Recovery Version is below the Known Committed Version, the data is
+    %% from another epoch, or the StorageServer knows a later epoch.
+    ?assertEqual({error, {below_known_committed_version, 2}}, Join(C, #{version => 1})),
+    ?assertEqual({error, {epoch, 1}}, Join(C, #{previous => 2, version => 4})),
+    ?assertEqual({error, not_empty}, Join(C, #{previous => undefined, version => 4})),
+    {ok, 4} = redwall_storage_log:lock(C, 4),
+    ?assertEqual({error, {locked, 4}}, Join(C, #{version => 4})),
+    ?assertMatch(#{version := 4, joined := 1}, redwall_storage:info(C)),
+    %% The first epoch after a reset. The StorageServer removes its data.
+    ?assertEqual(ok, Join(D, #{previous => undefined, generation => 1})),
+    ?assertMatch(#{version := 0, joined := 3, resets := 1, records := 0}, redwall_storage:info(D)),
+    [exit(Storage, kill) || Storage <- Storages].
+
+%% A StorageServer joins an epoch, and the log system of the epoch does not
+%% have it as a member. The StorageServer is a follower.
+late_join(Servers) ->
+    {Member, Options} = one_member(Servers),
+    {ok, P1} = redwall_epoch:start(Options),
     {ok, 2} = redwall_epoch:commit(P1, #{writes => [{x, 1}]}),
-    {ok, 3} = redwall_epoch:commit(P1, #{writes => [{x, 2}]}),
-    {ok, 4} = redwall_epoch:commit(P1, #{writes => [{x, 3}]}),
-    {P2, _} = epoch(Servers),
-    {ok, 1004} = redwall_epoch:read_version(P2),
-    ok = await_version(First, 1004),
-    [exit(redwall_log:ref(Log), kill) || Log <- Logs],
-    %% The first peer offers a copy at the version 2 once. It then has no
-    %% data.
-    Behind = spawn_link(fun() -> offer_once(2, [{x, 2, 1}]) end),
-    {ok, Second} = redwall_storage:start(#{coordinators => Servers, poll_ms => 1000, peers => [Behind, First]}),
-    ok = await_version(Second, 1004),
-    ?assertMatch(#{copies := 2, copying := false}, redwall_storage:info(Second)),
-    ?assertEqual({ok, 3}, redwall_storage:read(Second, x, 1004)),
-    exit(P2, kill),
-    [exit(Storage, kill) || Storage <- [First, Second]].
+    {ok, Late} = redwall_storage:start(#{coordinators => Servers, poll_ms => 100000}),
+    ok = await_version(Late, 2),
+    ok = sys:suspend(Late),
+    Join = #{epoch => 2, previous => 1, generation => 0, version => 2, records => []},
+    Request = gen_server:send_request(Late, {join, Join}),
+    {ok, P2} = redwall_epoch:start(Options),
+    {ok, 1003} = redwall_epoch:commit(P2, #{writes => [{x, 2}]}),
+    ok = sys:resume(Late),
+    ok = reply(Request),
+    ok = await_version(Late, 1003),
+    ?assertMatch(#{joined := undefined, member := false, epoch := 2}, redwall_storage:info(Late)),
+    ?assertEqual({ok, 2}, redwall_storage:read(Late, x, 1003)),
+    [exit(Pid, kill) || Pid <- [P1, P2, Member, Late]].
 
-%% A StorageServer has the previous epoch's end version of the next epoch,
-%% and no LogServer of the ended epoch runs. The recovery has copied the
-%% last record of the ended epoch to the LogServers of the next epoch, and
-%% the StorageServer reads the record there. It has no peer with a later
-%% copy. The nightly sweep of the simulation found on 2026-12-28 that every
-%% StorageServer waited for the ended epoch without an end.
-copied_by_recovery(Servers) ->
-    {P1, Logs} = epoch(Servers),
-    {ok, 2} = redwall_epoch:commit(P1, #{writes => [{x, 1}]}),
-    {ok, 3} = redwall_epoch:commit(P1, #{writes => [{x, 2}]}),
-    {P2, _} = epoch(Servers),
-    {ok, 1003} = redwall_epoch:read_version(P2),
-    [exit(redwall_log:ref(Log), kill) || Log <- Logs],
-    Behind = spawn_link(fun() -> offer_once(2, [{x, 2, 1}]) end),
-    {ok, Storage} = redwall_storage:start(#{coordinators => Servers, poll_ms => 5, peers => [Behind]}),
-    ok = await_version(Storage, 1003),
-    ?assertMatch(#{copies := 1, copying := false, epoch := 2}, redwall_storage:info(Storage)),
-    ?assertEqual({ok, 1}, redwall_storage:read(Storage, x, 2)),
-    ?assertEqual({ok, 2}, redwall_storage:read(Storage, x, 3)),
-    ?assertEqual({ok, 2}, redwall_storage:read(Storage, x, 1003)),
-    exit(P2, kill),
-    exit(Storage, kill).
-
-%% A peer that offers a copy at `Version' with one page.
-offer_once(Version, Rows) ->
-    receive
-        {'$gen_call', From, copy_start} ->
-            gen_server:reply(From, {ok, make_ref(), Version})
-    end,
-    receive
-        {'$gen_call', PageFrom, {copy_page, _Ref, first, _Limit}} ->
-            gen_server:reply(PageFrom, {ok, Rows, done})
-    end,
-    offer_nothing().
-
-offer_nothing() ->
-    receive
-        {'$gen_call', From, copy_start} -> gen_server:reply(From, empty);
-        _ -> ok
-    end,
-    offer_nothing().
-
-%% The stored version of a StorageServer, and the StorageServers that
-%% start after the LogServers have discarded the records at or below that
-%% version.
-pop(Servers) ->
-    {Proxy, Logs} = epoch(Servers),
-    First = storage(Servers),
-    {ok, _} = redwall_epoch:commit(Proxy, #{mutations => [{set, a, 1}]}),
-    {ok, _} = redwall_epoch:commit(Proxy, #{mutations => [{set, b, 2}]}),
-    {ok, Last} = redwall_epoch:commit(Proxy, #{mutations => [{set, c, 3}]}),
-    ok = await_version(First, Last),
-    %% The stored version is at or below the Known Committed Version,
-    %% which is the last version or the version before it.
-    {ok, #{generation := 0, stored := Stored, version := Last}} = redwall_storage:stored(First, 1000),
-    ?assert(Stored =:= Last orelse Stored =:= Last - 1, Stored),
-    [ok = redwall_log:pop(Pid, Stored) || {_Id, Pid} <- Logs],
-    [?assertMatch(#{popped := Stored}, redwall_log:info(Pid)) || {_Id, Pid} <- Logs],
-    %% The StorageServer with the discarded records applies the later
-    %% records.
-    {ok, Later} = redwall_epoch:commit(Proxy, #{mutations => [{set, d, 4}]}),
-    ok = await_version(First, Later),
-    %% A StorageServer without data and without a peer reads the log from
-    %% the start. The LogServers do not have the first records, so it
-    %% applies no record.
-    Alone = storage(Servers),
-    timer:sleep(300),
-    ?assertMatch(#{version := 0, copies := 0}, redwall_storage:info(Alone)),
-    ?assertMatch({ok, #{stored := 0}}, redwall_storage:stored(Alone, 1000)),
-    %% A StorageServer whose only peer has no data reads the log from the
-    %% start, and applies no record either.
-    Peers = atomics:new(1, []),
-    PeersFun = fun() ->
-        case atomics:get(Peers, 1) of
-            0 -> [Alone];
-            1 -> [First]
-        end
-    end,
-    {ok, Second} = redwall_storage:start(#{coordinators => Servers, poll_ms => 5, peers => PeersFun}),
-    timer:sleep(300),
-    ?assertMatch(#{version := 0, copies := 0}, redwall_storage:info(Second)),
-    %% With a peer that has the data, it copies the data after the next
-    %% answer `popped' of a LogServer, and reads the log from the version
-    %% of the copy.
-    ok = atomics:put(Peers, 1, 1),
-    ok = await_copy(Second, 500),
-    ok = await_version(Second, Later),
-    ?assertEqual({ok, 1}, redwall_storage:read(Second, a, Later)),
-    ?assertEqual({ok, 4}, redwall_storage:read(Second, d, Later)),
-    {ok, Next} = redwall_epoch:commit(Proxy, #{mutations => [{set, e, 5}]}),
-    ok = await_version(Second, Next),
-    ok = await_version(First, Next),
-    ?assertEqual(redwall_storage:read_range(First, 0, <<"z">>, Next), redwall_storage:read_range(Second, 0, <<"z">>, Next)),
-    exit(Proxy, kill),
-    [exit(Storage, kill) || Storage <- [First, Alone, Second]].
+await_true(Fun, 0) ->
+    error({timeout, Fun});
+await_true(Fun, N) ->
+    case Fun() of
+        true ->
+            ok;
+        false ->
+            timer:sleep(10),
+            await_true(Fun, N - 1)
+    end.
 
 %% Waits until the StorageServer has finished a copy.
 await_copy(Storage, 0) ->
@@ -820,39 +846,39 @@ await_copy(Storage, N) ->
             await_copy(Storage, N - 1)
     end.
 
-%% After the loss of the LogServers of an epoch, a recovery resets the
-%% database, and the StorageServer removes its data. The LogServers keep
+%% After the loss of the members of an epoch, a recovery resets the
+%% database, and the StorageServer removes its data. The members keep
 %% their records in memory, so the reset is the default.
 reset(Servers) ->
-    Options = #{coordinators => Servers, logs => 3, replication => 2, lock_timeout_ms => 200, versions_per_second => 0},
+    Options = redwall_test_members:options(Servers),
     {Proxy1, Logs1} = epoch(Servers),
     Storage = storage(Servers),
     {ok, _} = redwall_epoch:commit(Proxy1, #{mutations => [{set, a, 1}, {set, b, 1}]}),
     {ok, V1} = redwall_epoch:commit(Proxy1, #{mutations => [{set, a, 2}]}),
     ok = await_version(Storage, V1),
     ?assertEqual({ok, 2}, redwall_storage:read(Storage, a, V1)),
-    %% One LogServer of 3 stops. The recovery ends the epoch without a
+    %% One member of 3 stops. The recovery ends the epoch without a
     %% reset.
-    exit(element(2, hd(Logs1)), kill),
+    exit(hd(Logs1), kill),
     exit(Proxy1, kill),
     {ok, Proxy2} = redwall_epoch:start(Options),
-    {ok, #{reset := false, epoch := 2, log_system := #{logs := Logs2, durability := memory}}} = redwall_epoch:recovered(Proxy2),
+    {ok, #{reset := false, epoch := 2, log_system := #{members := Logs2}}} = redwall_epoch:recovered(Proxy2),
     ?assertMatch({ok, #{generation := 0, old := [_]}}, redwall_cstate:read(Servers)),
     {ok, V2} = redwall_epoch:commit(Proxy2, #{mutations => [{set, a, 3}]}),
     ok = await_version(Storage, V2),
     ?assertEqual({ok, 3}, redwall_storage:read(Storage, a, V2)),
-    %% Every LogServer of the epoch 2 stops, as after the stop of every
+    %% Every member of the epoch 2 stops, as after the stop of every
     %% node. With the option `reset_after_log_loss => false', the recovery
     %% fails.
     exit(Proxy2, kill),
-    [exit(Pid, kill) || {_Id, Pid} <- Logs2],
+    [exit(Pid, kill) || Pid <- Logs2],
     {ok, Proxy3} = redwall_epoch:start(Options#{reset_after_log_loss => false}),
-    ?assertExit({{shutdown, {recovery, {too_few_replies, 0, 2}}}, _}, redwall_epoch:recovered(Proxy3)),
+    ?assertExit({{shutdown, {recovery, no_replies}}, _}, redwall_epoch:recovered(Proxy3)),
     ?assertMatch({ok, #{generation := 0, current := #{epoch := 2}}}, redwall_cstate:read(Servers)),
     %% Without the option, the recovery resets the database: the
     %% coordinated state has the new log system only, and the next
     %% generation.
-    {ok, Proxy4} = redwall_epoch:start(Options),
+    {ok, Proxy4} = redwall_epoch:start(Options#{candidates => redwall_test_members:start(Servers, 3)}),
     {ok, #{reset := true, epoch := 4, recovery_version := 0}} = redwall_epoch:recovered(Proxy4),
     ?assertMatch({ok, #{generation := 1, old := [], current := #{epoch := 4}}}, redwall_cstate:read(Servers)),
     %% The StorageServer removes its data, and applies the records of the
@@ -881,7 +907,8 @@ reset(Servers) ->
 %% another engine, and the StorageServer calls it for its writes, its
 %% reads and its copy.
 engine(Servers) ->
-    {Proxy, _Logs} = epoch(Servers),
+    {Member, Options} = one_member(Servers, 100000),
+    {ok, Proxy} = redwall_epoch:start(Options),
     Default = storage(Servers),
     {ok, Named} = redwall_storage:start(#{coordinators => Servers, poll_ms => 5, engine => ets}),
     {ok, Other} = redwall_storage:start(#{coordinators => Servers, poll_ms => 5, engine => redwall_storage_test_engine, mvcc_window => 2}),
@@ -900,16 +927,17 @@ engine(Servers) ->
     {ok, Handle = #{engine := redwall_storage_test_engine, features := []}} = redwall_storage:handle(Other),
     ?assertEqual({ok, {ok, 8, 8}}, redwall_storage:read_direct(Handle, {key, b}, 8)),
     ?assertEqual(too_old, redwall_storage:read_direct(Handle, {key, b}, 5)),
-    %% A copy from a StorageServer with one engine to a StorageServer with
-    %% another engine.
-    {ok, Copy} = redwall_storage:start(#{coordinators => Servers, poll_ms => 5, engine => redwall_storage_test_engine, peers => [Default]}),
+    %% A copy from a member with one engine to a StorageServer with another
+    %% engine.
+    [{ok, _} = redwall_epoch:commit(Proxy, #{writes => [{b, N}, {big, <<0:800000>>}]}) || N <- [9, 10]],
+    {ok, Copy} = redwall_storage:start(#{coordinators => Servers, poll_ms => 5, engine => redwall_storage_test_engine}),
     ok = await_copy(Copy, 500),
-    ok = await_version(Copy, 8),
+    ok = await_version(Copy, 10),
     ?assertMatch(#{copies := 1}, redwall_storage:info(Copy)),
-    ?assertEqual({ok, [{b, 8}, {c, 3}]}, redwall_storage:read_range(Copy, a, z, 8)),
+    ?assertEqual({ok, [{b, 10}, {big, <<0:800000>>}, {c, 3}]}, redwall_storage:read_range(Copy, a, z, 10)),
     %% The status has the engine of the StorageServers.
     ?assertMatch(#{storage_engine := ets, storage_durability := memory}, redwall_status:status(#{coordinators => Servers, storages => [Default, Named]})),
     #{storage_engine := Engines, problems := Problems} = redwall_status:status(#{coordinators => Servers, storages => [Default, Other]}),
     ?assertEqual({differ, [ets, redwall_storage_test_engine]}, Engines),
     ?assert(lists:member({storage_engines_differ, [ets, redwall_storage_test_engine]}, Problems), Problems),
-    [exit(Pid, kill) || Pid <- [Default, Named, Other, Copy, Proxy]].
+    [exit(Pid, kill) || Pid <- [Default, Named, Other, Copy, Proxy, Member]].

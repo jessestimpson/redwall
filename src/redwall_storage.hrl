@@ -1,5 +1,5 @@
-%% The state of a StorageServer. `redwall_storage' and
-%% `redwall_storage_watches', which holds the watches, share this record. No
+%% The state of a StorageServer. `redwall_storage',
+%% `redwall_storage_log' and `redwall_storage_watches' share this record. No
 %% other module includes this file. The section names in the comments refer
 %% to the documentation of `redwall_storage'.
 
@@ -36,7 +36,8 @@
     version = 0 :: redwall_storage:version(),
     %% The oldest version that a read can have.
     oldest = 0 :: redwall_storage:version(),
-    %% The highest Known Committed Version that a LogServer has sent.
+    %% The highest Known Committed Version that the StorageServer has
+    %% received. No recovery discards a record at or below it.
     kcv = 0 :: redwall_storage:version(),
     %% The module of the storage engine, and its store. See "Storage
     %% engine".
@@ -47,29 +48,49 @@
     view :: redwall_storage_engine:store(),
     %% The version and the oldest version for direct reads.
     published :: atomics:atomics_ref(),
-    %% The log systems of all epochs, from the last read of the coordinated
-    %% state, in the order of the epochs.
-    systems = [] :: [map()],
-    %% The log system that the StorageServer reads, with `end_version' if
-    %% the epoch has ended.
-    system :: map() | undefined,
-    %% LSN -> {PreviousLSN, Body}: the records above the version that the
-    %% StorageServer has received and not applied.
-    buffer :: gb_trees:tree(
-        redwall_storage:version(), {redwall_storage:version(), redwall_log:body()}
-    ),
-    %% The requests to LogServers without an answer. The label of a
-    %% request is `{Epoch, Log, Number}'.
+    %% The epochs of the StorageServer. See "Epoch of a member" in
+    %% `redwall_storage_log'.
+    epoch :: redwall_cstate:epoch() | undefined,
+    joined :: redwall_cstate:epoch() | undefined,
+    promised = 0 :: non_neg_integer(),
+    %% The log: the last records that the StorageServer has applied, the
+    %% size of their bodies, the highest LSN that is not in the log any
+    %% more, and the options `log_bytes', `tail_bytes' and `order'.
+    log :: ets:table(),
+    log_size = 0 :: non_neg_integer(),
+    floor = 0 :: redwall_storage:version(),
+    log_bytes :: non_neg_integer(),
+    tail_bytes :: pos_integer(),
+    order = true :: boolean(),
+    %% PreviousLSN -> {LSN, KCV, Body, Callers}: the pushes that wait for
+    %% the record with the previous LSN.
+    pushes = #{} :: #{
+        redwall_storage:version() => {
+            redwall_storage:version(),
+            redwall_storage:version(),
+            redwall_storage_log:body(),
+            [gen_server:from()]
+        }
+    },
+    %% Caller -> {From, After}: the requests for records that wait for the
+    %% next record.
+    tails = #{} :: #{pid() => {gen_server:from(), redwall_storage:version()}},
+    %% The log system of the current epoch, or `undefined' while the
+    %% StorageServer waits for an epoch, and the highest epoch that has
+    %% ended as a member has answered.
+    system :: redwall_cstate:log_system() | undefined,
+    ended = 0 :: non_neg_integer(),
+    %% The requests for records without an answer. The label of a request is
+    %% its number. `asked' is the number of the request in progress, `source'
+    %% selects the member for the next request, and `caught_up' is whether
+    %% the last answer had the last record of the member.
     requests :: gen_server:request_id_collection(),
-    %% Log -> the number of the last request to the LogServer.
-    sent = #{} :: #{redwall_log:id() => pos_integer()},
-    %% Log -> the highest LSN that the LogServer has sent.
-    cursors = #{} :: #{redwall_log:id() => redwall_storage:version()},
-    %% The LogServers of the epoch that have answered that they are
-    %% stopped.
-    stopped = [] :: [redwall_log:id()],
-    %% The LogServers of the epoch whose last request has failed.
-    failed = [] :: [redwall_log:id()],
+    request_number = 0 :: non_neg_integer(),
+    asked :: pos_integer() | undefined,
+    source = 0 :: non_neg_integer(),
+    caught_up = false :: boolean(),
+    %% The monitor of the process that reads the coordinated state.
+    reader :: reference() | undefined,
     %% The reads that wait for a version: the caller, the query and the
     %% read version of each.
     waiting = [] :: [{gen_server:from(), redwall_storage:query(), redwall_storage:version()}],
@@ -85,49 +106,33 @@
     watch_timeout_ms :: pos_integer() | infinity,
     max_watches :: non_neg_integer(),
     watch_trigger :: boolean(),
-    committed_at_epoch_end :: boolean(),
-    follow_at_pev :: boolean(),
     %% The number of answers `{ok, Version}' and of answers `timed_out' to
     %% a watch.
     watches_fired = 0 :: non_neg_integer(),
     watches_timed_out = 0 :: non_neg_integer(),
     %% The number of rollbacks.
     rollbacks = 0 :: non_neg_integer(),
-    %% The peers, or a function that returns them.
-    peers = [] ::
-        [gen_server:server_ref()] | fun(() -> [gen_server:server_ref()] | undefined),
     worker :: atom(),
-    %% The copy in progress. See "Copy from another StorageServer". `probe'
-    %% is the state before a peer has answered. `reprobe' is `probe' for a
-    %% StorageServer that has made no progress in an ended epoch.
-    %% `{probing, Monitor, Probe}' is the state while a temporary process
-    %% asks the peers. The map has the peer, the reference and the version
-    %% of the copy, and the key after which the next page starts.
+    %% The copy in progress. See "Copy from a member". The map has the
+    %% member, the reference, the version and the epoch of the copy, and the
+    %% key after which the next page starts.
     copy ::
         undefined
-        | probe
-        | reprobe
-        | {probing, reference(), probe | reprobe}
         | #{
-            peer := gen_server:server_ref(),
+            source := pid(),
             ref := reference(),
             version := redwall_storage:version(),
+            epoch := redwall_cstate:epoch(),
             next := first | {after_key, term()}
         },
     copies = 0 :: non_neg_integer(),
-    %% The number of answers `popped' of a LogServer with a popped version
-    %% above the version of the StorageServer.
-    popped = 0 :: non_neg_integer(),
+    %% The number of answers `removed' of a member.
+    behind_log = 0 :: non_neg_integer(),
     %% The generation of the coordinated state at the last read, and the
     %% number of times that the StorageServer has removed its data after
     %% a reset of the database.
     generation :: non_neg_integer() | undefined,
     resets = 0 :: non_neg_integer(),
-    %% Whether the timer of `poll' runs, the version at the last tenth
-    %% interval, and the version at the last interval.
-    polling = false :: boolean(),
-    checked = -1 :: integer(),
-    polled = -1 :: integer(),
     %% The copies that other StorageServers read from this one: the
     %% version and the timer of each.
     pins = #{} :: #{reference() => {redwall_storage:version(), reference()}},

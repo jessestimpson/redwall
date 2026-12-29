@@ -47,9 +47,9 @@ Each node starts these processes for a cluster:
 2. A process that forms the peace cluster of the coordinators. It tries
    again every 100 ms until every coordinator runs, and then ends.
 3. The worker of the node, with a candidate for the ClusterController.
-   The ClusterController starts the LogServers and the process of each
-   epoch on the workers.
-4. The StorageServer of the node.
+   The ClusterController starts the process of each epoch on a worker.
+4. The StorageServer of the node. It registers with the worker, and is a
+   member or a follower of the epoch.
 
 With another system than peace, the processes of the backend take the place
 of the processes 1 and 2.
