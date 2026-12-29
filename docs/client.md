@@ -442,7 +442,7 @@ client of FoundationDB keeps one request for each key, and the watches of a
 database on the key share it.
 
 **Reset of the database.** After a reset of the database (see [Reset after the
-loss of LogServers](recovery.md#reset-after-the-loss-of-logservers)), the
+loss of the members](recovery.md#reset-after-the-loss-of-the-members)), the
 future of each watch is ready.
 
 **End of a watch.** A watch ends when the process that receives its message

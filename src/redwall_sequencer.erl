@@ -16,7 +16,7 @@
 %% The recovery transaction is the first record of an epoch (paper, section
 %% 2.4.4). Its LSN is the first commit version of the epoch, and its
 %% previous LSN is the Recovery Version. The process of the epoch sends it
-%% to every LogServer of the epoch, and waits for every answer. If one of
+%% to every member of the epoch, and waits for every answer. If one of
 %% them does not answer, the process stops with the reason
 %% `{shutdown, {recovery, {recovery_transaction, Reason}}}'. The process
 %% also gives the version to the functions of the Resolver.
@@ -57,8 +57,8 @@
 %% `next_version/5' returns `{error, versions_in_flight}'.
 %%
 %% The read version is at or below the Recovery Version of the recovery
-%% that ends the epoch, because every LogServer of the epoch has stored the
-%% record with the read version. A LogServer of the epoch therefore stores
+%% that ends the epoch, because every member of the epoch has stored the
+%% record with the read version. A member of the epoch therefore stores
 %% no record of a client at or above the Recovery Version plus
 %% `max_versions_in_flight', which is the first commit version of the next
 %% epoch. A record of a client that the recovery discards has an LSN below
@@ -90,9 +90,9 @@
 %% version of an epoch. It plants a defect for the simulation.
 %%
 %% The process of an epoch does not learn that a later epoch exists. The
-%% process of an ended epoch still assigns versions. The LogServers of the
+%% process of an ended epoch still assigns versions. The members of the
 %% ended epoch are stopped, so no record with these versions is stored.
-%% The process confirms with the LogServers that the epoch is live before
+%% The process confirms with the members that the epoch is live before
 %% it gives the read version to a client. See {@link redwall_epoch}.
 %%
 %% == Departures from the paper ==

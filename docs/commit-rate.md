@@ -8,9 +8,10 @@ Proxy commits them. FoundationDB has the Ratekeeper for this purpose.
 
 ## Problem
 
-The Proxy commits a transaction when the LogServers have stored its
-record. It does not wait for a StorageServer. A benchmark on 2026-12-22
-had 256 clients. Each transaction set 10 keys. All Erlang nodes ran on
+The Proxy commits a transaction when every member of the epoch has its record
+in its log. It does not wait until a StorageServer has applied the record. A
+benchmark on 2026-12-22 had 256 clients and a version of redwall with
+LogServers. Each transaction set 10 keys. All Erlang nodes ran on
 one computer.
 
 | Measurement | Value |
@@ -24,15 +25,16 @@ The lag has these effects:
 
 - A read at a new read version waits until the StorageServer has applied
   that version. The wait grows with the lag.
-- The LogServers keep every record that a StorageServer has not stored.
-  Their memory grows with the lag.
+- A member that applies a record cannot answer the next one, so the latency of
+  the commits grows with the work of a record.
+- A follower that is behind the log of a member copies the whole data.
 
 ## Terms
 
 | Term | Definition |
 |---|---|
 | Work | The number of mutations of a record |
-| Queue | The work of the records that the Proxy has sent to the LogServers and that a StorageServer has not applied |
+| Queue | The work of the records that the Proxy has sent to the members and that a StorageServer has not applied |
 | Age | The time since the Proxy sent the oldest record of the queue |
 | Capacity | The work that a StorageServer applies per second while its queue is not empty |
 | Lag | The queue divided by the capacity, in milliseconds |
@@ -72,8 +74,7 @@ structure. The sampler is [redwall_sampler](../src/redwall_sampler.erl).
 ### Measurement
 
 **List of the StorageServers.** The sampler takes the list of the
-StorageServers from `redwall_worker:storages/1` on its node. A StorageServer
-finds its peers in the same way. The worker starts the process of the epoch,
+StorageServers from `redwall_worker:storages/1` on its node. The worker starts the process of the epoch,
 and gives it the name of the worker in the option `worker`. The option
 `storages` replaces the list in tests and in an epoch without a worker. A
 process of an epoch without the two options measures nothing.
@@ -82,8 +83,8 @@ process of an epoch without the two options measures nothing.
 result has the version of the StorageServer. The StorageServer needs no new
 message. The sampler sends the requests to all StorageServers at the same
 time, with a time limit of 1,000 ms. A StorageServer answers between two
-answers of a LogServer. In the benchmark, it handled one answer of a LogServer
-in about 13 ms.
+records. In the benchmark of the version with LogServers, it handled one answer
+of a LogServer in about 13 ms.
 
 The process of the epoch keeps one row `{LSN, Before, SentAt}` for each
 record that a StorageServer has not applied. `Before` is the sum of the
@@ -133,7 +134,7 @@ commits.
 | State of the StorageServer | Counted | Reason |
 |---|---|---|
 | Its age was below the target at least once in this epoch | Yes | It can follow the commits |
-| It copies from a peer (`{error, not_ready}`) | No | It has no version |
+| It copies from a member (`{error, not_ready}`) | No | It has no version |
 | It has not applied every record of the earlier epochs, or has not reached an age below the target | No | Its queue is from the time before its start or before this epoch |
 | It has not answered for 1,000 ms | No | It can be stopped or cut off |
 | It has a queue and has applied nothing for 5,000 ms | No | It cannot follow at any rate |
@@ -267,7 +268,7 @@ has a limit of 1,000 ms.
 |---|---|
 | Delay the requests for a read version | Transactions that only write have no such request |
 | Compute the rate in the ClusterController | The ClusterController does not have the work of the records. A change of the leader would interrupt the limit |
-| Take the position of a StorageServer from its requests to the LogServers | It needs no sampler. A StorageServer without an answer then looks like a slow one, and the messages of the LogServer change |
+| Take the position of a StorageServer from its answers to the pushes and from its requests to a member | It needs no sampler. A StorageServer without an answer then looks like a slow one, and the messages of a member change |
 | Limit the number of bytes or versions between the last record and the slowest StorageServer | The highest queue depends on the hardware. At a fixed limit, the commits stop and start |
 | Wait for a StorageServer in each commit | Each commit gets the delay of a StorageServer |
 
@@ -298,8 +299,7 @@ The run has 30 s. The last two columns are for the second half.
 | One commit of 10 mutations per second, without an overload | 0 ms | 0 ms | 1 |
 
 A sample every 1,000 ms is the interval at which the ClusterController
-reads the coordinated state for the pop. That interval is too long for
-this rule.
+reads the coordinated state. That interval is too long for this rule.
 
 ## Results of the measurement
 
@@ -343,7 +343,7 @@ runs of 8 s was 118,300 transactions per second with the option, and
 |---|---|
 | Unit tests of `redwall_rate` | The queue from a version, the capacity with an empty queue, each row of the tables "Rate" and "Counted StorageServers", and the credit |
 | Unit tests of `redwall_epoch` | The order of waiting transactions, `batch_max`, a rejected transaction that is not in the log, the end of the limit, and the stop of the process |
-| Simulation | Runs with slow StorageServers, a low target and a low rate. The invariants of every run hold. No LogServer has a write of a rejected transaction, and a Proxy that runs answers each commit |
+| Simulation | Runs with slow StorageServers, a low target and a low rate. The invariants of every run hold. No StorageServer has a write of a rejected transaction in its log, and a Proxy that runs answers each commit |
 | Planted defects | `rate_commit`: the Proxy commits a rejected transaction. `rate_lose`: the Proxy loses a waiting transaction |
 | Porcupine | Histories with `process_behind`, which the checker treats as not committed |
 | TLA+ models | No change. The limit delays the action `Assign` and adds no state of the models |
@@ -375,7 +375,7 @@ The benchmark had these conditions:
 
 | Date | Decision | Reason |
 |---|---|---|
-| 2026-12-22 | The slowest counted StorageServer limits the whole cluster. The Proxy does not ignore a slow StorageServer that is counted. | Each StorageServer has all the data, and a client reads from the StorageServer of its node first. The limit keeps the wait of these reads short on every node, and limits the records that the LogServers keep. |
+| 2026-12-22 | The slowest counted StorageServer limits the whole cluster. The Proxy does not ignore a slow StorageServer that is counted. | Each StorageServer has all the data, and a client reads from the StorageServer of its node first. The limit keeps the wait of these reads short on every node. |
 
 ## Open question
 

@@ -8,9 +8,9 @@
 
 -include("redwall_eta.hrl").
 
--export([recover/4, transaction/5, write/4, watch/3, late_watch/3, late_change/4, watch_key/1, join/2, start_log/3]).
--export([worker/5, force_recovery/1, worker_node/1, register_storage/4]).
--export([sequencer_node/1, log_node/1, storage_node/1, keys/0, canon/1]).
+-export([recover/4, await_proxy/1, transaction/5, write/4, watch/3, late_watch/3, late_change/4, watch_key/1, join/2]).
+-export([worker/5, worker_name/0, force_recovery/1, worker_node/1]).
+-export([sequencer_node/1, storage_node/1, keys/0, canon/1]).
 -export([coordinators/1, coordinator_ids/0, coordinator_id/1, coordinator_node/1, coordinator/3, form_cluster/2]).
 -export([term_key/0, change_coordinators/4, replace_coordinator/3]).
 -export([b_transaction/5, b_final/3]).
@@ -29,43 +29,51 @@ recover(Tab, N, CState, Mode) ->
     %% of the run has succeeded. A later recovery can fail because the
     %% cluster has no leader.
     _ = ets:member(Tab, cluster_ready) orelse await_cluster(Tab, CState, 200),
-    %% Each LogServer runs on a simulated node of its own. The process of
-    %% the epoch starts the LogServer on that node through `erpc'. The call
-    %% has a limit of time, because a disconnect can lose the request.
-    Recruit = fun(Log = #{id := Id}) ->
-        Log1 =
-            case Mode of
-                %% The planted defect: a new LogServer starts without the
-                %% records that the recovery read from the previous epoch.
-                no_copy -> Log#{records := []};
-                _ -> Log
-            end,
-        ok = eta_net:place(log_node(Id), []),
-        try
-            erpc:call(log_node(Id), ?MODULE, start_log, [Tab, Log1, Mode], 1000)
-        catch
-            error:{erpc, Reason} -> {error, {erpc, Reason}};
-            Class:Reason -> {error, {Class, Reason}}
-        end
-    end,
+    %% The candidates are the StorageServers that run. The number of the
+    %% operation selects the first one, so the recoveries of a run have
+    %% different members.
+    Running = await_storages(Tab, 200),
+    {Front, Back} = lists:split(N rem max(1, length(Running)), Running),
     Options = (maps:merge(proxy_options(N, Mode), rate_options(Tab, Mode)))#{
         coordinators => coordinators(CState),
-        logs => 3,
-        lock_timeout_ms => 200,
-        recruit => Recruit
+        members => 3,
+        candidates => Back ++ Front,
+        lock_timeout_ms => 200
     },
     %% The process starts on the node of this process.
     {ok, Proxy} = redwall_epoch:start(Options),
     true = ets:insert(Tab, {{sequencer, N}, Proxy}),
     try redwall_epoch:recovered(Proxy) of
-        {ok, #{epoch := Epoch, recovery_version := RV, previous_epoch_end_version := PEV}} ->
-            true = ets:insert(Tab, [{{proxy, N}, Proxy, Epoch}, {{recovered, N}, Epoch, PEV, RV}])
+        {ok, #{epoch := Epoch, recovery_version := RV}} ->
+            true = ets:insert(Tab, [{{proxy, N}, Proxy, Epoch}, {{recovered, N}, Epoch, RV}])
     catch
         exit:{{shutdown, {recovery, Reason}}, _Call} ->
             true = ets:insert(Tab, {{recovery_failed, N}, Reason});
         exit:Reason ->
             %% The process was killed, or did not answer in time.
             true = ets:insert(Tab, {{recovery_failed, N}, {exit, reason(Reason)}})
+    end.
+
+%% Waits until the Proxy of an epoch runs, and returns the Proxy and its epoch.
+await_proxy(Tab) ->
+    case ets:match(Tab, {{proxy, '_'}, '$1', '$2'}) of
+        [] ->
+            ok = timer:sleep(10),
+            await_proxy(Tab);
+        Proxies ->
+            lists:last(lists:keysort(2, [{Proxy, Epoch} || [Proxy, Epoch] <- Proxies]))
+    end.
+
+%% The StorageServers that run. The function waits until 3 of them have started,
+%% for the first recovery of a run.
+await_storages(Tab, Tries) ->
+    Running = [Pid || Pid <- storages(Tab), is_process_alive(Pid)],
+    case length(ets:match(Tab, {{storage_started, '_'}, '$1'})) >= 3 of
+        false when Tries > 0 ->
+            ok = timer:sleep(10),
+            await_storages(Tab, Tries - 1);
+        _ ->
+            Running
     end.
 
 %% Starts the worker of the node of the caller. With `Candidate', the
@@ -109,9 +117,9 @@ with_candidate(Options, false, _Tab, _Node, _Mode) ->
 with_candidate(Options, true, Tab, Node, Mode) ->
     Options#{
         candidate => #{
-            logs => 3,
-            %% Each LogServer of an epoch is on a node of its own, unless
-            %% the run has the config `workers => three'.
+            members => 3,
+            %% An epoch has 3 members, unless the run has the config
+            %% `workers => three'.
             min_workers => ets:lookup_element(Tab, min_workers, 2, 3),
             widen_ms =>
                 case Mode of
@@ -126,8 +134,7 @@ with_candidate(Options, true, Tab, Node, Mode) ->
             notify => fun(Event) -> event(Tab, Node, Event) end,
             %% The planted defects of the ClusterController.
             monitor_roles => Mode =/= no_monitor_roles,
-            step_down => Mode =/= no_step_down andalso Mode =/= session_no_fence,
-            pop_limit => Mode =/= pop_no_limit
+            step_down => Mode =/= no_step_down andalso Mode =/= session_no_fence
         }
     }.
 
@@ -598,8 +605,8 @@ session_violation(Tab, Property, Detail) ->
 
 %% Starts the worker of the second cluster `b' on the node of the caller,
 %% with the class and the candidate of the worker of the first cluster.
-%% A worker of the class `stateless' also has a StorageServer of the
-%% second cluster, with the storage engine `redwall_storage_test_engine'.
+%% A worker of another class than `stateless' also has a StorageServer of
+%% the second cluster, with the storage engine `redwall_storage_test_engine'.
 %% The processes of the second cluster have the registered names of
 %% `redwall_cluster' for the cluster `b', and record their rows in the
 %% table `TabB'. See "Runs with two clusters" in `redwall_dst'.
@@ -616,6 +623,8 @@ second_worker(TabB, LocalB, Node, Class, Candidate) ->
         end,
     case Class of
         stateless ->
+            true;
+        _ ->
             {ok, Storage} = redwall_storage:start(#{
                 name => redwall_cluster:storage(b),
                 coordinators => {local, LocalB},
@@ -623,9 +632,7 @@ second_worker(TabB, LocalB, Node, Class, Candidate) ->
                 engine => redwall_storage_test_engine,
                 poll_ms => 100
             }),
-            true = ets:insert(TabB, {{storage_started, Node}, Storage});
-        log ->
-            true
+            true = ets:insert(TabB, [{{storage_started, Node}, Storage}, {{at, Storage}, Node, member}])
     end.
 
 %% A transaction of the second cluster, on a worker node. The client
@@ -716,54 +723,17 @@ isolated(_TabB, _C, _Key, {b, _}) ->
 isolated(TabB, C, Key, Found) ->
     ets:insert(TabB, {{b_violation, C}, #{property => isolation, key => Key, found => Found}}).
 
-%% Records the StorageServer `Storage' of the place `Slot' in the list of
-%% the coordinated state, under the name of the place. A run with the pop
-%% uses this function. A ClusterController sends a pop when every
-%% StorageServer of that list has answered. The function tries `Tries'
-%% times, because the coordinated state can give no answer.
-register_storage(_CState, _Slot, _Storage, 0) ->
-    ok;
-register_storage(CState, Slot, Storage, Tries) ->
-    Name = list_to_atom(lists:concat(["storage_", Slot])),
-    try redwall_cstate:storage(coordinators(CState), Name, Storage, 500) of
-        ok -> ok;
-        _ -> register_storage(CState, Slot, Storage, Tries - 1)
-    catch
-        _:_ -> register_storage(CState, Slot, Storage, Tries - 1)
-    end.
-
-%% Starts a role on the node `Node', for the worker of that node.
-start_role(Tab, Node, Mode, Role, Options0) ->
+%% Starts the process of an epoch on the node `Node', for the worker of that
+%% node.
+start_role(Tab, Node, Mode, proxy, Options0) ->
     Count = ets:update_counter(Tab, roles, 1, {roles, 0}),
-    Options =
-        case {Role, Mode} of
-            {log, no_copy} -> Options0#{records := []};
-            {log, no_push_order} -> Options0#{order => false};
-            {proxy, _} -> maps:merge(maps:merge(Options0, proxy_options(Count, Mode)), rate_options(Tab, Mode));
-            _ -> Options0
-        end,
-    Start =
-        case Role of
-            log -> fun redwall_log:start/1;
-            proxy -> fun redwall_epoch:start/1
-        end,
-    case Start(Options) of
+    case redwall_epoch:start(maps:merge(maps:merge(Options0, proxy_options(Count, Mode)), rate_options(Tab, Mode))) of
         {ok, Pid} ->
-            Key =
-                case Options of
-                    #{id := Id} when Role =:= log -> {log, Id};
-                    _ -> {Role, Count}
-                end,
             %% The row `{proxy, _}' of the process of an epoch has the
             %% epoch, so the function `event/3' inserts it after the
             %% recovery. The row `{sequencer, _}' has each such process
             %% from its start.
-            _ =
-                case Role of
-                    proxy -> ets:insert(Tab, {{sequencer, {controller, Count}}, Pid});
-                    log -> ets:insert(Tab, {Key, Pid})
-                end,
-            true = ets:insert(Tab, {{at, Pid}, Node, Role}),
+            true = ets:insert(Tab, [{{sequencer, {controller, Count}}, Pid}, {{at, Pid}, Node, proxy}]),
             {ok, Pid};
         Error ->
             Error
@@ -773,8 +743,8 @@ start_role(Tab, Node, Mode, Role, Options0) ->
 event(Tab, Node, {leader, Term}) ->
     %% A second leader of one term is a violation of `one_leader'.
     ets:insert_new(Tab, {{leader, Term}, Node}) orelse ets:insert(Tab, {{second_leader, Term}, Node});
-event(Tab, _Node, {recovered, #{epoch := Epoch, recovery_version := RV, previous_epoch_end_version := PEV, proxy := Proxy}}) ->
-    ets:insert(Tab, [{{proxy, {controller, Epoch}}, Proxy, Epoch}, {{recovered, {controller, Epoch}}, Epoch, PEV, RV}]);
+event(Tab, _Node, {recovered, #{epoch := Epoch, recovery_version := RV, proxy := Proxy}}) ->
+    ets:insert(Tab, [{{proxy, {controller, Epoch}}, Proxy, Epoch}, {{recovered, {controller, Epoch}}, Epoch, RV}]);
 event(Tab, _Node, {recovery_failed, Reason}) ->
     Count = ets:update_counter(Tab, events, 1, {events, 0}),
     Short =
@@ -828,6 +798,7 @@ proxy_options(Count, Mode) ->
             end,
         report => Mode =/= no_report,
         confirm => Mode =/= no_confirm,
+        copy_records => Mode =/= no_copy,
         check => Mode =/= no_check,
         check_ranges => Mode =/= no_range_check,
         check_batch => Mode =/= no_batch_check,
@@ -876,29 +847,6 @@ rate_options(Tab, Mode) ->
 join(Tab, _Mode) ->
     true = ets:insert(Tab, {{node, node()}, true}),
     ok.
-
-%% Starts a LogServer on the node of the caller. `erpc' calls this
-%% function on the node of the LogServer.
-%%
-%% 1 LogServer in 2 has a limit of 1 byte for the answer to a tail request.
-%% Each of its answers has one record. The records of a run are too small
-%% for the default limit.
-start_log(Tab, Log = #{id := Id = {Epoch, Index}}, Mode) ->
-    ?ETA_LABEL(log_starter),
-    ok = join(Tab, Mode),
-    Order = Log#{order => Mode =/= no_push_order},
-    Options =
-        case (Epoch + Index) rem 2 of
-            0 -> Order#{tail_bytes => 1};
-            1 -> Order
-        end,
-    case redwall_log:start(Options) of
-        {ok, Pid} ->
-            true = ets:insert(Tab, {{log, Id}, Pid}),
-            {ok, Pid};
-        Error ->
-            Error
-    end.
 
 %% Runs one transaction. `C' is the number of the client.
 %%
@@ -1088,7 +1036,7 @@ write(Tab, C, {Proxy, Epoch}, R) ->
 %% <li>In a run with the config `watch_clears', the client records the
 %%   value and the read version of that read in the row
 %%   `{watch_reread, C}'. The harness decides `watch_change' from the row
-%%   and from the records of the LogServers.</li>
+%%   and from the records of the StorageServers.</li>
 %% <li>After a failed commit, the future must have the error of the
 %%   commit (`watch_error').</li>
 %% </ul>
@@ -1258,7 +1206,7 @@ watch_reread(Db, Key, Tries) ->
 %%   commit succeeds. Before each new attempt it waits for 50 ms. After
 %%   every third failed attempt in a row with another error than a
 %%   conflict, the client asks the ClusterControllers for a recovery,
-%%   because an epoch with a lost record to a LogServer commits no
+%%   because an epoch with a lost record to a member commits no
 %%   transaction.</li>
 %% <li>After the commit, the client records the row `{watch, C}' with
 %%   `late => true'. When the future is ready, it records the rows
@@ -1371,7 +1319,7 @@ watch_key(I) -> <<"w", I>>.
 %% `{Key, not_found}' or `{Key, {Value, unknown}}' for each key, and for
 %% each key of the workload in each range. The client library does not
 %% return the LSN of the record that wrote a value. The harness finds that
-%% LSN in the records of the LogServers.
+%% LSN in the records of the StorageServers.
 %%
 %% Each key of the result is the canonical form of the key. In a run with
 %% mixed keys, a read of a range can return a key in another form than
@@ -2006,9 +1954,6 @@ worker_node(N) -> list_to_atom("worker_" ++ integer_to_list(N)).
 %% The node of the StorageServer of the place `Slot' that the operation
 %% `N' started. The first StorageServer of a place has the number 0.
 storage_node({Slot, N}) -> list_to_atom(lists:concat(["storage_", Slot, "_", N])).
-
-log_node({Epoch, Index}) ->
-    list_to_atom("log_" ++ integer_to_list(Epoch) ++ "_" ++ integer_to_list(Index)).
 
 %% An exit reason without the pid of the call, so that the table holds the
 %% same term in every run of a seed.

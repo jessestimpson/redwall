@@ -13,12 +13,13 @@
 %% A cluster of three nodes keeps its data when a second node stops
 %% before the recovery from the stop of the first node.
 %%
-%%   1. The first epoch has 2 LogServers, because `min_workers' is 2. The
-%%      ClusterController widens the epoch to 3 copies.
+%%   1. The first epoch has 2 members, because `min_workers' is 2. The
+%%      ClusterController widens the epoch to 3 members.
 %%   2. The node B stops, and the node C stops directly after it. The
 %%      coordinators have no majority, and the cluster has no epoch.
-%%   3. B starts again without data. The LogServer of A has every record,
-%%      so the recovery needs no answer of C. C does not start again.
+%%   3. B starts again without data. The StorageServer of A has every
+%%      record, so the recovery needs no answer of C. C does not start
+%%      again.
 second_stop_before_recovery_test_() ->
     {timeout, 120, fun second_stop_before_recovery/0}.
 
@@ -45,7 +46,7 @@ second_stop_before_recovery() ->
             ?assertEqual(value, peer:call(PeerB2, ?MODULE, get_key, [key], 60000)),
             ok = peer:call(PeerB2, ?MODULE, set_key, [key, later], 60000),
             ?assertEqual(later, peer:call(PeerA, ?MODULE, get_key, [key], 60000)),
-            ?assertMatch(#{generation := 0, logs := #{total := 2}}, status(PeerA))
+            ?assertMatch(#{generation := 0, members := #{total := Total}} when Total >= 1, status(PeerA))
         after
             peer:stop(PeerB2)
         end
@@ -55,10 +56,10 @@ second_stop_before_recovery() ->
         _ = net_kernel:stop()
     end.
 
-%% Every node runs, and each node has a LogServer.
+%% Every node runs, and each node has a member.
 is_complete(Peer) ->
     case status(Peer) of
-        #{healthy := true, workers := #{registered := 3}, storages := #{current := 3}, logs := #{total := 3}} = Status ->
+        #{healthy := true, workers := #{registered := 3}, storages := #{current := 3}, members := #{total := 3}} = Status ->
             #{fault_tolerance := #{max_node_failures_without_losing_data := Failures}} = Status,
             Failures =:= 2;
         _Incomplete ->

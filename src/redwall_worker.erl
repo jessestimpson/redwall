@@ -44,10 +44,14 @@
 %%
 %% == Roles ==
 %%
-%% `start_role/3' starts a LogServer or the process of an epoch
-%% ({@link redwall_epoch}) on the node of the worker. The worker does not
-%% link to the role and does not monitor it. The ClusterController monitors
-%% the roles of an epoch.
+%% `start_role/3' starts the process of an epoch ({@link redwall_epoch}) on
+%% the node of the worker. The worker does not link to the role and does not
+%% monitor it. The ClusterController monitors the roles of an epoch.
+%%
+%% The worker does not start the StorageServer of its node. The StorageServer
+%% registers with the worker (`register_storage/3'), and the worker reports
+%% it to the ClusterController. The report has the epoch in which the
+%% StorageServer has caught up with the members.
 %%
 %% == Information about the database ==
 %%
@@ -108,9 +112,8 @@
 %% <li>The worker reads the coordinated state at an interval. A worker of
 %%   FoundationDB waits for a change with a request that the coordinator
 %%   answers late.</li>
-%% <li>The roles of redwall do not read the information about the
-%%   database. They read the process of each LogServer from the
-%%   coordinated state.</li>
+%% <li>The StorageServers do not read the information about the database.
+%%   They read the members of the epoch from the coordinated state.</li>
 %% <li>A worker has one of three classes and no locality. See
 %%   {@link redwall_cluster_controller}.</li>
 %% </ul>
@@ -123,20 +126,20 @@
 
 -export([start/1, start_link/1, stop/1]).
 -export([start_role/3, db_info/1, info/1]).
--export([register_storage/2, storages/1]).
+-export([register_storage/3, storages/1]).
 -export([session/1, subscribe/3, unsubscribe/2, close/2]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 -export_type([options/0, role/0, class/0, db_info/0]).
 
--type role() :: log | proxy.
+%% A `member' is a StorageServer. The worker does not start it.
+-type role() :: proxy | member.
 
-%% The ClusterController prefers a worker of the class `log' for a
-%% LogServer, and a worker of the class `stateless' for the process of an
-%% epoch.
-%% The default is `unset'. FoundationDB has these and further process
+%% The ClusterController prefers a worker of the class `storage' for a member
+%% of an epoch, and a worker of the class `stateless' for the process of an
+%% epoch. The default is `unset'. FoundationDB has these and further process
 %% classes.
--type class() :: log | stateless | unset.
+-type class() :: storage | stateless | unset.
 
 %% `roles' replaces the function that starts a role. The default starts
 %% the role with `start/1' of its module. A test uses the option to record
@@ -164,7 +167,7 @@
     epoch := redwall_cstate:epoch() | undefined,
     proxies := [pid()],
     %% The StorageServers of the cluster: each StorageServer that has
-    %% registered with the worker of its node (`register_storage/2'),
+    %% registered with the worker of its node (`register_storage/3'),
     %% for the workers that have registered with the ClusterController.
     storages := [pid()]
 }.
@@ -207,6 +210,8 @@
     %% The StorageServer of this node and its monitor.
     storage :: pid() | undefined,
     storage_monitor :: reference() | undefined,
+    %% The epoch in which the StorageServer has caught up as a follower.
+    caught_up :: redwall_cstate:epoch() | undefined,
     %% The start time of the read of the coordinated state in progress,
     %% and the start time of the last read that returned `controller'.
     read_started :: integer() | undefined,
@@ -275,11 +280,13 @@ db_info(Name) ->
 %% ClusterController, which gives the StorageServers of the cluster to
 %% every worker in the information about the database. The call sends one
 %% message, and does nothing if the node has no such worker. A
-%% StorageServer calls it at its start and at every tenth interval,
-%% because a worker can start after the StorageServer.
--spec register_storage(atom(), pid()) -> ok.
-register_storage(Name, Storage) when is_atom(Name), is_pid(Storage) ->
-    gen_server:cast(Name, {storage, Storage}).
+%% StorageServer calls it at its start, when it has caught up with the
+%% members of an epoch, and at each interval of its poll, because a worker can
+%% start after the StorageServer. `CaughtUp' is the epoch in which the
+%% StorageServer has caught up as a follower, or `undefined'.
+-spec register_storage(atom(), pid(), redwall_cstate:epoch() | undefined) -> ok.
+register_storage(Name, Storage, CaughtUp) when is_atom(Name), is_pid(Storage) ->
+    gen_server:cast(Name, {storage, Storage, CaughtUp}).
 
 %% @doc Returns the StorageServers of the cluster that the worker with the
 %% name `Name' of this node knows, or `undefined' if the ClusterController
@@ -422,14 +429,10 @@ handle_call(info, _From, State) ->
 %% The process of an epoch reads the list of the StorageServers from this
 %% worker. See `storages/1'.
 role_options(proxy, RoleOptions, #{name := Name}) ->
-    RoleOptions#{worker => Name};
-role_options(_Role, RoleOptions, _Options) ->
-    RoleOptions.
+    RoleOptions#{worker => Name}.
 
 start_role_on_this_node(Role, RoleOptions, #{roles := StartRole}) ->
     StartRole(Role, RoleOptions);
-start_role_on_this_node(log, RoleOptions, _Options) ->
-    redwall_log:start(RoleOptions);
 start_role_on_this_node(proxy, RoleOptions, _Options) ->
     redwall_epoch:start(RoleOptions).
 
@@ -439,12 +442,15 @@ start_role_on_this_node(proxy, RoleOptions, _Options) ->
 %% A message `db_info' has the information about the database, from the
 %% ClusterController of `Term'. The message is also the answer to a
 %% registration.
-handle_cast({storage, Storage}, State = #state{storage = Storage}) ->
+handle_cast({storage, Storage, CaughtUp}, State = #state{storage = Storage, caught_up = CaughtUp}) ->
     {noreply, State};
-handle_cast({storage, Storage}, State = #state{storage_monitor = Old}) ->
+handle_cast({storage, Storage, CaughtUp}, State = #state{storage = Storage}) ->
+    {noreply, send_registration(State#state{caught_up = CaughtUp})};
+handle_cast({storage, Storage, CaughtUp}, State = #state{storage_monitor = Old}) ->
     _ = is_reference(Old) andalso erlang:demonitor(Old, [flush]),
     Monitor = erlang:monitor(process, Storage),
-    {noreply, send_registration(State#state{storage = Storage, storage_monitor = Monitor})};
+    Registered = State#state{storage = Storage, storage_monitor = Monitor, caught_up = CaughtUp},
+    {noreply, send_registration(Registered)};
 handle_cast({db_info, Info = #{term := Term}}, State = #state{controller = {Term, _Pid}}) ->
     true = ets:insert(maps:get(name, State#state.options), {db_info, Info}),
     {noreply, State#state{registered = true, db_info = Info}};
@@ -499,7 +505,9 @@ handle_info({'DOWN', Reader, process, _Pid, Reason}, State = #state{cstate_reade
             {noreply, Idle}
     end;
 handle_info({'DOWN', Monitor, process, _Pid, _Reason}, State = #state{storage_monitor = Monitor}) ->
-    NoStorage = State#state{storage = undefined, storage_monitor = undefined},
+    NoStorage = State#state{
+        storage = undefined, storage_monitor = undefined, caught_up = undefined
+    },
     {noreply, send_registration(NoStorage)};
 handle_info(
     {'DOWN', Monitor, process, _Pid, _Reason}, State = #state{controller_monitor = Monitor}
@@ -687,7 +695,8 @@ send_registration(State = #state{controller = {Term, Pid}, options = Options}) -
     Registration = with_session(State, #{
         node => node(),
         class => maps:get(class, Options, unset),
-        storage => State#state.storage
+        storage => State#state.storage,
+        caught_up => State#state.caught_up
     }),
     ok = gen_server:cast(Pid, {register, self(), Registration, Term}),
     _ = ?ETA_LOG(

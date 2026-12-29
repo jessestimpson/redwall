@@ -45,9 +45,13 @@
 %%           process, and every other name has no process or a live
 %%           process.
 %%
-%% A run kills one node only. A LogServer of redwall keeps its records in
-%% memory, and a cluster that loses the LogServers of two nodes loses the
-%% database.
+%% A run kills one node only. A StorageServer of redwall keeps its data
+%% in memory, and a cluster that loses every member of an epoch loses the
+%% database. A partition can cause an epoch whose only member is on the node
+%% `victim'. If the harness then kills that node and the node stays stopped,
+%% the cluster does not serve the last reads, and the run violates `final'.
+%% The harness does not exclude such a run. In a search of the seeds 1 to 300
+%% with `restart_at_end => false', seed 140 was the only such run.
 %%
 %% The config key `mode' selects a planted defect of
 %% `redwall_registry_dst_client:register/5'. The config key `stops' turns the

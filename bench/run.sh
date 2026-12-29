@@ -7,7 +7,7 @@
 #   SECONDS  The run time of each row of the first table. The default
 #            is 3.
 #
-# The benchmark starts 7 more Erlang nodes on this computer, and needs
+# The benchmark starts 6 more Erlang nodes on this computer, and needs
 # `epmd'.
 set -e
 cd "$(dirname "$0")/.."

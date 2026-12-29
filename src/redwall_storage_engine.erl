@@ -40,7 +40,7 @@
 %% <li>`advance/2' sets the oldest version. The engine can remove the
 %%   versions that no read at or above the oldest version returns. It can
 %%   remove a part of them in each call. The StorageServer calls the
-%%   function after each answer of a LogServer, also with an oldest
+%%   function after each record or group of records, also with an oldest
 %%   version that has not changed.</li>
 %% <li>`read/3' answers a query of `redwall_storage:query()' at a
 %%   version. A process other than the StorageServer can call it at the
@@ -72,11 +72,11 @@
 %%   redwall stops a StorageServer with another engine than the other
 %%   StorageServers of its cluster. `redwall_status:status/1' reports
 %%   the engines, and the problem `storage_engines_differ'.</li>
-%% <li>The LogServers keep their records in memory with every engine
-%%   (`redwall_log:durability/0'). An engine of the durability `disk'
-%%   alone does not keep the data of a cluster over the stop of every
-%%   node: the recovery resets the database after the loss of the
-%%   LogServers. See "Reset" in {@link redwall_recovery}.</li>
+%% <li>A StorageServer keeps its log in memory with every engine
+%%   ({@link redwall_storage_log}). An engine of the durability `disk' alone
+%%   does not keep the data of a cluster over the stop of every node: the
+%%   recovery resets the database after the loss of the members. See "Reset"
+%%   in {@link redwall_recovery}.</li>
 %% </ul>
 -module(redwall_storage_engine).
 

@@ -23,11 +23,11 @@ controller() ->
     Options = options(Coordinators),
     {ok, Worker} = redwall_worker:start(#{name => ?WORKER, coordinators => Coordinators, poll_ms => 20}),
     {ok, A} = redwall_cluster_controller:start(Options),
-    {ok, Storage} = redwall_storage:start(#{coordinators => Coordinators, poll_ms => 5}),
+    {ok, Storage} = redwall_storage:start(#{coordinators => Coordinators, poll_ms => 5, worker => ?WORKER}),
     try
         %% The first candidate wins the election of term 1 and recruits the
         %% epoch 1 on the worker.
-        #{term := 1, epoch := 1, proxies := [Proxy1]} = await_epoch(1),
+        #{term := 1, epoch := 1} = await_epoch(1),
         ?assertMatch(#{role := leader, term := 1, workers := [_]}, redwall_cluster_controller:info(A)),
         ?assertMatch({ok, #{controller := {1, A}}}, redwall_cstate:read(Coordinators)),
         ?assertMatch(#{controller := {1, A}, registered := true}, redwall_worker:info(?WORKER)),
@@ -39,34 +39,28 @@ controller() ->
         Db = redwall:open(#{proxy => fun() -> hd(maps:get(proxies, redwall_worker:db_info(?WORKER))) end, storage => Storage}),
         ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, a, 1) end),
         ?assertEqual(1, redwall:transactional(Db, fun(Tx) -> redwall:wait(redwall:get(Tx, a)) end)),
-        %% A LogServer stops. The leader recruits the epoch 2.
-        exit(lists:nth(2, log_pids(Coordinators)), kill),
-        #{term := 1, epoch := 2, proxies := [Proxy2]} = await_epoch(2),
-        ?assertNotEqual(Proxy1, Proxy2),
-        ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, a, 2) end),
-        ?assertEqual(2, redwall:transactional(Db, fun(Tx) -> redwall:wait(redwall:get(Tx, a)) end)),
         %% The process of the epoch stops, three times. The leader recruits
-        %% the epochs 3, 4 and 5.
+        %% the epochs 2, 3 and 4.
         lists:foreach(
             fun(Epoch) ->
                 exit(hd(maps:get(proxies, redwall_worker:db_info(?WORKER))), kill),
                 #{epoch := Epoch} = await_epoch(Epoch)
             end,
-            [3, 4, 5]
+            [2, 3, 4]
         ),
         %% A request for a recovery. A candidate ignores the request.
         ok = redwall_cluster_controller:force_recovery(B),
         ok = redwall_cluster_controller:force_recovery(A),
-        #{epoch := 6} = await_epoch(6),
+        #{epoch := 5} = await_epoch(5),
         ?assertMatch(#{role := candidate}, redwall_cluster_controller:info(B)),
         %% The leader stops. The second candidate wins the election of
         %% term 2, the worker registers with it, and it recruits the
-        %% epoch 7.
+        %% epoch 6.
         exit(A, kill),
-        #{term := 2, epoch := 7} = await_epoch(7),
+        #{term := 2, epoch := 6} = await_epoch(6),
         ?assertMatch(#{role := leader, term := 2, workers := [_]}, redwall_cluster_controller:info(B)),
         ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, b, 3) end),
-        ?assertEqual({2, 3}, redwall:transactional(Db, fun(Tx) -> {redwall:wait(redwall:get(Tx, a)), redwall:wait(redwall:get(Tx, b))} end)),
+        ?assertEqual({1, 3}, redwall:transactional(Db, fun(Tx) -> {redwall:wait(redwall:get(Tx, a)), redwall:wait(redwall:get(Tx, b))} end)),
         %% A third candidate takes the term 3 from the leader. The leader
         %% reads the coordinated state and is a candidate again. It has
         %% no workers and no information about the database.
@@ -88,7 +82,7 @@ controller() ->
         ok = redwall_cluster_controller:stop(B),
         ok = redwall_worker:stop(?WORKER),
         ?assertEqual(undefined, redwall_worker:db_info(?WORKER)),
-        ?assertMatch({error, {worker, _}}, redwall_worker:start_role(Worker, log, #{}))
+        ?assertMatch({error, {worker, _}}, redwall_worker:start_role(Worker, proxy, #{}))
     after
         exit(A, kill),
         catch redwall_storage:stop(Storage),
@@ -111,75 +105,82 @@ registration(Worker, Term) ->
 %% A node has one `redwall_worker' for each cluster. The tests below use processes that
 %% register as workers and start roles as a worker does (`fake_worker/3').
 
-%% The leader waits for `min_workers' workers. It places the LogServers on
-%% the workers of the class `log', and the other roles on the workers of
-%% the class `stateless' and then `unset'.
-%% Every LogServer of an epoch stops. The LogServers keep their records
-%% in memory, so the recovery resets the database, and the leader sends
-%% the event `reset' after the event `recovered' of that epoch.
+%% The only member of an epoch stops. The members keep their records in memory,
+%% so the recovery resets the database when another StorageServer runs. The
+%% leader sends the event `reset' after the event `recovered' of that epoch.
 reset_event_test_() ->
     {timeout, 60, fun reset_event/0}.
 
 reset_event() ->
     with_controller(#{}, fun(_Controller, CState) ->
         Coordinators = {local, CState},
-        {ok, Worker} = redwall_worker:start(#{name => ?WORKER, coordinators => Coordinators, poll_ms => 20}),
+        {ok, _} = redwall_worker:start(#{name => ?WORKER, coordinators => Coordinators, poll_ms => 20}),
+        Start = fun() -> element(2, {ok, _} = redwall_storage:start(#{coordinators => Coordinators, poll_ms => 5, worker => ?WORKER})) end,
+        First = Start(),
         try
             #{epoch := 1} = await_epoch(1),
             ?assertMatch({recovered, #{epoch := 1, reset := false}}, next(recovered)),
             ?assertEqual(none, peek(reset)),
             ?assertMatch({ok, #{generation := 0}}, redwall_cstate:read(Coordinators)),
-            [exit(Pid, kill) || Pid <- log_pids(Coordinators)],
+            exit(First, kill),
+            Second = Start(),
             {reset, Epoch} = next(reset),
             ?assert(Epoch > 1),
-            ?assertMatch({ok, #{generation := 1, old := [], current := #{epoch := Epoch, durability := memory}}}, redwall_cstate:read(Coordinators))
+            ?assertMatch({ok, #{generation := 1, old := [], current := #{epoch := Epoch, members := [Second]}}}, redwall_cstate:read(Coordinators)),
+            exit(Second, kill)
         after
-            redwall_worker:stop(Worker)
+            redwall_worker:stop(?WORKER)
         end
     end).
 
+%% The leader waits for `min_workers' workers with a StorageServer. The members
+%% are the StorageServers of the workers of the class `storage', and the
+%% process of the epoch is on the worker of the class `stateless'.
 placement_test_() ->
     {timeout, 60, fun() ->
         with_controller(#{min_workers => 5}, fun(Controller, CState) ->
             ?assertEqual({leader, 1}, next(leader)),
-            [L1, L2, L3, S1] = [fake(Controller, Node, Class) || {Node, Class} <- [{l1, log}, {l2, log}, {l3, log}, {s1, stateless}]],
-            ok = await(fun() -> length(maps:get(workers, redwall_cluster_controller:info(Controller))) =:= 4 end, 100),
+            [W1, W2, W3, S1] = [fake(Controller, Node, Class) || {Node, Class} <- [{w1, storage}, {w2, storage}, {w3, storage}, {s1, stateless}]],
+            ok = await_workers(Controller, 4),
             ?assertEqual(none, peek(recruiting)),
             _U1 = fake(Controller, u1, unset),
-            {recruiting, 1, Plan1} = next(recruiting),
-            ?assertEqual([L1, L2, L3], lists:sort(maps:get(logs, Plan1))),
-            ?assertEqual(S1, maps:get(proxy, Plan1)),
+            {recruiting, 1, #{candidates := Candidates, proxy := S1}} = next(recruiting),
+            Storages = lists:sort([storage(W) || W <- [W1, W2, W3]]),
+            ?assertEqual(5, length(Candidates)),
+            ?assertEqual(Storages, lists:sort(lists:sublist(Candidates, 3))),
             {recovered, #{epoch := 1, proxy := Proxy}} = next(recovered),
             ?assertEqual({S1, proxy}, started(Proxy)),
-            ?assertEqual(
-                lists:sort([{L1, log}, {L2, log}, {L3, log}]),
-                lists:sort([started(Pid) || Pid <- log_pids({local, CState})])
-            ),
+            ?assertEqual(Storages, lists:sort(member_pids({local, CState}))),
             %% Each fake worker has received the information about the
             %% epoch.
-            ok = await(fun() -> db_info(L1) =:= #{term => 1, epoch => 1, proxies => [Proxy], storages => []} end, 100),
-            %% The second attempt starts at another worker. The classes
-            %% decide in the same way.
+            ok = await(
+                fun() ->
+                    case db_info(W1) of
+                        #{term := 1, epoch := 1, proxies := [Proxy]} -> true;
+                        _ -> false
+                    end
+                end,
+                100
+            ),
+            %% The members of the epoch 1 are the members of the epoch 2.
             ok = redwall_cluster_controller:force_recovery(Controller),
-            {recruiting, 2, Plan2} = next(recruiting),
-            ?assertEqual([L1, L2, L3], lists:sort(maps:get(logs, Plan2))),
-            ?assertNotEqual(maps:get(logs, Plan1), maps:get(logs, Plan2)),
-            ?assertEqual(S1, maps:get(proxy, Plan2)),
+            {recruiting, 2, #{proxy := S1}} = next(recruiting),
             {recovered, #{epoch := 2}} = next(recovered),
-            %% A worker stops. The leader removes it. The test stops the
-            %% LogServer that the worker started, as a node does when it
-            %% stops, and the leader recruits without the worker.
-            exit(L1, kill),
-            ok = await(fun() -> length(maps:get(workers, redwall_cluster_controller:info(Controller))) =:= 4 end, 100),
-            [exit(Pid, kill) || {Pid, log} <- roles(L1)],
-            {role_failed, log, _} = next(role_failed),
-            %% The leader has 4 workers and waits for a fifth one.
+            ?assertEqual(Storages, lists:sort(member_pids({local, CState}))),
+            %% A worker and its StorageServer stop. The leader removes the
+            %% worker, and waits for a fifth one.
+            Lost = storage(W1),
+            exit(W1, kill),
+            ok = await_workers(Controller, 4),
+            exit(Lost, kill),
+            {role_failed, member, Lost} = next(role_failed),
             timer:sleep(100),
             ?assertEqual(none, peek(recruiting)),
-            L4 = fake(Controller, l4, log),
-            {recruiting, 3, Plan3} = next(recruiting),
-            ?assertEqual([L2, L3, L4], lists:sort(maps:get(logs, Plan3))),
-            {recovered, #{epoch := 3}} = next(recovered)
+            _W4 = fake(Controller, w4, storage),
+            {recovered, #{epoch := 3}} = next(recovered),
+            Members = member_pids({local, CState}),
+            ?assertEqual(3, length(Members)),
+            ?assertEqual([], [storage(W2), storage(W3)] -- Members)
         end)
     end}.
 
@@ -188,12 +189,12 @@ placement_test_() ->
 rotation_test_() ->
     {timeout, 60, fun() ->
         with_controller(#{min_workers => 3}, fun(Controller, _CState) ->
-            L1 = fake(Controller, l1, log),
+            W1 = fake(Controller, w1, storage),
             S1 = fake(Controller, s1, stateless),
             S2 = fake(Controller, s2, stateless),
             {recruiting, 1, Plan1 = #{proxy := First}} = next(recruiting),
             ?assert(lists:member(First, [S1, S2])),
-            ?assertEqual(L1, hd(maps:get(logs, Plan1))),
+            ?assertEqual(storage(W1), hd(maps:get(candidates, Plan1))),
             {recovered, #{epoch := 1}} = next(recovered),
             ok = redwall_cluster_controller:force_recovery(Controller),
             {recruiting, 2, #{proxy := Second}} = next(recruiting),
@@ -206,47 +207,48 @@ rotation_test_() ->
 %% Widening
 %% ---------------------------------------------------------------------------
 
-%% The first epoch has every LogServer on the first worker. Two more workers register within `widen_ms'. The leader
-%% recruits one epoch with 3 copies, and the epoch has the records of the
-%% first epoch.
+%% The first epoch has one member. The StorageServers of two more workers
+%% catch up within `widen_ms'. The leader recruits one epoch with 3 copies, and
+%% the epoch has the records of the first epoch.
 widening_test_() ->
     {timeout, 60, fun() ->
-        with_controller(#{widen_ms => 200}, fun(Controller, CState) ->
+        with_controller(#{widen_ms => 1000}, fun(Controller, CState) ->
             W1 = fake(Controller, w1, unset),
             {recovered, #{epoch := 1, proxy := Proxy}} = next(recovered),
             ?assertMatch(#{copies := 1, allowed_copies := 1}, redwall_cluster_controller:info(Controller)),
             {ok, Committed} = redwall_epoch:commit(Proxy, #{mutations => [{set, a, 1}]}),
             W2 = fake(Controller, w2, unset),
             W3 = fake(Controller, w3, unset),
-            ok = await(fun() -> length(maps:get(workers, redwall_cluster_controller:info(Controller))) =:= 3 end, 100),
-            ?assertMatch(#{copies := 1, allowed_copies := 3}, redwall_cluster_controller:info(Controller)),
+            ok = await_allowed(Controller, 3),
+            ?assertMatch(#{copies := 1}, redwall_cluster_controller:info(Controller)),
             #{problems := Problems} = redwall_status:status(#{coordinators => {local, CState}}),
             ?assert(lists:member({copies, 1, 3}, Problems)),
             ?assertEqual({widening, 1, 3}, next(widening)),
-            {recruiting, 2, #{logs := Logs}} = next(recruiting),
-            ?assertEqual(lists:sort([W1, W2, W3]), lists:sort(Logs)),
+            {recruiting, 2, _} = next(recruiting),
             {recovered, #{epoch := 2, reset := false, recovery_version := RV}} = next(recovered),
             ?assert(RV >= Committed),
+            ?assertEqual(lists:sort([storage(W) || W <- [W1, W2, W3]]), lists:sort(member_pids({local, CState}))),
             ?assertMatch(#{copies := 3, allowed_copies := 3}, redwall_cluster_controller:info(Controller)),
             #{problems := Later} = redwall_status:status(#{coordinators => {local, CState}}),
             ?assertEqual([], [P || P = {copies, _, _} <- Later]),
-            timer:sleep(400),
+            timer:sleep(1200),
             ?assertEqual(none, peek(widening)),
             ?assertEqual(none, peek(recruiting))
         end)
     end}.
 
-%% A worker that registers and stops within `widen_ms' causes no recovery.
+%% A worker whose StorageServer catches up, and which stops within `widen_ms',
+%% causes no recovery.
 widening_worker_stops_test_() ->
     {timeout, 60, fun() ->
-        with_controller(#{widen_ms => 200}, fun(Controller, _CState) ->
+        with_controller(#{widen_ms => 1000}, fun(Controller, _CState) ->
             _ = fake(Controller, w1, unset),
             {recovered, #{epoch := 1}} = next(recovered),
             W2 = fake(Controller, w2, unset),
-            ok = await(fun() -> length(maps:get(workers, redwall_cluster_controller:info(Controller))) =:= 2 end, 100),
+            ok = await_allowed(Controller, 2),
             exit(W2, kill),
-            ok = await(fun() -> length(maps:get(workers, redwall_cluster_controller:info(Controller))) =:= 1 end, 100),
-            timer:sleep(400),
+            ok = await_allowed(Controller, 1),
+            timer:sleep(1200),
             ?assertEqual(none, peek(widening)),
             ?assertMatch(#{db_info := #{epoch := 1}}, redwall_cluster_controller:info(Controller))
         end)
@@ -259,7 +261,7 @@ widening_off_test_() ->
             _ = fake(Controller, w1, unset),
             {recovered, #{epoch := 1}} = next(recovered),
             _ = fake(Controller, w2, unset),
-            ok = await(fun() -> length(maps:get(workers, redwall_cluster_controller:info(Controller))) =:= 2 end, 100),
+            ok = await_allowed(Controller, 2),
             timer:sleep(100),
             ?assertEqual(none, peek(widening)),
             ?assertMatch(#{copies := 1, allowed_copies := 2, db_info := #{epoch := 1}}, redwall_cluster_controller:info(Controller))
@@ -277,13 +279,7 @@ start_failure_test_() ->
             ok = redwall_cluster_controller:force_recovery(Controller),
             ?assertEqual({recovery_failed, {proxy, refused}}, next(recovery_failed)),
             {recovered, #{epoch := 2}} = next(recovered),
-            %% The worker refuses a LogServer once. The recovery fails
-            %% after it has raised the recovery count.
-            W ! {fail, log},
-            ok = redwall_cluster_controller:force_recovery(Controller),
-            ?assertEqual({recovery_failed, {recruit, refused}}, next(recovery_failed)),
-            {recovered, #{epoch := 4}} = next(recovered),
-            ?assertMatch(#{db_info := #{epoch := 4}}, redwall_cluster_controller:info(Controller))
+            ?assertMatch(#{db_info := #{epoch := 2}}, redwall_cluster_controller:info(Controller))
         end)
     end}.
 
@@ -291,21 +287,22 @@ start_failure_test_() ->
 %% Sequencer of the attempt, and the next attempt recovers.
 abandon_during_recovery_test_() ->
     {timeout, 60, fun() ->
-        with_controller(#{}, fun(Controller, CState) ->
+        with_controller(#{proxy => #{lock_timeout_ms => 5000, versions_per_second => 0}}, fun(Controller, CState) ->
             W = fake(Controller, w1, unset),
             {recovered, #{epoch := 1}} = next(recovered),
-            %% The worker starts the next LogServer after 300 ms, so the
-            %% recovery of the second attempt has not ended at the time
-            %% of the next request.
-            W ! {delay, log, 300},
+            %% The member does not answer, so the recovery of the second
+            %% attempt has not ended at the time of the next request.
+            ok = sys:suspend(storage(W)),
             ok = redwall_cluster_controller:force_recovery(Controller),
             {recruiting, 2, _} = next(recruiting),
             ok = await(fun() -> length([x || {_Pid, proxy} <- roles(W)]) =:= 2 end, 100),
             Second = lists:last([Pid || {Pid, proxy} <- roles(W)]),
+            ok = await(fun() -> maps:get(count, element(2, redwall_cstate:read({local, CState}))) =:= 2 end, 100),
             ?assert(is_process_alive(Second)),
             ok = redwall_cluster_controller:force_recovery(Controller),
             {recruiting, 3, _} = next(recruiting),
             ok = await(fun() -> not is_process_alive(Second) end, 100),
+            ok = sys:resume(storage(W)),
             {recovered, #{epoch := Epoch}} = next(recovered),
             %% The second Sequencer raised the recovery count before it
             %% stopped.
@@ -526,12 +523,12 @@ worker_role_error_test() ->
         name => ?WORKER,
         coordinators => {local, CState},
         roles => fun
-            (log, _Options) -> error(broken);
-            (_Role, _Options) -> {ok, self()}
+            (proxy, #{broken := true}) -> error(broken);
+            (proxy, _Options) -> {ok, self()}
         end
     }),
     try
-        ?assertEqual({error, {error, broken}}, redwall_worker:start_role(Worker, log, #{})),
+        ?assertEqual({error, {error, broken}}, redwall_worker:start_role(Worker, proxy, #{broken => true})),
         ?assertEqual({ok, Worker}, redwall_worker:start_role(Worker, proxy, #{})),
         ?assertEqual(undefined, redwall_worker:db_info(?WORKER)),
         ?assertEqual(#{controller => {0, undefined}, registered => false, candidate => undefined}, redwall_worker:info(?WORKER))
@@ -557,7 +554,7 @@ responsive_test_() ->
         try
             %% Several polls of each process have passed.
             timer:sleep(700),
-            {WorkerUs, {ok, Worker}} = timer:tc(fun() -> redwall_worker:start_role(Worker, log, #{}) end),
+            {WorkerUs, {ok, Worker}} = timer:tc(fun() -> redwall_worker:start_role(Worker, proxy, #{}) end),
             {ControllerUs, #{role := candidate}} = timer:tc(fun() -> redwall_cluster_controller:info(Controller) end),
             ?assert(WorkerUs < 100000, WorkerUs),
             ?assert(ControllerUs < 100000, ControllerUs),
@@ -578,6 +575,7 @@ worker_candidate_test_() ->
     {timeout, 60, fun() ->
         {ok, CState} = redwall_cstate_local:start(#{}),
         Coordinators = {local, CState},
+        {ok, Storage} = redwall_storage:start(#{coordinators => Coordinators, poll_ms => 5, worker => ?WORKER}),
         Start = fun() ->
             {ok, Worker} = redwall_worker:start(#{
                 name => ?WORKER,
@@ -615,6 +613,7 @@ worker_candidate_test_() ->
             ?assertEqual(undefined, whereis(?WORKER))
         after
             catch exit(whereis(?WORKER), kill),
+            exit(Storage, kill),
             exit(CState, kill)
         end
     end}.
@@ -631,7 +630,7 @@ start_time_test_() ->
         Start = erlang:monotonic_time(millisecond),
         %% The StorageServer starts first, and the coordinated state has
         %% no epoch.
-        {ok, Storage} = redwall_storage:start(#{coordinators => Coordinators, poll_ms => 5000}),
+        {ok, Storage} = redwall_storage:start(#{coordinators => Coordinators, poll_ms => 5000, worker => ?WORKER}),
         {ok, Worker} = redwall_worker:start(#{
             name => ?WORKER,
             coordinators => Coordinators,
@@ -884,63 +883,6 @@ two_clusters_test_() ->
         end
     end}.
 
-%% The leader sends a pop to the LogServers when every StorageServer of
-%% the list of the coordinated state has answered, and the list has at
-%% least 2 StorageServers.
-pop_test_() ->
-    {timeout, 60, fun pop/0}.
-
-pop() ->
-    with_controller(#{}, fun(_Controller, CState) ->
-        Coordinators = {local, CState},
-        {ok, Worker} = redwall_worker:start(#{name => ?WORKER, coordinators => Coordinators, poll_ms => 20}),
-        {ok, S1} = redwall_storage:start(#{coordinators => Coordinators, poll_ms => 5}),
-        {ok, S2} = redwall_storage:start(#{coordinators => Coordinators, poll_ms => 5}),
-        try
-            #{epoch := 1} = await_epoch(1),
-            Logs = log_pids(Coordinators),
-            Db = redwall:open(#{proxy => fun() -> hd(maps:get(proxies, redwall_worker:db_info(?WORKER))) end, storage => S1}),
-            Commit = fun(N) -> redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, {k, N}, N) end) end,
-            Popped = fun() -> [maps:get(popped, redwall_log:info(Log)) || Log <- Logs] end,
-            Records = fun() -> [maps:get(records, redwall_log:info(Log)) || Log <- Logs] end,
-            %% One StorageServer in the list: no pop.
-            ok = redwall_cstate:storage(Coordinators, node_a, S1, 1000),
-            lists:foreach(Commit, lists:seq(1, 5)),
-            timer:sleep(200),
-            ?assertEqual([0, 0, 0], Popped()),
-            %% Two StorageServers in the list: the LogServers discard the
-            %% records up to the Known Committed Version, which is the
-            %% version before the last one.
-            ok = redwall_cstate:storage(Coordinators, node_b, S2, 1000),
-            ok = await(fun() -> lists:all(fun(Count) -> Count =< 1 end, Records()) end, 300),
-            [First | _] = Popped(),
-            ?assert(First > 0, First),
-            ?assertEqual({k, 3}, redwall:transactional(Db, fun(Tx) -> {k, redwall:wait(redwall:get(Tx, {k, 3}))} end)),
-            %% A StorageServer of the list does not run: no pop.
-            exit(S2, kill),
-            lists:foreach(Commit, lists:seq(6, 10)),
-            timer:sleep(200),
-            ?assert(lists:all(fun(Count) -> Count >= 5 end, Records()), Records()),
-            %% Without that StorageServer, the list has one StorageServer:
-            %% no pop.
-            ok = redwall_cstate:forget_storage(Coordinators, node_b, 1000),
-            timer:sleep(200),
-            ?assert(lists:all(fun(Count) -> Count >= 5 end, Records()), Records()),
-            %% A new StorageServer of the node copies the data, and the
-            %% LogServers discard the records again.
-            {ok, S3} = redwall_storage:start(#{coordinators => Coordinators, poll_ms => 5, peers => [S1]}),
-            ok = redwall_cstate:storage(Coordinators, node_b, S3, 1000),
-            ok = await(fun() -> lists:all(fun(Count) -> Count =< 1 end, Records()) end, 300),
-            Db3 = redwall:open(#{proxy => fun() -> hd(maps:get(proxies, redwall_worker:db_info(?WORKER))) end, storage => S3}),
-            ?assertEqual([3, 8], redwall:transactional(Db3, fun(Tx) -> [redwall:wait(redwall:get(Tx, {k, 3})), redwall:wait(redwall:get(Tx, {k, 8}))] end)),
-            exit(S3, kill)
-        after
-            exit(S1, kill),
-            exit(S2, kill),
-            redwall_worker:stop(Worker)
-        end
-    end).
-
 %% ---------------------------------------------------------------------------
 %% Helpers
 %% ---------------------------------------------------------------------------
@@ -964,11 +906,12 @@ with_controller(Extra, Fun) ->
     ok = await(fun() -> maps:get(role, redwall_cluster_controller:info(Controller)) =:= leader end, 100),
     Fakes = ets:new(fakes, [public, bag]),
     put(fakes, Fakes),
+    put(coordinators, {local, CState}),
     try
         Fun(Controller, CState)
     after
         exit(Controller, kill),
-        [exit(Pid, kill) || {worker, Pid} <- ets:lookup(Fakes, worker)],
+        [exit(Pid, kill) || Key <- [worker, storage], {_, Pid} <- ets:lookup(Fakes, Key)],
         erase(fakes),
         ok = application:stop(redwall),
         exit(CState, kill),
@@ -1000,12 +943,27 @@ peek(Kind) ->
     end.
 
 %% Starts a process that registers with `Controller' as the worker of
-%% `Node' with the class `Class'.
+%% `Node' with the class `Class', and a StorageServer that registers with it.
 fake(Controller, Node, Class) ->
     Fakes = get(fakes),
-    Pid = spawn(?MODULE, fake_worker, [Controller, #{node => Node, class => Class}, Fakes]),
-    true = ets:insert(Fakes, {worker, Pid}),
+    Name = list_to_atom("redwall_fake_" ++ atom_to_list(Node)),
+    {ok, Storage} = redwall_storage:start(#{coordinators => get(coordinators), poll_ms => 5, worker => Name}),
+    Registration = #{node => Node, class => Class, storage => Storage, caught_up => undefined},
+    Pid = spawn(?MODULE, fake_worker, [Controller, Registration, Fakes]),
+    true = register(Name, Pid),
+    true = ets:insert(Fakes, [{worker, Pid}, {storage, Storage}, {{storage, Pid}, Storage}]),
     Pid.
+
+%% The StorageServer of the fake worker `Worker'.
+storage(Worker) ->
+    [{_, Storage}] = ets:lookup(get(fakes), {storage, Worker}),
+    Storage.
+
+await_workers(Controller, Count) ->
+    await(fun() -> length(maps:get(workers, redwall_cluster_controller:info(Controller))) =:= Count end, 100).
+
+await_allowed(Controller, Copies) ->
+    await(fun() -> maps:get(allowed_copies, redwall_cluster_controller:info(Controller)) =:= Copies end, 200).
 
 %% The fake worker that started the role `Pid', and the kind of the role.
 started(Pid) ->
@@ -1025,39 +983,34 @@ db_info(Worker) ->
 %% @private
 fake_worker(Controller, Registration, Fakes) ->
     #{term := Term} = redwall_cluster_controller:info(Controller),
-    ok = gen_server:cast(Controller, {register, self(), Registration, Term}),
-    fake_loop(Fakes, #{}).
+    Register = fun(CaughtUp) ->
+        gen_server:cast(Controller, {register, self(), Registration#{caught_up := CaughtUp}, Term})
+    end,
+    ok = Register(undefined),
+    fake_loop(Fakes, Register, []).
 
-fake_loop(Fakes, Faults) ->
+%% `Refused' has the roles that the worker refuses once.
+fake_loop(Fakes, Register, Refused) ->
     receive
         {fail, Role} ->
-            fake_loop(Fakes, Faults#{Role => fail});
-        {delay, Role, Ms} ->
-            fake_loop(Fakes, Faults#{Role => {delay, Ms}});
+            fake_loop(Fakes, Register, [Role | Refused]);
+        {'$gen_cast', {storage, _Storage, CaughtUp}} ->
+            ok = Register(CaughtUp),
+            fake_loop(Fakes, Register, Refused);
         {'$gen_cast', {db_info, Info}} ->
             true = ets:match_delete(Fakes, {{db_info, self()}, '_'}),
             true = ets:insert(Fakes, {{db_info, self()}, Info}),
-            fake_loop(Fakes, Faults);
-        {'$gen_call', From, {start_role, Role, Options}} ->
-            case maps:get(Role, Faults, none) of
-                fail ->
+            fake_loop(Fakes, Register, Refused);
+        {'$gen_call', From, {start_role, proxy, Options}} ->
+            case lists:member(proxy, Refused) of
+                true ->
                     gen_server:reply(From, {error, refused});
-                Fault ->
-                    _ =
-                        case Fault of
-                            {delay, Ms} -> timer:sleep(Ms);
-                            none -> ok
-                        end,
-                    Module =
-                        case Role of
-                            log -> redwall_log;
-                            proxy -> redwall_epoch
-                        end,
-                    {ok, Pid} = Module:start(Options),
-                    true = ets:insert(Fakes, [{{role, Pid}, self(), Role}, {{started, self()}, Pid, Role}]),
+                false ->
+                    {ok, Pid} = redwall_epoch:start(Options),
+                    true = ets:insert(Fakes, [{{role, Pid}, self(), proxy}, {{started, self()}, Pid, proxy}]),
                     gen_server:reply(From, {ok, Pid})
             end,
-            fake_loop(Fakes, maps:remove(Role, Faults))
+            fake_loop(Fakes, Register, Refused -- [proxy])
     end.
 
 %% @private
@@ -1083,11 +1036,10 @@ stub_cstate(Config = #{test := Test}) ->
             stub_cstate(Config)
     end.
 
-%% The processes of the LogServers of the current epoch, from the
-%% coordinated state.
-log_pids(Coordinators) ->
-    {ok, #{current := #{logs := Logs}}} = redwall_cstate:read(Coordinators),
-    [Pid || {_Id, Pid} <- Logs].
+%% The members of the current epoch, from the coordinated state.
+member_pids(Coordinators) ->
+    {ok, #{current := #{members := Members}}} = redwall_cstate:read(Coordinators),
+    Members.
 
 %% Waits until the worker of this node has the information about the
 %% epoch `Epoch'.

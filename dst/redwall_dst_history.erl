@@ -3,7 +3,7 @@
 %%
 %% `redwall_dst' checks the transactions of a run with its own invariants
 %% (`no_conflict', `read_value' and `read_version_order'), which use the
-%% commit versions and the records of the LogServers. This module exports
+%% commit versions and the records of the StorageServers. This module exports
 %% only what the clients observed, so that a checker that shares no code
 %% with redwall can check the same runs. The checker is Porcupine. See
 %% `dst/porcupine/main.go' and `redwall_dst_porcupine_tests'.

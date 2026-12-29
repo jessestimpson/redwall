@@ -7,42 +7,35 @@ the simulation, the models and the tests are in the last section, "Checks".
 ## Loss of data
 
 **Data in memory.** redwall has one storage engine, `ets`. With this
-engine, a StorageServer keeps the data in memory and loses the data when it
-stops. A LogServer keeps the records in memory with every storage engine,
-and loses the records when it stops. A cluster with the engine `ets`
-therefore starts without data after the stop of every node.
+engine, a StorageServer keeps the data and the log in memory, and loses both
+when it stops. A cluster therefore starts without data after the stop of every
+node.
 
-**Loss of every LogServer of an epoch.** Every LogServer of an epoch has every
-record. If all of them stop before a recovery has ended the epoch, the
-recovery resets the database and every key is lost. An epoch has as many
-LogServers on different nodes as the workers allow, up to `logs` (default 3).
+**Loss of every member of an epoch.** Every member of an epoch has every
+acknowledged record. If all of them stop before a recovery has ended the
+epoch, the recovery resets the database and every key is lost, also the data
+of a StorageServer that is not a member. An epoch has as many members as the
+cluster has nodes with a StorageServer, up to `members` (default 3).
 
-**Upgrade from a version with a replication degree.** An earlier version of
-redwall stored each record on some of the LogServers of an epoch. This version
-does not recover such an epoch while a LogServer of the epoch runs. An upgrade
-needs the stop of every node, and the data is lost. See "Epochs of an earlier
-version" in [recovery.md](recovery.md).
+**Upgrade from a version with LogServers.** An earlier version of redwall
+stored the records on LogServers. This version does not recover such an epoch
+while a LogServer of the epoch runs. An upgrade needs the stop of every node,
+and the data is lost. See "Epochs of an earlier version" in
+[recovery.md](recovery.md).
 
-**Start of a StorageServer.** A new StorageServer copies the data from
-another StorageServer. Without another StorageServer with data, it reads
-every record again from the LogServers. This is possible only while the
-LogServers of every epoch run and have discarded no record.
-
-**Start of a LogServer.** A LogServer that has stopped must not start again
-with the same identifier, because it has lost its records. The coordinated
-state has the process of each LogServer. A LogServer that starts again is
-another process, and no log system names it.
+**Node without a StorageServer.** Only a StorageServer stores data. A cluster
+in which one node has a StorageServer loses its data with that node.
 
 **Loss of every node.** A cluster whose nodes return with new names has no
 epoch. The reset of the database needs an answer of the node of each lost
-LogServer. See "Loss of every node" in [cluster.md](cluster.md).
+member. See "Loss of every node" in [cluster.md](cluster.md).
 
 **Reads at another version.** A read at a version that is not a read
 version from a Proxy can return a write that a recovery discards.
 
 **Lost messages.** redwall assumes that a message is lost only together
 with its connection, as Erlang distribution does. redwall does not send a
-message again. When the connection between a Proxy and a LogServer ends
+message again. When the connection between a Proxy and a member ends
 during a commit, the process of the epoch stops, and the ClusterController
 recruits a new epoch.
 
@@ -69,9 +62,9 @@ timeout:
 | Failure | Effect |
 |---|---|
 | The Resolver stops | The Resolver is not started again. The commits of its epoch stop until the next recovery |
-| The Proxy stops between the assignment of an LSN and the push | No LogServer receives the LSN. Every later record of the epoch waits in the LogServers until a recovery |
-| A LogServer is alive and does not answer a commit | The commit waits until the timeout of the client. The Proxy does not stop |
-| Too few LogServers answer a request for a read version, and the connections to the LogServers stay | The request waits until the timeout of the client. The Proxy has no time limit for this request |
+| The Proxy stops between the assignment of an LSN and the push | No member receives the LSN. Every later record of the epoch waits in the members until a recovery |
+| A member is alive and does not answer a commit | The commit waits until the timeout of the client. The Proxy does not stop |
+| A member does not answer a request for a read version, and the connection to the member stays | The request waits until the timeout of the client. The Proxy has no time limit for this request |
 
 ### Memory of the Resolver
 
@@ -97,7 +90,7 @@ and the leader recruits again. In 50 simulation runs without faults, 2 of
 270 recoveries failed in this way.
 
 **Time of a recovery.** The recovery waits up to `lock_timeout_ms` (default
-1,000 ms) for an old LogServer that does not answer.
+1,000 ms) for a member of the previous epoch that does not answer.
 
 **Ended epochs.** The ClusterController does not stop the process of an
 ended epoch. The process continues to run until its next commit or its next
@@ -105,7 +98,7 @@ request for a read version.
 
 **Roles.** The ClusterController does not start StorageServers. The roles
 do not read the information of the ClusterController about the database.
-They read the process of each LogServer from the coordinated state.
+They read the processes of the members from the coordinated state.
 
 **Polling.** A worker and a candidate read the coordinated state every
 `poll_ms`. A process of FoundationDB waits for a change with one request.
@@ -115,16 +108,23 @@ ClusterController of a node are two linked processes. They are not one
 process, because each of them is simpler alone. A worker lives as long as
 its node, and a candidate changes between candidate and leader.
 
-## StorageServer and LogServer
+## StorageServer
 
-**Memory of a LogServer.** A LogServer discards a record only after every
-StorageServer of the list of the coordinated state has stored it, and only
-if the list has `pop_storages` StorageServers. Otherwise the memory of a
-LogServer grows with every record. See [Pop](log-server.md#pop). The number
-of records that wait in a LogServer has no limit.
+**Write latency and load.** A member applies the writes of a record after it
+has answered the Proxy. The answer to the next record waits for these writes. A
+read by message to a member also delays the answer to a record.
+
+**Memory of the log.** A StorageServer keeps the last records in its log, up
+to `log_bytes` (default 67,108,864). It keeps the records above its Known
+Committed Version, and the records that a copy needs, without a limit. The
+number of records that wait for an earlier record has no limit.
+
+**Follower that is behind.** A follower that needs a record below the start of
+the log of a member removes its data and copies the data of the member. It
+answers no read during the copy.
 
 **Memory of a StorageServer.** A StorageServer removes the versions below
-the MVCC window only when a LogServer answers it. After the last commit,
+the MVCC window only when it receives a record. After the last commit,
 the versions of the last MVCC window stay in memory. The next commits
 remove them in parts.
 
@@ -142,9 +142,9 @@ storage engine. A StorageServer with another engine than the other
 StorageServers of its cluster starts. The status reports the problem
 `storage_engines_differ`.
 
-**Polling.** After a LogServer is stopped, the StorageServer reads the
-coordinated state every 500 ms until the coordinated state has a later
-epoch.
+**Polling.** After a lock, the StorageServer reads the coordinated state
+again and again until the coordinated state has a later epoch. The first wait is
+10 ms, and each wait is two times the wait before, up to `poll_ms`.
 
 ## Client
 
@@ -331,7 +331,7 @@ more gaps.
 
 ### Simulation
 
-**Faults.** The simulation keeps at least one LogServer of each epoch running.
+**Faults.** The simulation keeps at least one member of each epoch running.
 A new StorageServer starts without data after a kill. The simulation loses messages only with a kill, a cut or a
 disconnect of two nodes. No check covers a message that is lost while the
 connection stays.
@@ -371,9 +371,8 @@ ClusterController. The model of the Resolver has a key range as a set of
 keys, without the bounds. The model of the watch has one key, one watch and
 one StorageServer.
 
-The models are checked with 3 LogServers, at most 3 epochs and 7 versions,
-and for the Resolver 2 keys and 3 transactions. The model of the recovery does
-not have the copy of records to the new LogServers. See "Limitations" in
+The model of the recovery is checked with 3 StorageServers, 3 epochs and 4
+versions, and the model of the Resolver with 2 keys and 3 transactions. See "Limitations" in
 [formal/README.md](../formal/README.md).
 
 The model of the sessions, `formal/Session.tla`, has small bounds. Trace
@@ -395,4 +394,4 @@ and four Erlang nodes.
 
 No test cuts the connection between two Erlang nodes. The simulation cuts
 the connection between simulated nodes. The tests of the recovery stop
-LogServers between steps, and no test stops a process during a step.
+members between steps, and no test stops a process during a step.

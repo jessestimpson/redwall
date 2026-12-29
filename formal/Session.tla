@@ -28,7 +28,7 @@
 (*     session. The leader answers after a transaction.                    *)
 (*                                                                         *)
 (* The model does not contain:                                             *)
-(*   - epochs, LogServers, the Resolver and the StorageServer. A           *)
+(*   - epochs, the Resolver and the StorageServer. A                       *)
 (*     transaction of a leader is one atomic step at its commit.           *)
 (*   - the keys of a session. Owned.tla has the owned keys.                *)
 (*   - the election of a leader. `Elect' raises the term.                  *)

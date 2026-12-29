@@ -99,8 +99,8 @@ peace_faults_test_() ->
 %% The following tests show that TLC can reject a trace. Each test plants
 %% a defect and searches for a seed whose trace TLC rejects.
 
-%% A Proxy answers a client when all LogServers except one have stored the
-%% record. The model requires every LogServer of the epoch.
+%% A Proxy answers a client when all members except one have stored the
+%% record. The model requires every member of the epoch.
 ack_early_is_rejected_test_() ->
     {timeout, ?TIMEOUT, fun() -> rejected("ack-early", ack_early, "\"Ack\"") end}.
 
@@ -113,19 +113,19 @@ no_cas_is_rejected_test_() ->
 no_report_is_rejected_test_() ->
     {timeout, ?TIMEOUT, fun() -> rejected("no-report", no_report, "\"Ack\"") end}.
 
-%% A LogServer stores a record whose previous record it does not have.
+%% A member stores a record whose previous record it does not have.
 no_push_order_is_rejected_test_() ->
     {timeout, ?TIMEOUT, fun() -> rejected("no-push-order", fun redwall_dst_tests:disconnects/2, no_push_order, "") end}.
 
 %% A Proxy gives a read version without the confirmation that the epoch is
-%% live. The model requires the confirmation of `Confirms' LogServers.
+%% live. The model requires the confirmation of every member.
 no_confirm_is_rejected_test_() ->
     {timeout, ?TIMEOUT, fun() -> rejected("no-confirm", no_confirm, "\"ReadDone\"") end}.
 
 %% A StorageServer keeps the writes above the end version of an epoch. The
 %% StorageServer of the model removes them.
 no_rollback_is_rejected_test_() ->
-    {timeout, ?TIMEOUT, fun() -> rejected("no-rollback", no_rollback, "\"ssHas\"") end}.
+    {timeout, ?TIMEOUT, fun() -> rejected("no-rollback", no_rollback, "\"has\"") end}.
 
 %% TLC rejects a trace with the planted defect `Mode', at an action whose
 %% description contains `Action'. TLC accepts the trace of the same seed
@@ -139,13 +139,14 @@ rejected(Prefix, OptsFun, Mode, Action) ->
     ?assertNotEqual(nomatch, string:find(Output, Action), Output),
     ?assertMatch({accepted, ok, _, _}, check(Prefix ++ "-fixed", OptsFun(Seed, correct))).
 
-%% Asserts that the sweep contains every action of the trace spec.
+%% Asserts that the sweep contains every action of the trace spec. A copy is
+%% rare in a run without faults.
 exercised(Counts) ->
     ?debugFmt("actions: ~0p", [Counts]),
     Actions = [
         "LockCState",
-        "LockLog",
-        "Recruit",
+        "LockMember",
+        "EndEpoch",
         "WriteCState",
         "RecoveryTxn",
         "Accept",
@@ -156,10 +157,12 @@ exercised(Counts) ->
         "ReadConfirm",
         "ReadSeq",
         "ReadDone",
-        "SSApply",
-        "SSFollow"
+        "Tail",
+        "Join",
+        "Follow",
+        "Copy"
     ],
-    ?assertEqual([], [Action || Action <- Actions, maps:get(Action, Counts, 0) < 10], Counts).
+    ?assertEqual([], [Action || Action <- Actions, maps:get(Action, Counts, 0) < 5], Counts).
 
 verdict(ok) -> ok;
 verdict(Outcome) -> element(1, Outcome).

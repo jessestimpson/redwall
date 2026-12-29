@@ -12,14 +12,14 @@
 %% |---|---|
 %% | `redwall_worker' | The start of a worker, the start and the end of a read of the coordinated state, a registration that the worker sends, and an answer that the worker handles |
 %% | `redwall_cluster_controller' | A registration that the leader receives, a registration that the leader removes, an answer that the leader sends, the start of a transaction for the sessions, and the result of the transaction |
-%% | The harness, in `record/2' after every step of the scheduler | A new term of the coordinated state, and a committed record of a LogServer that changes a key of a session |
+%% | The harness, in `record/2' after every step of the scheduler | A new term of the coordinated state, and a committed record of a StorageServer that changes a key of a session |
 %%
 %% An event of the code is a message or a state: the content of a message
 %% that the process sent or received, or values of the state of the
 %% process. An event does not name an action of the model.
 %%
-%% `record/2' reads the commits from the LogServers and not from the code
-%% of the sessions. A record is committed when every LogServer of its
+%% `record/2' reads the commits from the StorageServers and not from the code
+%% of the sessions. A record is committed when every member of its
 %% epoch has stored it, when the Known Committed Version of the process
 %% of its epoch reaches its LSN, or when the coordinated state has an end
 %% version of its epoch at or above its LSN. A record above the end
@@ -91,7 +91,7 @@
 %%   coordinated state had since the start of the read.</li>
 %% <li>A commit is placed at the step after which the harness sees that
 %%   the record is committed. The step is the one in which the last
-%%   LogServer of the epoch stores the record, or the write of the
+%%   member of the epoch stores the record, or the write of the
 %%   coordinated state by the next epoch. The Proxy answers the client in
 %%   a later step.</li>
 %% <li>A committed record that ends sessions and opens none does not name
@@ -106,9 +106,6 @@
 -export([record/2]).
 -export([events/0, actions/2, write/2, counts/1]).
 
-%% The number of LogServers of an epoch in the simulation.
--define(LOGS, 3).
-
 %% ---------------------------------------------------------------------------
 %% Recording. The harness calls `record/2' after every step.
 %% ---------------------------------------------------------------------------
@@ -119,8 +116,7 @@ record(Tab, CState) ->
     Now = eta_time:now_ms(),
     State = redwall_dst:cstate(CState),
     ok = record_term(Tab, State, Now),
-    Logs = redwall_dst:logs(Tab),
-    ok = remember(Tab, Logs),
+    ok = remember(Tab, redwall_dst:storage_states(Tab)),
     commit(Tab, State, Now).
 
 record_term(Tab, State, Now) ->
@@ -134,31 +130,32 @@ record_term(Tab, State, Now) ->
     true = ets:insert(Tab, {session_trace_term, max(Last, Term)}),
     ok.
 
-%% Keeps each new record of a LogServer that changes a key of a session,
-%% until the record is committed or discarded.
-remember(Tab, Logs) ->
+%% Keeps each new record that changes a key of a session, until the record is
+%% committed or discarded. The function reads the StorageServers that have
+%% joined an epoch, because a member receives a record before a follower does.
+remember(Tab, States) ->
     Done = lookup(Tab, session_trace_done, -1),
     lists:foreach(
-        fun({Id = {Epoch, _Index}, #{dv := DV, kcv := KCV, records := Records}}) ->
-            true = ets:insert(Tab, {{session_trace_kcv, Epoch}, max(KCV, lookup(Tab, {session_trace_kcv, Epoch}, 0))}),
-            Seen = lookup(Tab, {session_trace_dv, Id}, -1),
-            case DV > Seen of
-                true ->
-                    true = ets:insert(Tab, [
-                        {{session_trace_pending, LSN}, Epoch, Txns}
-                     || {LSN, {_Prev, {batch, Entries}}} <- gb_trees:to_list(Records),
-                        LSN > Seen,
-                        LSN > Done,
-                        not ets:member(Tab, {session_trace_pending, LSN}),
-                        Txns <- [[Txn || Entry <- Entries, is_list(Entry), Txn <- [relevant(Entry)], Txn =/= []]],
-                        Txns =/= []
-                    ]),
-                    true = ets:insert(Tab, {{session_trace_dv, Id}, DV});
-                false ->
-                    true
-            end
+        fun
+            ({Pid, #{joined := Epoch, epoch := Epoch, version := Version, kcv := KCV, records := Records}}) when is_integer(Epoch) ->
+                true = ets:insert(Tab, {{session_trace_kcv, Epoch}, max(KCV, lookup(Tab, {session_trace_kcv, Epoch}, 0))}),
+                Seen = lookup(Tab, {session_trace_seen, Pid}, -1),
+                New = [
+                    {{session_trace_pending, LSN}, Epoch, Txns}
+                 || Version > Seen,
+                    {LSN, {_Prev, {batch, Entries}}} <- gb_trees:to_list(Records),
+                    LSN > Seen,
+                    LSN > Done,
+                    not ets:member(Tab, {session_trace_pending, LSN}),
+                    Txns <- [[Txn || Entry <- Entries, is_list(Entry), Txn <- [relevant(Entry)], Txn =/= []]],
+                    Txns =/= []
+                ],
+                Stored = max(Version, lookup(Tab, {session_trace_stored, {Epoch, Pid}}, 0)),
+                true = ets:insert(Tab, [{{session_trace_seen, Pid}, max(Seen, Version)}, {{session_trace_stored, {Epoch, Pid}}, Stored} | New]);
+            (_NoMember) ->
+                true
         end,
-        Logs
+        States
     ).
 
 %% The mutations of one transaction that change the term or the key of a
@@ -198,21 +195,22 @@ decided(Tab, State, Epoch, LSN) ->
         #{Epoch := End} when End >= LSN -> committed;
         #{Epoch := _End} -> discarded;
         _ ->
-            case kcv(Tab, Epoch) >= LSN orelse stored(Tab, Epoch, LSN) of
+            case kcv(Tab, Epoch) >= LSN orelse stored(Tab, State, Epoch, LSN) of
                 true -> committed;
                 false -> unknown
             end
     end.
 
-%% Whether every LogServer of the epoch has stored the record. The
-%% process of the epoch answers the client after this point, and each
-%% later recovery keeps the record.
-stored(Tab, Epoch, LSN) ->
-    Stored = [DV || {_Key, DV} <- ets:match_object(Tab, {{session_trace_dv, {Epoch, '_'}}, '_'}), DV >= LSN],
-    length(Stored) >= ?LOGS.
+%% Whether every member of the epoch has stored the record. The process of the
+%% epoch answers the client after this point, and each later recovery keeps
+%% the record.
+stored(Tab, #{current := #{epoch := Epoch, members := Members}}, Epoch, LSN) ->
+    lists:all(fun(Pid) -> lookup(Tab, {session_trace_stored, {Epoch, Pid}}, 0) >= LSN end, Members);
+stored(_Tab, _State, _Epoch, _LSN) ->
+    false.
 
 %% The highest Known Committed Version that the process of the epoch or a
-%% LogServer of the epoch has had. The processes of the epochs are the
+%% member of the epoch has had. The processes of the epochs are the
 %% processes that the harness started, and the Proxies that a
 %% ClusterController has named in its information about the database.
 kcv(Tab, Epoch) ->

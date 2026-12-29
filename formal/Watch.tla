@@ -23,7 +23,7 @@
 (*     answer, and the time limit of the request.                          *)
 (*                                                                         *)
 (* The model does not contain:                                             *)
-(*   - LogServers, epochs and the Resolver. Recovery.tla and Resolver.tla  *)
+(*   - members, epochs and the Resolver. Recovery.tla and Resolver.tla     *)
 (*     model them. A read at a read version returns the value of the last  *)
 (*     acknowledged record, which Recovery.tla states as StorageSafe and   *)
 (*     StorageComplete.                                                    *)
@@ -121,7 +121,7 @@ Write(v) ==
     /\ next' = next + 1
     /\ UNCHANGED <<acked, recoveries, ss, watch, wValue, wVersion, wFirst, aVersion, events>>
 
-\* Every LogServer has stored the next record, and the Proxy answers the
+\* Every member has stored the next record, and the Proxy answers the
 \* client.
 Ack ==
     /\ acked < Len(log)

@@ -30,67 +30,63 @@ property (`design/recovery-internals.md`).
 Recruitment:
 
 1. Each worker reads the ClusterController from the coordinated state
-   and registers with it. A worker has the class `log`, `stateless` or
-   `unset`.
+   and registers with it. A worker has the class `storage`, `stateless` or
+   `unset`. The registration has the StorageServer of the node, if the node
+   has one.
 2. The leader recruits when it has no epoch and at least `min_workers`
-   workers (default 1). A cluster of several nodes sets `min_workers` to
-   2 or more. With the default, the leader recruits when the first
-   worker has registered, and every LogServer of the first epoch is on
-   that worker.
-3. With several workers, each LogServer of an epoch is on a worker of
-   its own: an epoch has `logs` LogServers, or one for each worker if
-   the leader has fewer workers. Every LogServer stores every record of
-   the epoch. Before 2026-11-23 the leader used a worker for two
-   LogServers when it had fewer workers than `logs`, and the stop of one
-   node could then end every LogServer with a record. With one worker,
-   every LogServer is on that worker. The leader prefers the class `log`
-   for a LogServer. It chooses a worker for the process of the
-   epoch, and prefers the class `stateless`. Each attempt starts at a
-   different worker.
+   workers with a StorageServer (default 1). A cluster of several nodes sets
+   `min_workers` to 2 or more. With the default, the leader recruits when the
+   first StorageServer has registered, and that StorageServer is the only
+   member of the first epoch.
+3. The leader gives the StorageServers of the workers to the recovery as the
+   candidates for the members of the epoch. An epoch has `members` members
+   (default 3), or one for each StorageServer if there are fewer. The leader
+   prefers a worker of the class `storage` for a member. It chooses a worker
+   for the process of the epoch, and prefers the class `stateless`. Each
+   attempt starts at a different worker.
 4. The leader starts the process of the epoch on its worker. The process
-   performs the recovery, and starts the LogServers on their workers.
+   performs the recovery, which adds the members to the epoch. See
+   [recovery.md](recovery.md).
 5. The leader sends the epoch and the process of the epoch to every
    worker. `redwall_worker:db_info/1` returns them on each node with a
    worker.
 
 ### Widening of an epoch
 
-The LogServers of an epoch do not change. A worker that registers after the
-recruitment has no LogServer until the next epoch.
+The members of an epoch do not change. A StorageServer that registers after the
+recruitment is a follower until the next epoch.
 
-The leader recruits a new epoch when the registered workers allow LogServers on
-more nodes than the epoch has. The number of nodes that the workers allow is
-the lower one of `logs` (default 3) and the number of registered workers. The
-leader waits for `widen_ms` (default 1,000 ms) after the registration of a
-worker, so several workers that register in that time cause one recovery.
-Commits wait during that recovery. With `widen_ms => infinity`, the leader does
-not widen an epoch.
+The leader recruits a new epoch when the epoch has fewer members than `members`
+(default 3) and a follower has caught up with the epoch. The leader waits for
+`widen_ms` (default 1,000 ms) after that, so several followers that catch up in
+that time cause one recovery. Commits wait during that recovery. With
+`widen_ms => infinity`, the leader does not widen an epoch.
 
-| `logs` | Workers at the recruitment | Workers that register later | New epoch |
+| `members` | StorageServers at the recruitment | StorageServers that register later | New epoch |
 |---|---|---|---|
-| 3 | 1 | 1 | Yes, with 2 LogServers |
-| 3 | 2 | 1 | Yes, with 3 LogServers |
-| 3 | 3 | 1 | No. The epoch has LogServers on 3 nodes |
+| 3 | 1 | 1 | Yes, with 2 members |
+| 3 | 2 | 1 | Yes, with 3 members |
+| 3 | 3 | 1 | No. The epoch has 3 members, and the fourth StorageServer is a follower |
 
-### Copies of the log
+### Copies of the data
 
-Every LogServer of an epoch stores every record of the epoch. An epoch with 3
-LogServers on 3 nodes keeps its data after the loss of 2 of the LogServers. A
-cluster of 3 nodes therefore keeps its data after the stop of 2 nodes, if the
-third node keeps running with a LogServer of the epoch and a StorageServer that
-is current.
+Every member of an epoch has every acknowledged record. An epoch with 3 members
+on 3 nodes keeps its data after the loss of 2 of the members. A cluster of 3
+nodes therefore keeps its data after the stop of 2 nodes, if the third node
+keeps running with a member of the epoch.
 
 The cluster has no epoch while a majority of the coordinators does not run. A
 node that starts again without data gives the coordinators a majority, and the
-recovery reads the records from the LogServer that kept running.
+recovery uses the member that kept running.
 
-An epoch commits, and gives read versions, only while every one of its
-LogServers answers. The stop of one LogServer ends the epoch. Commits and read
-versions wait until the next epoch has recovered.
+An epoch commits, and gives read versions, only while every one of its members
+answers. The stop of one member ends the epoch. Commits and read versions wait
+until the next epoch has recovered. The stop of a follower does not end the
+epoch.
 
 ### Failure of a role
 
-The leader monitors the process of the epoch and the LogServers. When
+The leader monitors the process of the epoch and the members. When
 one of them stops, or the connection to its node ends, or the
 recovery fails, the leader recruits again after `retry_ms` (default
 500 ms). The leader also recruits again when the recovery count of the
@@ -559,17 +555,18 @@ FoundationDB does not run. A recovery and an election wait for FoundationDB.
 
 **Size.** A value of FoundationDB has at most 100,000 bytes. A larger
 coordinated state gives `{error, {erlfdb_error, 2103, Message}}`. Its size
-grows with the number of the StorageServers and of the LogServers.
+grows with the number of the StorageServers.
 
 **Access.** Only trusted clients write the key, because each node decodes the
 state with `binary_to_term/1`.
 
 ### Loss of every node
 
-This section holds for every backend. The LogServers keep their records in memory. After the stop of every
-Erlang node, a recovery resets the database only when the node of each
-lost LogServer answers that the LogServer does not run. See
-[Reset after the loss of LogServers](recovery.md#reset-after-the-loss-of-logservers).
+This section holds for every backend. The StorageServers keep their data in
+memory. After the stop of every Erlang node, a recovery resets the database
+only when the node of each lost member answers that the member does not run.
+See [Reset after the loss of the
+members](recovery.md#reset-after-the-loss-of-the-members).
 
 - If nodes with the same names start again, the cluster starts without
   its data, in a later epoch.
@@ -849,27 +846,26 @@ The options of `status/1`:
 
 | Key of the result | Meaning |
 |---|---|
-| `generation` | The number of resets of the database after the loss of LogServers |
+| `generation` | The number of resets of the database after the loss of the members |
 | `storage_engine` | The storage engine of the StorageServers that answer: `ets`, `undefined` if none answers, or `{differ, Names}` |
 | `storage_durability` | `memory` if a StorageServer that stops loses its data, which holds for the engine `ets`. `disk` otherwise |
-| `healthy` | The cluster has an epoch that the ClusterController has given to the workers, and every coordinator, every LogServer of the epoch and every StorageServer runs and is current. The epoch has LogServers on as many nodes as the registered workers allow |
+| `healthy` | The cluster has an epoch that the ClusterController has given to the workers, and every coordinator, every member of the epoch and every StorageServer runs and is current. The epoch has as many members as its followers that have caught up allow |
 | `fault_tolerance` | `max_node_failures_without_losing_data` and `max_node_failures_without_losing_availability`: the numbers of nodes that can stop at the same time. `safe_to_stop`: the nodes whose stop alone leaves the cluster available |
-| `nodes` | The coordinator, the worker, the LogServers of the epoch and the StorageServer of each node |
-| `coordinators`, `logs`, `workers`, `storages` | The numbers of processes that run |
+| `nodes` | The coordinator, the worker and the StorageServer of each node. The key `member` is `true` if the StorageServer is a member of the epoch |
+| `coordinators`, `members`, `workers`, `storages` | The numbers of processes that run |
 | `problems` | The reasons for which the cluster is not healthy |
 
 **Loss of data.** The cluster keeps its data after the stop of a set of nodes
-if at least one LogServer of the current epoch and a current StorageServer are
-on other nodes.
+if at least one member of the current epoch is on another node.
 
 **Availability.** The cluster stays available if it also keeps a majority of
-the coordinators and `min_workers` registered workers. With a
+the coordinators and `min_workers` registered workers with a StorageServer. With a
 `redwall_cstate_local` process, or a backend without the callback
 `coordinator_list/1`, the status has no coordinators, and only `min_workers`
 applies.
 
-**Copies of the records.** The problem `{copies, Copies, Allowed}` means that
-the registered workers allow LogServers on more nodes than the epoch has. The
+**Copies of the data.** The problem `{copies, Copies, Allowed}` means that
+followers have caught up and allow more members than the epoch has. The
 problem ends after the [widening of the epoch](#widening-of-an-epoch).
 
 **Restart of the nodes.** An operator who restarts the nodes one after another

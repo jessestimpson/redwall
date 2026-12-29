@@ -1,87 +1,74 @@
 %% @doc The StorageServer.
 %%
-%% A StorageServer reads the log records from the LogServers, applies the
-%% writes of each record to a store with versions, and answers a read at a
-%% version. See sections 2.4.3 and 2.4.4 of Zhou et al., "FoundationDB: A
-%% Distributed Unbundled Transactional Key Value Store", SIGMOD 2021.
-%% `formal/Recovery.tla' models the StorageServer with the actions
-%% `SSApply' and `SSFollow'.
+%% A StorageServer has every key. It applies the writes of each log record to
+%% a store with versions, and answers a read at a version. See sections 2.4.3
+%% and 2.4.4 of Zhou et al., "FoundationDB: A Distributed Unbundled
+%% Transactional Key Value Store", SIGMOD 2021. `formal/Recovery.tla' models
+%% the StorageServer.
+%%
+%% == Members and followers ==
+%%
+%% redwall has no LogServer. A StorageServer has one of two parts in an
+%% epoch:
+%%
+%% <ul>
+%% <li>A member receives each record from the Proxy. The Proxy acknowledges a
+%%   commit when every member has the record. {@link redwall_storage_log}
+%%   describes the duties of a member.</li>
+%% <li>A follower reads the records from one member. No commit waits for a
+%%   follower.</li>
+%% </ul>
+%%
+%% The recovery selects the members of an epoch ({@link redwall_recovery}).
+%% The coordinated state has their processes.
 %%
 %% == Records ==
 %%
 %% The StorageServer has a version: the LSN of the last record that it has
-%% applied. The StorageServer applies a record only when the previous LSN
-%% of the record is the version of the StorageServer. The records of all
-%% epochs form one chain, because the previous LSN of the first record of
-%% an epoch is the Recovery Version.
+%% applied. The StorageServer applies a record only when the previous LSN of
+%% the record is the version of the StorageServer. The records of all epochs
+%% form one chain, because the previous LSN of the first record of an epoch
+%% is the Recovery Version.
 %%
-%% The StorageServer has one request at each LogServer of one epoch that
-%% runs (`redwall_log:tail/2'). A LogServer answers when it has a record
-%% that the StorageServer has not received from it, or when a Sequencer
-%% locks it. After an answer, the StorageServer sends the next request.
-%% Every LogServer has every record. The StorageServer applies the first
-%% copy of a record that it receives.
-%%
-%% While the StorageServer has no log system, or a LogServer of its epoch
-%% is stopped, it reads the coordinated state after 10 ms, and doubles the
-%% time with each read up to `poll_ms'. It then follows the first epoch
-%% and the epoch after a recovery within some 10 ms.
-%%
-%% At an interval of `poll_ms', the StorageServer sends a request to each
-%% LogServer of the epoch that has received none, because a LogServer can
-%% start after the first request. At every tenth interval, the
-%% StorageServer sends every request again, because a request or an answer
-%% can be lost. At that interval, and when a request to a LogServer of
-%% its epoch fails, it also reads the coordinated state: an epoch can end
-%% while none of its LogServers can answer that it is stopped.
-%%
-%% The body of a record of a Proxy is `{batch, Entries}', with one entry
-%% for each transaction of the batch, in the order of the batch. The entry
-%% of a transaction is a list of mutations (`redwall_epoch:mutation()'):
-%% `{set, Key, Value}', `{clear, Key}' and `{clear_range, Begin, End}'.
-%% Another entry, and a record with another body, contain no mutation. The
+%% The body of a record of a Proxy is `{batch, Entries}', with one entry for
+%% each transaction of the batch, in the order of the batch. The entry of a
+%% transaction is a list of mutations (`redwall_epoch:mutation()'): `{set,
+%% Key, Value}', `{clear, Key}' and `{clear_range, Begin, End}'. Another
+%% entry, and a record with another body, contain no mutation. The
 %% StorageServer applies the mutations of an entry in their order. A clear
-%% adds a version without a value to each key that has a value. A clear of
-%% a range examines the keys of the range. The StorageServer applies the
-%% entries in their order. When two transactions of a batch write one key,
-%% the StorageServer keeps the value of the later transaction for the
-%% version of the batch.
+%% adds a version without a value to each key that has a value. A clear of a
+%% range examines the keys of the range. The StorageServer applies the entries
+%% in their order. When two transactions of a batch write one key, the
+%% StorageServer keeps the value of the later transaction for the version of
+%% the batch.
 %%
 %% == Epochs ==
 %%
-%% The StorageServer reads the log systems of all epochs from the
-%% coordinated state. It reads the coordinated state at its start, and when
-%% a LogServer answers that it is stopped. While a LogServer of the epoch
-%% is stopped and the coordinated state has no later epoch, the
-%% StorageServer reads the coordinated state at the interval of `poll_ms'.
-%% The StorageServer reads the records of one epoch at a time, from the
-%% LogServers of that epoch. A LogServer of an ended epoch still
-%% answers.
-%%
-%% When the StorageServer learns that the epoch that it reads has ended
-%% with the end version `End':
+%% A temporary process reads the coordinated state for the StorageServer, so
+%% a member accepts records in that time. The StorageServer reads it:
 %%
 %% <ul>
-%% <li>If the version of the StorageServer is above `End', the
-%%   StorageServer has applied records that the recovery discarded. The
-%%   StorageServer removes every write above `End', and sets its version to
-%%   `End'. This is the rollback of the paper (section 2.4.4).</li>
-%% <li>If the version is at or above the previous epoch's end version (PEV)
-%%   of the next epoch, and not above `End', the StorageServer continues with
-%%   the next epoch. The recovery has copied every record above the PEV, up
-%%   to `End', to each LogServer of the next epoch.</li>
-%% <li>If the version is below the PEV, the StorageServer reads the records
-%%   up to the PEV from the LogServers of the ended epoch. Each of these
-%%   LogServers has every such record.</li>
+%% <li>at its start;</li>
+%% <li>after a lock, a join, and an error of a member. It reads again after 10
+%%   ms, and doubles the time with each read up to `poll_ms', until the
+%%   coordinated state has a current epoch at or above the epoch that it
+%%   waits for;</li>
+%% <li>at every tenth interval of `poll_ms'.</li>
 %% </ul>
 %%
-%% A record above the PEV can be on one LogServer of the ended epoch only,
-%% because the Proxy did not receive the answer of every
-%% LogServer. Until 2026-12-28, the StorageServer read the records up to
-%% `End' from the ended epoch. After a stop of that LogServer, no
-%% StorageServer reached the next epoch, although its LogServers had the
-%% record. A log system without a PEV is from that time, and the
-%% StorageServer then uses `End' as the PEV.
+%% When the StorageServer reads a later epoch than its own, it compares its
+%% version with the end version of its own epoch. If its version is above the
+%% end version, the StorageServer has applied records that the recovery
+%% discarded. It removes every write above the end version, and sets its
+%% version to the end version. This is the rollback of the paper (section
+%% 2.4.4).
+%%
+%% If the StorageServer has not joined the epoch, it is a follower. A member
+%% has the records of every epoch in one log, so a follower sends its requests
+%% to a member of the current epoch only. It needs no process of an ended
+%% epoch. The follower has one request in progress. It uses the next member of
+%% the list after an error, and at every tenth interval, because a request or
+%% an answer can be lost.
 %%
 %% == Reads ==
 %%
@@ -146,9 +133,9 @@
 %%   A select with guards on the key for the range reads every row of the
 %%   table: 20 ms for a table of 1,000,000 rows and a range of 100 keys,
 %%   against 6 us for the walk. See "Select" in `docs/storage-server.md'.</li>
-%% <li>For a read by message, a temporary process performs the select as
-%%   a direct read and answers the client. The StorageServer applies
-%%   records in that time.</li>
+%% <li>For a read by message of more than one key, a temporary process
+%%   performs the read as a direct read and answers the client. The
+%%   StorageServer accepts and applies records in that time.</li>
 %% <li>A match spec cannot call a function of a module, so a client cannot
 %%   run its own code in the StorageServer.</li>
 %% </ul>
@@ -219,7 +206,7 @@
 %% <li>After a rollback, the StorageServer reads the key of every request
 %%   again. A discarded record can be the reason that a value did not
 %%   differ.</li>
-%% <li>A StorageServer that removes its data, for a copy from a peer or
+%% <li>A StorageServer that removes its data, for a copy from a member or
 %%   after a reset of the database, answers `{error, not_ready}' to every
 %%   request.</li>
 %% </ul>
@@ -242,105 +229,36 @@
 %% StorageServer does not read the key of a request when it applies a
 %% record.
 %%
-%% == Copy from another StorageServer ==
+%% == Copy from a member ==
 %%
-%% A StorageServer with the option `peers' that starts without data copies
-%% the data from another StorageServer, and then reads the log from the
-%% version of the copy. Without the copy, a new StorageServer reads every
-%% record from the LogServers of every epoch. A LogServer keeps its
-%% records in memory, so after the stops of several nodes a record of an
-%% earlier epoch can be on no LogServer. FoundationDB copies the data of a
-%% shard in the same way (`fetchKeys' and `AddingShard' of
-%% `fdbserver/storageserver.actor.cpp'): it reads the data at one version
-%% from other StorageServers, and then applies the later mutations.
+%% A follower that needs records below the floor of the log of a member copies
+%% the data of the member, and then reads the records from the version of the
+%% copy. This is the case for a new StorageServer, and for a StorageServer
+%% that is far behind. FoundationDB copies the data of a shard in the same
+%% way (`fetchKeys' and `AddingShard' of `fdbserver/storageserver.actor.cpp').
 %%
 %% <ol>
-%% <li>The new StorageServer asks each peer for the start of a copy
-%%   (`copy_start'). A peer without data answers `empty'. A peer with data
-%%   answers with the version of the copy: the lower one of its version
-%%   and of its Known Committed Version, so no recovery discards a write
-%%   of the copy. The peer keeps its oldest version at or below the
-%%   version of the copy while the copy is in progress.</li>
-%% <li>If a peer has data, the new StorageServer reads the keys of the
-%%   peer in pages of 1,000 keys at the version of the copy
-%%   (`copy_page'), and writes them to its tables. A temporary process of
-%%   the peer reads each page, so the peer applies records in that
-%%   time.</li>
-%% <li>The new StorageServer then has the version of the copy as its
-%%   version and as its oldest version. It reads the log of the epoch of
-%%   that version from that version on. A read below that version is
-%%   answered with `transaction_too_old'.</li>
-%% <li>If every peer that answers is empty, the new StorageServer reads
-%%   the log from the start. This is the case at the start of a new
-%%   cluster.</li>
-%% <li>If no peer answers, or a peer stops during the copy, the new
-%%   StorageServer removes the copied keys and starts again after 200
-%%   ms.</li>
+%% <li>The follower asks the member for the start of a copy (`copy_start').
+%%   The version of the copy is the lower one of the version of the member and
+%%   of its Known Committed Version, so no recovery discards a write of the
+%%   copy. The member keeps its oldest version and the floor of its log at or
+%%   below the version of the copy while the copy is in progress.</li>
+%% <li>The follower removes its own data, and reads the keys of the member in
+%%   pages of 1,000 keys at the version of the copy (`copy_page'). A
+%%   temporary process of the member reads each page, so the member accepts
+%%   records in that time.</li>
+%% <li>The follower then has the version of the copy as its version and as
+%%   its oldest version. A read below that version is answered with
+%%   `transaction_too_old'.</li>
+%% <li>If the member stops during the copy, the follower removes the copied
+%%   keys and starts again after 200 ms.</li>
 %% </ol>
 %%
-%% A StorageServer that reads the log can also need a copy later. It reads
-%% an epoch that has ended, and the LogServers with the records that it
-%% needs do not run, or it is cut off from them. A StorageServer with peers
-%% that reads an ended epoch asks its peers in two cases:
+%% A StorageServer that copies does not answer a read, and refuses to join an
+%% epoch. A member ends a copy without a page for 30 seconds.
 %%
-%% <ul>
-%% <li>At an interval of `poll_ms', if it has applied no record since the
-%%   interval before, and no LogServer of the epoch can send a record: each
-%%   of them does not run, has failed to answer the last request, or has
-%%   sent its last record.</li>
-%% <li>At every tenth interval, if it has applied no record since the tenth
-%%   interval before.</li>
-%% </ul>
-%%
-%% If a peer has a copy above its version, the StorageServer removes its
-%% data and copies. A read of its old data is then answered with
-%% `transaction_too_old'.
-%%
-%% The first case occurs after a recovery. A peer that has not read the end
-%% of the ended epoch offers a copy at its Known Committed Version, which
-%% can be below the end version of that epoch. The records between the two
-%% versions are on no LogServer if the LogServers of that epoch have
-%% stopped. The peer reads the next epoch shortly after that, and then
-%% offers a later copy.
-%%
-%% A StorageServer that copies does not answer a read, and answers
-%% `not_ready' to the start of a copy. The peer ends a copy without a
-%% page for 30 seconds.
-%%
-%% Limitations: the copy has every key of the peer, and the peer keeps the
+%% Limitations: the copy has every key of the member, and the member keeps the
 %% versions above the version of the copy for the time of the copy.
-%%
-%% == Pop ==
-%%
-%% The LogServers discard the records that every StorageServer of the
-%% cluster has stored (see "Pop" in {@link redwall_cluster_controller}
-%% and in {@link redwall_log}).
-%%
-%% <ul>
-%% <li>The ClusterController asks the StorageServer for its stored version
-%%   (`stored/2'). The stored version is the lowest one of the version of
-%%   the StorageServer, of its Known Committed Version, and of the version
-%%   of each copy that another StorageServer reads from this one. No
-%%   recovery discards a record at or below the stored version, and no
-%%   rollback removes one. A StorageServer that copies from a peer answers
-%%   `not_ready'.</li>
-%% <li>The answer has the generation of the coordinated state that the
-%%   StorageServer has read. After a reset of the database the versions
-%%   start again, so the ClusterController uses only the answers with the
-%%   generation that it has read itself.</li>
-%% <li>A LogServer answers `{popped, Popped}' to a request below its
-%%   popped version. If `Popped' is at or below the version of the
-%%   StorageServer, the StorageServer sends the request again from its
-%%   version. Otherwise the StorageServer cannot read the records that it
-%%   needs from this LogServer. It asks its peers, and copies from a peer
-%%   with a copy above its version. A StorageServer without peers does
-%%   not continue.</li>
-%% </ul>
-%%
-%% A StorageServer that starts without data and without a peer with data
-%% reads the log from the start. After a pop the LogServers do not have
-%% every record. See "Limitations" of the pop in
-%% {@link redwall_cluster_controller}.
 %%
 %% == Equal keys ==
 %%
@@ -387,11 +305,8 @@
 %% == Replicas ==
 %%
 %% Several StorageServers can run at the same time, on one node or on
-%% several nodes. Each of them has every key. Each of them reads every
-%% record from the LogServers, and has its own version, its own oldest
-%% version, its own tables and its own rollbacks. A LogServer keeps one
-%% request for each StorageServer. The StorageServers send no message to
-%% each other.
+%% several nodes. Each of them has every key, and has its own version, its own
+%% oldest version, its own tables and its own rollbacks.
 %%
 %% Two StorageServers apply the same chain of records. At a read version,
 %% each of them returns the same result, or waits for the version, or
@@ -407,7 +322,7 @@
 %% <ul>
 %% <li>The oldest version rises to the lower one of two versions: the
 %%   version of the StorageServer minus the window, and the highest Known
-%%   Committed Version that a LogServer has sent with its records. No
+%%   Committed Version that it has received with its records. No
 %%   recovery discards a record at or below a Known Committed Version, so
 %%   a rollback never needs a version that the StorageServer has
 %%   removed.</li>
@@ -421,22 +336,15 @@
 %%
 %% The StorageServer keeps a Known Committed Version: a version at or below
 %% which no recovery discards a record. The oldest version, the version of
-%% a copy for another StorageServer and the stored version for the pop are
-%% at or below it. The StorageServer raises it in two ways:
+%% a copy for another StorageServer and the floor of the log are at or below
+%% it.
 %%
-%% <ul>
-%% <li>A LogServer sends its Known Committed Version with its records. A
-%%   Proxy sends the Known Committed Version with the next record, so on a
-%%   cluster without commits this version stays below the last
-%%   record.</li>
-%% <li>When the StorageServer has the end version of an ended epoch as its
-%%   version, that version is its Known Committed Version. Every record at
-%%   or below the end version of an ended epoch is committed. Without this
-%%   rule, a StorageServer on a cluster without commits offers a copy at a
-%%   version of an earlier epoch, and a new StorageServer cannot read the
-%%   records after that version when the LogServers of that epoch do not
-%%   run.</li>
-%% </ul>
+%% A Proxy sends its Known Committed Version with each record, and a member
+%% sends its own with the records for a follower. A Proxy sends the Known
+%% Committed Version with the next record, so on a cluster without commits
+%% this version stays below the last record. The first record of an epoch has
+%% the Recovery Version as the Known Committed Version, because every record
+%% at or below the end version of an ended epoch is committed.
 %%
 %% The first version of an epoch is more than the window above the last
 %% version of the previous epoch (see {@link redwall_sequencer}). A read
@@ -453,14 +361,12 @@
 %% <li>Each StorageServer has every key. FoundationDB divides the key
 %%   space into shards. Each shard has a team of StorageServers, and a
 %%   StorageServer reads the records with its tag.</li>
-%% <li>The StorageServer reads the log systems from the coordinated state.
-%%   A StorageServer of FoundationDB receives them from the
-%%   ClusterController. This part is not in the paper.</li>
-%% <li>The StorageServer does not send a pop to a LogServer. A
-%%   StorageServer of FoundationDB pops its tag at each LogServer. In
-%%   redwall the ClusterController asks every StorageServer and sends one
-%%   pop to the LogServers, because redwall has no tags: every
-%%   StorageServer reads every record.</li>
+%% <li>A StorageServer has the duties of the LogServer of the paper. The paper
+%%   has LogServers with a disk, which store a record in less time than a
+%%   StorageServer. redwall keeps both in memory.</li>
+%% <li>The StorageServer reads the log system from the coordinated state. A
+%%   StorageServer of FoundationDB receives it from the ClusterController.
+%%   This part is not in the paper.</li>
 %% </ul>
 -module(redwall_storage).
 
@@ -479,11 +385,17 @@
         oldest,
         engine,
         view,
-        system,
+        kcv,
+        epoch,
+        joined,
+        promised,
+        log,
+        floor,
         rollbacks,
+        copy,
         copies,
         resets,
-        popped,
+        behind_log,
         watching,
         watches_fired,
         watches_timed_out
@@ -495,7 +407,10 @@
 -export([read_range/4, read_range/5, read_range_with_version/5]).
 -export([handle/1, kept_handle/1, forget_handle/1, read_direct/3, request/3, versions/1]).
 -export([select/4, select_rows/2, scan/4, watch_value/5, watch_request/4]).
--export([init/1, handle_call/3, handle_cast/2, handle_info/2, handle_continue/2]).
+-export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
+%% For `redwall_storage_log'.
+-export([apply_record/3, applied/1, enter_epoch/1, rollback/2, remove_data/2]).
+-export([schedule_refresh/1, lowest_with_pins/2]).
 
 -export_type([version/0]).
 -export_type([watched/0]).
@@ -539,32 +454,29 @@
     watch_timeout_ms => pos_integer() | infinity,
     max_watches => non_neg_integer(),
     watch_trigger => boolean(),
-    %% `false' plants a defect for the simulation: the end version of an
-    %% ended epoch is not a Known Committed Version. See "Known Committed
-    %% Version" in the module documentation.
-    committed_at_epoch_end => boolean(),
-    %% `false' plants a defect for the simulation: the StorageServer reads an
-    %% ended epoch up to its end version. See "Epochs" in the module
-    %% documentation.
-    follow_at_pev => boolean(),
+    %% The size in bytes of the bodies in the log, above which the
+    %% StorageServer removes the oldest records. The default is 67,108,864.
+    %% See "Size of the log" in `redwall_storage_log'.
+    log_bytes => non_neg_integer(),
+    %% The size in bytes at which a member ends an answer with records. The
+    %% default is 500,000.
+    tail_bytes => pos_integer(),
+    %% `false' plants a defect for the simulation: a member accepts a record
+    %% before the record with its previous LSN.
+    order => boolean(),
     %% The storage engine: `ets' (the default), or a module with the
     %% behaviour `redwall_storage_engine'. Every StorageServer of a
     %% cluster has the same engine. See "Storage engine" in the module
     %% documentation.
     engine => redwall_storage_engine:engine(),
     %% A registered name for the StorageServer, so that a StorageServer of
-    %% another node can name it as a peer: `{Name, Node}'.
+    %% another node can name it: `{Name, Node}'.
     name => atom(),
     %% The registered name of the worker of this node. The StorageServer
     %% registers with the worker, so that the ClusterController has it in
     %% the list of the StorageServers of the cluster
-    %% (`redwall_worker:register_storage/2').
-    worker => atom(),
-    %% The other StorageServers of the cluster, or a function that returns
-    %% them. See "Copy from another StorageServer". With the option
-    %% `worker' and without this option, the peers are the other
-    %% StorageServers of that list.
-    peers => [gen_server:server_ref()] | fun(() -> [gen_server:server_ref()] | undefined)
+    %% (`redwall_worker:register_storage/3').
+    worker => atom()
 }.
 
 %% The storage engine, the view of its store and the published versions
@@ -604,9 +516,9 @@
 -define(PUBLISHED_OLDEST, 2).
 -define(PUBLISHED_RESETS, 3).
 
-%% The number of keys of a page of a copy, the time limit for the answer
-%% of a peer to the start of a copy, the time before a new start of a
-%% copy, and the time after which a peer ends a copy without a page, in
+%% The number of keys of a page of a copy, the time limit for the answer of
+%% a member to the start of a copy, the time before a new start of a copy,
+%% and the time after which a member ends a copy without a page, in
 %% milliseconds.
 -define(COPY_PAGE, 1000).
 -define(COPY_START_TIMEOUT_MS, 1000).
@@ -617,8 +529,13 @@
 -define(POLL_MS, 500).
 -define(MVCC_WINDOW, 5000000).
 -define(CSTATE_TIMEOUT_MS, 1000).
-%% The StorageServer sends every request again at each tenth interval.
+%% A follower sends its request again at each tenth interval.
 -define(RESEND_TICKS, 10).
+%% The defaults of `log_bytes' and `tail_bytes'. The second value is below the
+%% default size of the buffer of a connection between two nodes (1 MB). The VM
+%% suspends a process that sends to a connection with a full buffer.
+-define(LOG_BYTES, 67108864).
+-define(TAIL_BYTES, 500000).
 %% WATCH_TIMEOUT of `fdbclient/ClientKnobs.cpp', in milliseconds, and the
 %% highest number of watches.
 -define(WATCH_TIMEOUT_MS, 30000).
@@ -906,10 +823,18 @@ direct_result(Result, false, false) ->
         %% The number of times that the StorageServer has removed its
         %% data after a reset of the database.
         resets := non_neg_integer(),
-        %% The number of answers `popped' of a LogServer with a popped
-        %% version above the version of the StorageServer. See "Pop" in
-        %% the module documentation.
-        popped := non_neg_integer(),
+        %% The number of times that a member did not have the records above
+        %% the version of the StorageServer.
+        behind_log := non_neg_integer(),
+        %% The Known Committed Version of the StorageServer.
+        kcv := version(),
+        %% The last epoch that the StorageServer has joined, whether it is a
+        %% member of an epoch that is not locked, the number of records in
+        %% its log, and the floor of its log.
+        joined := redwall_cstate:epoch() | undefined,
+        member := boolean(),
+        records := non_neg_integer(),
+        floor := version(),
         %% The number of watches that the StorageServer keeps, and the
         %% numbers of answers `{ok, Version}' and `timed_out' to a watch.
         watches := non_neg_integer(),
@@ -926,15 +851,12 @@ direct_result(Result, false, false) ->
 info(Storage) ->
     gen_server:call(Storage, info).
 
-%% @doc Returns the stored version of the StorageServer, with the
-%% generation of the coordinated state that the StorageServer has read and
-%% with its version. The LogServers can discard the records at or below
-%% the stored version of every StorageServer. See "Pop" in the module
-%% documentation. The result is `{error, not_ready}' if the StorageServer
-%% copies from a peer or has not read the coordinated state.
+%% @doc Returns the version of the StorageServer, and its Known Committed
+%% Version in the key `stored'. The process of an epoch measures the lag of
+%% the StorageServer with it. The result is `{error, not_ready}' if the
+%% StorageServer copies the data of a member or has no epoch.
 -spec stored(gen_server:server_ref(), timeout()) ->
-    {ok, #{generation := non_neg_integer(), stored := version(), version := version()}}
-    | {error, not_ready}.
+    {ok, #{stored := version(), version := version()}} | {error, not_ready}.
 stored(Storage, Timeout) ->
     gen_server:call(Storage, stored, Timeout).
 
@@ -977,139 +899,81 @@ init(Options = #{coordinators := Coordinators}) ->
         watch_timeout_ms = maps:get(watch_timeout_ms, Options, ?WATCH_TIMEOUT_MS),
         max_watches = maps:get(max_watches, Options, ?MAX_WATCHES),
         watch_trigger = maps:get(watch_trigger, Options, true),
-        committed_at_epoch_end = maps:get(committed_at_epoch_end, Options, true),
-        follow_at_pev = maps:get(follow_at_pev, Options, true),
-        buffer = gb_trees:empty(),
+        log = redwall_storage_log:new(),
+        log_bytes = maps:get(log_bytes, Options, ?LOG_BYTES),
+        tail_bytes = maps:get(tail_bytes, Options, ?TAIL_BYTES),
+        order = maps:get(order, Options, true),
         published = atomics:new(3, [{signed, true}]),
         requests = gen_server:reqids_new(),
-        worker = maps:get(worker, Options, undefined),
-        peers = peers_option(Options)
+        worker = maps:get(worker, Options, undefined)
     },
     ok = register_with_worker(State),
-    start_copy_or_polling(State).
+    self() ! poll,
+    {ok, start_reader(State)}.
 
-peers_option(#{peers := Peers}) ->
-    Peers;
-peers_option(#{worker := Worker}) ->
-    Self = self(),
-    fun() -> other_storages(Worker, Self) end;
-peers_option(_Options) ->
-    [].
-
-%% The other StorageServers that the ClusterController has given to the
-%% worker of this node, or `undefined' before its first answer.
-other_storages(Worker, Self) ->
-    case redwall_worker:storages(Worker) of
-        undefined ->
-            undefined;
-        Storages ->
-            Storages -- [Self]
-    end.
-
-%% A StorageServer with peers reads the log after the copy.
-start_copy_or_polling(State = #state{peers = []}) ->
-    {ok, start_polling(State)};
-start_copy_or_polling(State) ->
-    {ok, State#state{copy = probe}, {continue, copy}}.
-
-%% @private
-%% One step of the copy from another StorageServer. See "Copy from
-%% another StorageServer" in the module documentation.
-handle_continue(copy, State = #state{copy = probe}) ->
-    probe_peers(probe, State);
-handle_continue(copy, State = #state{copy = reprobe}) ->
-    probe_peers(reprobe, State);
-handle_continue({probed, Answer, Probe}, State) ->
-    probed(Answer, Probe, State);
-handle_continue(copy, State = #state{copy = Copy}) when is_map(Copy) ->
-    read_copy_page(State).
-
-%% A temporary process asks the peers, so that this StorageServer answers
-%% the same question of a peer in that time. Two StorageServers that ask
-%% each other with a call at the same time would both wait for the time
-%% limit of the call.
-probe_peers(Probe, State = #state{peers = PeersOption, version = Applied}) ->
-    Peers = current_peers(PeersOption),
-    {_Pid, Monitor} = spawn_monitor(fun() -> exit({probe, ask_peers(Peers, Applied)}) end),
-    {noreply, State#state{copy = {probing, Monitor, Probe}}}.
-
-current_peers(PeersOption) when is_function(PeersOption, 0) ->
-    PeersOption();
-current_peers(Peers) ->
-    Peers.
-
-%% Without a peer, the StorageServer has nothing to copy. `undefined' is
-%% the answer of a worker that does not know the StorageServers of the
-%% cluster yet, and the StorageServer asks again later.
-ask_peers([], _Applied) ->
-    empty;
-ask_peers(undefined, _Applied) ->
-    none;
-ask_peers(Peers, Applied) ->
-    ask_each_peer(Peers, Applied, none).
-
-%% Asks the peers for the start of a copy, one after another. The result
-%% is the first peer with a copy above the version `Applied', `empty' if a
-%% peer answered and none has such a copy, or `none' if no peer answered.
-ask_each_peer([], _Applied, Answer) ->
-    Answer;
-ask_each_peer([Peer | Peers], Applied, Answer) ->
-    try gen_server:call(Peer, copy_start, ?COPY_START_TIMEOUT_MS) of
-        {ok, Ref, Version} when Version > Applied ->
-            {ok, Peer, Ref, Version};
-        {ok, Ref, _NotAhead} ->
-            ok = gen_server:cast(Peer, {copy_done, Ref}),
-            ask_each_peer(Peers, Applied, empty);
-        empty ->
-            ask_each_peer(Peers, Applied, empty);
-        {error, _NotReady} ->
-            ask_each_peer(Peers, Applied, Answer)
+%% Asks the member for the start of a copy. A member does not copy, so two
+%% StorageServers do not wait for each other.
+start_copy(Source, State) ->
+    try gen_server:call(Source, copy_start, ?COPY_START_TIMEOUT_MS) of
+        {ok, Offer = #{generation := Generation}} when Generation =:= State#state.generation ->
+            copy_from(Source, Offer, State);
+        _NoCopy ->
+            tail_later(State)
     catch
         exit:_ ->
-            ask_each_peer(Peers, Applied, Answer)
+            tail_later(State)
     end.
 
-probed({ok, Peer, Ref, Version}, _Probe, State) ->
-    start_copy(Peer, Ref, Version, State);
-probed(empty, probe, State = #state{published = Published}) ->
-    ok = atomics:put(Published, ?PUBLISHED_OLDEST, 0),
-    {noreply, start_polling(State#state{copy = undefined, oldest = 0})};
-probed(none, probe, State) ->
-    _ = erlang:send_after(?COPY_RETRY_MS, self(), copy),
-    {noreply, State#state{copy = probe}};
-probed(_NoPeerIsAhead, reprobe, State) ->
-    {noreply, State#state{copy = undefined}}.
-
-%% The StorageServer removes its own data before the copy. It publishes
-%% the version of the copy as its oldest version first, so a direct read
-%% of the old data is answered with `too_old'.
-start_copy(Peer, Ref, Version, State = #state{published = Published}) ->
+%% The StorageServer removes its own data before the copy. It publishes the
+%% version of the copy as its oldest version first, so a direct read of the
+%% old data is answered with `too_old'.
+copy_from(Source, #{ref := Ref, version := Version, epoch := Epoch}, State) ->
+    #state{published = Published, engine = Engine, store = Store} = State,
     ok = atomics:put(Published, ?PUBLISHED_OLDEST, Version),
     ok = atomics:put(Published, ?PUBLISHED_VERSION, 0),
-    ok = (State#state.engine):clear(State#state.store),
-    Emptied = without_log_system(redwall_storage_watches:cancel_all(State)),
-    Copy = #{peer => Peer, ref => Ref, version => Version, next => first},
-    {noreply, Emptied#state{copy = Copy, version = 0, oldest = Version}, {continue, copy}}.
+    ok = Engine:clear(Store),
+    Emptied = redwall_storage_log:remove_all(0, redwall_storage_watches:cancel_all(State)),
+    Copy = #{source => Source, ref => Ref, version => Version, epoch => Epoch, next => first},
+    self() ! {copy_page, Ref},
+    Emptied#state{
+        copy = Copy,
+        version = 0,
+        oldest = Version,
+        kcv = 0,
+        asked = undefined,
+        caught_up = false
+    }.
 
-read_copy_page(State = #state{copy = Copy = #{peer := Peer, ref := Ref, next := Next}}) ->
-    try gen_server:call(Peer, {copy_page, Ref, Next, ?COPY_PAGE}, ?TIMEOUT_MS) of
+%% The StorageServer handles its other messages between two pages.
+read_copy_page(State = #state{copy = Copy = #{source := Source, ref := Ref, next := Next}}) ->
+    try gen_server:call(Source, {copy_page, Ref, Next, ?COPY_PAGE}, ?TIMEOUT_MS) of
         {ok, Rows, done} ->
             finish_copy(Rows, State);
         {ok, Rows, {next, Last}} ->
             ok = load_copy(Rows, State),
-            {noreply, State#state{copy = Copy#{next := {after_key, Last}}}, {continue, copy}};
+            self() ! {copy_page, Ref},
+            State#state{copy = Copy#{next := {after_key, Last}}};
         {error, _Reason} ->
-            copy_again(State)
+            copy_failed(State)
     catch
         exit:_ ->
-            copy_again(State)
+            copy_failed(State)
     end.
 
-%% A read that has waited for the copy with a read version below the
-%% version of the copy is too old: the copy has no version below its own.
-finish_copy(Rows, State = #state{copy = #{peer := Peer, ref := Ref, version := Version}}) ->
+%% A read that has waited for the copy with a read version below the version
+%% of the copy is too old: the copy has no version below its own.
+%%
+%% The request for the next records precedes the end of the copy, so the
+%% member does not remove these records from its log.
+%%
+%% The member can have entered another epoch than the StorageServer. The
+%% StorageServer then has the epoch of the copied data, and sends its next
+%% request after it has read the coordinated state. A read that started before
+%% the member entered its epoch can return an earlier epoch, which the
+%% StorageServer ignores.
+finish_copy(Rows, State = #state{copy = Copy, system = System, promised = Promised}) ->
+    #{source := Source, ref := Ref, version := Version, epoch := Epoch} = Copy,
     ok = load_copy(Rows, State),
-    ok = gen_server:cast(Peer, {copy_done, Ref}),
     ok = atomics:put(State#state.published, ?PUBLISHED_OLDEST, Version),
     ok = atomics:put(State#state.published, ?PUBLISHED_VERSION, Version),
     IsTooOld = fun({_From, _Query, ReadVersion}) -> ReadVersion < Version end,
@@ -1121,11 +985,19 @@ finish_copy(Rows, State = #state{copy = #{peer := Peer, ref := Ref, version := V
         version = Version,
         oldest = Version,
         kcv = Version,
-        checked = -1,
-        polled = -1,
+        epoch = Epoch,
+        promised = max(Promised, Epoch),
+        system =
+            case System of
+                #{epoch := Epoch} -> System;
+                _OtherEpoch -> undefined
+            end,
+        floor = Version,
         waiting = Waiting
     },
-    {noreply, answer_waiting(start_polling(Copied))}.
+    Following = start_reader(tail(answer_waiting(Copied))),
+    ok = gen_server:cast(Source, {copy_done, Ref}),
+    Following.
 
 %% Stores the rows of one page of a copy. With the planted defect
 %% `copy_rows => false', the StorageServer stores no row.
@@ -1134,11 +1006,14 @@ load_copy(Rows, #state{engine = Engine, store = Store, copy_rows = true}) ->
 load_copy(_Rows, #state{copy_rows = false}) ->
     ok.
 
-%% Removes the copied keys, and starts the copy again later.
-copy_again(State = #state{engine = Engine, store = Store}) ->
+%% Removes the copied keys. The next request for records starts a new copy.
+copy_failed(State = #state{engine = Engine, store = Store}) ->
     ok = Engine:clear(Store),
-    _ = erlang:send_after(?COPY_RETRY_MS, self(), copy),
-    {noreply, State#state{copy = probe}}.
+    tail_later(State#state{copy = undefined}).
+
+tail_later(State) ->
+    _ = erlang:send_after(?COPY_RETRY_MS, self(), tail),
+    start_reader(State#state{asked = undefined, source = State#state.source + 1}).
 
 %% @private
 handle_call({read, Key, Version}, From, State) ->
@@ -1156,13 +1031,15 @@ handle_call(handle, _From, State) ->
 handle_call(copy_start, _From, State) ->
     offer_copy(State);
 handle_call({copy_page, Ref, Next, Limit}, From, State) ->
-    read_page_for_peer(Ref, Next, Limit, From, State);
+    read_page_for_copy(Ref, Next, Limit, From, State);
 handle_call(stored, _From, State) ->
     {reply, stored_version(State), State};
 handle_call(info, _From, State) ->
     {reply, info_of(State), State};
 handle_call(stop, _From, State) ->
-    {stop, normal, ok, State}.
+    {stop, normal, ok, State};
+handle_call(Request, From, State) ->
+    redwall_storage_log:handle(Request, From, State).
 
 %% Answers a read at `Version', or keeps the read until the StorageServer
 %% has the version.
@@ -1178,32 +1055,29 @@ read_at(Query, Version, From, State = #state{version = Applied, wait = Wait}) wh
 read_at(Query, Version, From, State = #state{waiting = Waiting}) ->
     {noreply, State#state{waiting = [{From, Query, Version} | Waiting]}}.
 
-%% A StorageServer that copies from a peer itself answers `not_ready'.
-%%
-%% A StorageServer without data answers `empty', also while it asks its
-%% own peers: at the start of a new cluster every StorageServer asks the
-%% others, and each of them then reads the log.
-%%
-%% A StorageServer without a version that is known to be committed answers
-%% `empty'. The other StorageServer reads the log from the start, which
-%% has every record in this case.
-offer_copy(State = #state{copy = Copy}) when is_map(Copy) ->
-    {reply, {error, not_ready}, State};
-offer_copy(State = #state{version = 0}) ->
-    {reply, empty, State};
-offer_copy(State = #state{version = Version, kcv = KCV, oldest = Oldest, pins = Pins}) ->
+%% A StorageServer without a version that is known to be committed, and one
+%% that copies itself, offer no copy.
+offer_copy(State = #state{copy = undefined, version = Version, kcv = KCV, oldest = Oldest}) ->
     case min(Version, KCV) of
         Copy when Copy > 0, Copy >= Oldest ->
             Ref = make_ref(),
             Timer = erlang:send_after(?COPY_PIN_MS, self(), {unpin, Ref}),
-            {reply, {ok, Ref, Copy}, State#state{pins = Pins#{Ref => {Copy, Timer}}}};
+            Offer = #{
+                ref => Ref,
+                version => Copy,
+                epoch => State#state.epoch,
+                generation => State#state.generation
+            },
+            {reply, {ok, Offer}, State#state{pins = (State#state.pins)#{Ref => {Copy, Timer}}}};
         _NoCommittedVersion ->
-            {reply, empty, State}
-    end.
+            {reply, {error, not_ready}, State}
+    end;
+offer_copy(State) ->
+    {reply, {error, not_ready}, State}.
 
 %% A temporary process reads the page, and the StorageServer applies
 %% records in that time.
-read_page_for_peer(Ref, Next, Limit, From, State = #state{pins = Pins}) ->
+read_page_for_copy(Ref, Next, Limit, From, State = #state{pins = Pins}) ->
     case Pins of
         #{Ref := {Version, Timer}} ->
             _ = erlang:cancel_timer(Timer),
@@ -1215,26 +1089,26 @@ read_page_for_peer(Ref, Next, Limit, From, State = #state{pins = Pins}) ->
             {reply, {error, expired}, State}
     end.
 
-%% A StorageServer that copies from this one reads the log from the
-%% version of its copy, so the stored version is at or below that version.
-stored_version(#state{copy = Copy}) when is_map(Copy) ->
+stored_version(#state{copy = Copy, epoch = Epoch}) when Copy =/= undefined; Epoch =:= undefined ->
     {error, not_ready};
-stored_version(#state{generation = undefined}) ->
-    {error, not_ready};
-stored_version(#state{version = Version, kcv = KCV, pins = Pins, generation = Generation}) ->
-    Stored = lowest_with_pins(min(Version, KCV), Pins),
-    {ok, #{generation => Generation, stored => Stored, version => Version}}.
+stored_version(#state{version = Version, kcv = KCV}) ->
+    {ok, #{stored => min(Version, KCV), version => Version}}.
 
 info_of(State = #state{engine = Engine}) ->
     #{
         version => State#state.version,
         oldest => State#state.oldest,
-        epoch => epoch_of(State#state.system),
+        epoch => State#state.epoch,
+        kcv => State#state.kcv,
+        joined => State#state.joined,
+        member => redwall_storage_log:is_member(State),
+        records => ets:info(State#state.log, size),
+        floor => State#state.floor,
         rollbacks => State#state.rollbacks,
         copies => State#state.copies,
         copying => State#state.copy =/= undefined,
         resets => State#state.resets,
-        popped => State#state.popped,
+        behind_log => State#state.behind_log,
         watches => redwall_storage_watches:count(State),
         watches_fired => State#state.watches_fired,
         watches_timed_out => State#state.watches_timed_out,
@@ -1243,222 +1117,130 @@ info_of(State = #state{engine = Engine}) ->
         durability => Engine:durability()
     }.
 
-epoch_of(#{epoch := Epoch}) ->
-    Epoch;
-epoch_of(undefined) ->
-    undefined.
-
 %% @private
 handle_cast({copy_done, Ref}, State) ->
-    {noreply, advance_oldest(unpin(Ref, State))};
+    {noreply, redwall_storage_log:trim(advance_oldest(unpin(Ref, State)))};
 handle_cast({watch, From = {watch_request, _Pid, _Tag}, Key, Value, Version}, State) ->
     {noreply, redwall_storage_watches:add(Key, Value, Version, From, State)};
 handle_cast(_Message, State) ->
     {noreply, State}.
 
 %% @private
-%% The StorageServer reads no log during a copy. `poll' then only starts
-%% its timer again.
-handle_info(copy, State = #state{copy = probe}) ->
-    {noreply, State, {continue, copy}};
-handle_info(
-    {'DOWN', Monitor, process, _Pid, Reason},
-    State = #state{copy = {probing, Probing, Probe}}
-) when Monitor =:= Probing ->
-    {noreply, State, {continue, {probed, probe_answer(Reason), Probe}}};
-handle_info(poll, State = #state{poll_ms = PollMs, copy = Copy}) when Copy =/= undefined ->
-    _ = erlang:send_after(PollMs, self(), poll),
-    {noreply, State};
-handle_info(copy, State) ->
-    {noreply, State};
+handle_info({copy_page, Ref}, State = #state{copy = #{ref := Ref}}) ->
+    {noreply, read_copy_page(State)};
+handle_info({'DOWN', Reader, process, _Pid, Reason}, State = #state{reader = Reader}) ->
+    {noreply, cstate_read(Reason, State#state{reader = undefined})};
 handle_info({unpin, Ref}, State) ->
-    {noreply, advance_oldest(unpin(Ref, State))};
+    {noreply, redwall_storage_log:trim(advance_oldest(unpin(Ref, State)))};
 handle_info({watch_timeout, Key, Ref}, State) ->
     {noreply, redwall_storage_watches:time_out(Key, Ref, State)};
 handle_info(poll, State) ->
-    poll(State);
+    {noreply, poll(State)};
 handle_info(refresh, State) ->
-    refresh_early(State);
-handle_info(Message, State) ->
-    log_answer(Message, State).
-
-probe_answer({probe, Answer}) ->
-    Answer;
-probe_answer(_Failed) ->
-    none.
-
-poll(State0 = #state{poll_ms = PollMs, ticks = Ticks}) ->
-    State = refresh_at_poll(State0),
-    _ = erlang:send_after(PollMs, self(), poll),
-    tail_at_poll(State#state{ticks = Ticks + 1}).
-
-%% The StorageServer also reads the coordinated state at every tenth
-%% interval. A LogServer of an ended epoch that does not run, or that is
-%% cut off, does not answer that it is stopped. Without this read, the
-%% StorageServer would wait for that epoch without an end.
-refresh_at_poll(State = #state{ticks = Ticks}) ->
-    case waits_for_epoch(State) orelse (Ticks + 1) rem ?RESEND_TICKS =:= 0 of
-        true ->
-            refresh(State);
-        false ->
-            State
-    end.
-
-%% At every tenth interval, the StorageServer registers with the worker
-%% again: the worker of the node can have started after this StorageServer.
-%%
-%% A stalled StorageServer asks its peers for a copy. Its epoch has ended,
-%% and it has applied no record in 10 intervals, or in 1 interval if no
-%% LogServer of the epoch can send a record. The records that it needs can
-%% be on no LogServer.
-%%
-%% At every tenth interval, a stalled StorageServer also sends every request
-%% again. No peer can have a later copy, and a LogServer that was cut off can
-%% then answer. A copy removes the answers to these requests.
-tail_at_poll(State = #state{ticks = Ticks, version = Version}) when
-    Ticks rem ?RESEND_TICKS =:= 0
-->
     ok = register_with_worker(State),
-    case is_stalled(State) of
-        true ->
-            {noreply, (tail_all(State))#state{copy = reprobe}, {continue, copy}};
-        false ->
-            {noreply, schedule_refresh((tail_all(State))#state{checked = Version})}
-    end;
-tail_at_poll(State = #state{version = Version, polled = Polled}) ->
-    Polling = State#state{polled = Version},
-    case Version =:= Polled andalso reads_ended_epoch(State) andalso has_no_log(State) of
-        true ->
-            {noreply, Polling#state{copy = reprobe}, {continue, copy}};
-        false ->
-            {noreply, schedule_refresh(tail_new(Polling))}
-    end.
-
-%% Whether the StorageServer has the version of the last tenth interval,
-%% and reads an epoch that has ended.
-is_stalled(State = #state{version = Version, checked = Checked}) ->
-    Version =:= Checked andalso reads_ended_epoch(State).
-
-%% Whether the StorageServer has peers, and reads an epoch that has ended.
-reads_ended_epoch(#state{peers = Peers, system = System}) ->
-    Peers =/= [] andalso is_map(System) andalso is_map_key(end_version, System).
-
-%% Whether no LogServer of the epoch can send a record: each of them does
-%% not run, has failed to answer the last request, or has sent its last
-%% record.
-has_no_log(#state{system = #{logs := Logs}, stopped = Stopped, failed = Failed}) ->
-    lists:all(fun(Log) -> redwall_log:ref(Log) =:= undefined end, (Logs -- Stopped) -- Failed).
-
-%% Sends a request to every LogServer of the epoch that runs and has
-%% received no request.
-tail_new(State = #state{system = undefined}) ->
-    State;
-tail_new(State = #state{system = #{logs := Logs}, stopped = Stopped, sent = Sent}) ->
-    lists:foldl(fun tail/2, State, (Logs -- Stopped) -- maps:keys(Sent)).
-
-refresh_early(State0 = #state{poll_ms = PollMs, refresh_ms = RefreshMs}) ->
-    State = refresh(State0#state{refresh_timer = undefined}),
-    case waits_for_epoch(State) of
-        true ->
-            {noreply, schedule_refresh(State#state{refresh_ms = min(PollMs, RefreshMs * 2)})};
-        false ->
-            {noreply, State#state{refresh_ms = ?REFRESH_MS}}
-    end.
-
-%% An error for a request to a LogServer of the epoch: the LogServer does
-%% not run, or the connection to its node has ended. The epoch can have
-%% ended, so the StorageServer reads the coordinated state.
-log_answer(Message, State = #state{requests = Requests}) ->
+    {noreply, start_reader(State#state{refresh_timer = undefined})};
+handle_info(tail, State) ->
+    {noreply, tail(State)};
+handle_info(Message, State = #state{requests = Requests}) ->
     case gen_server:check_response(Message, Requests, true) of
-        {{reply, {ok, Records, Stopped, KCV}}, Label, Rest} ->
-            State1 = State#state{requests = Rest, kcv = max(KCV, State#state.kcv)},
-            {noreply, schedule_refresh(advance_oldest(received(Label, Records, Stopped, State1)))};
-        {{reply, {popped, Popped}}, Label, Rest} ->
-            popped(Label, Popped, State#state{requests = Rest});
-        {{error, _Reason}, Label = {Epoch, _Log, _Number}, Rest} when
-            Epoch =:= map_get(epoch, State#state.system)
-        ->
-            Failed = request_failed(Label, State#state{requests = Rest}),
-            {noreply, schedule_refresh(refresh(Failed))};
-        {_ErrorOrOtherReply, _Label, Rest} ->
+        {Answer, Number, Rest} when Number =:= State#state.asked ->
+            {noreply, tail_answered(Answer, State#state{requests = Rest, asked = undefined})};
+        {_AnswerToEarlierRequest, _Number, Rest} ->
             {noreply, State#state{requests = Rest}};
         _NoRequestOrNoReply ->
             {noreply, State}
     end.
 
-%% Records that the last request to a LogServer has failed. The next request
-%% to the LogServer removes it from the list (`tail/2').
-request_failed(Label = {_Epoch, Log, _Number}, State = #state{failed = Failed}) ->
-    case is_last_request(Label, State) of
-        true -> State#state{failed = lists:usort([Log | Failed])};
-        false -> State
-    end.
-
-%% The answer of the LogServer `Log' of `Epoch' to the request `Number'.
-received(
-    Label = {Epoch, Log, _Number},
-    Records,
-    Stopped,
-    State = #state{system = #{epoch := Current}}
-) when Epoch =:= Current ->
-    follow_after_answer(Label, Stopped, apply_records(buffer_records(Log, Records, State)));
-received(_OtherEpoch, _Records, _Stopped, State) ->
-    State.
-
-buffer_records(Log, Records, State = #state{version = Version, cursors = Cursors}) ->
-    End = maps:get(end_version, State#state.system, infinity),
-    Cursor = highest_lsn(Records, maps:get(Log, Cursors, Version)),
-    State#state{
-        buffer = add_records(Records, Version, End, State#state.buffer),
-        cursors = Cursors#{Log => Cursor}
-    }.
-
-highest_lsn([], Highest) ->
-    Highest;
-highest_lsn([{LSN, _Previous, _Body} | Rest], Highest) ->
-    highest_lsn(Rest, max(LSN, Highest)).
-
-add_records([], _Version, _End, Buffer) ->
-    Buffer;
-add_records([{LSN, Previous, Body} | Rest], Version, End, Buffer) when
-    LSN > Version, End =:= infinity orelse LSN =< End
-->
-    add_records(Rest, Version, End, add_record(LSN, Previous, Body, Buffer));
-add_records([_Record | Rest], Version, End, Buffer) ->
-    add_records(Rest, Version, End, Buffer).
-
-%% Several LogServers send one record. The buffer keeps the first copy.
-add_record(LSN, Previous, Body, Buffer) ->
-    case gb_trees:lookup(LSN, Buffer) of
-        none ->
-            gb_trees:insert(LSN, {Previous, Body}, Buffer);
-        {value, _} ->
-            Buffer
-    end.
-
-%% Applies the records of the buffer in the order of the chain.
-apply_records(State = #state{buffer = Buffer}) ->
-    case gb_trees:is_empty(Buffer) of
+%% The StorageServer registers with the worker at every interval and at every
+%% early read of the coordinated state, because the worker can have started
+%% after the StorageServer. The leader recruits only StorageServers that have
+%% registered.
+%%
+%% At every tenth interval, the StorageServer reads the coordinated state: a
+%% member that is cut off receives no lock. A follower sends its request again
+%% to another member.
+poll(State0 = #state{poll_ms = PollMs, ticks = Ticks}) ->
+    _ = erlang:send_after(PollMs, self(), poll),
+    ok = register_with_worker(State0),
+    State = schedule_refresh(State0#state{ticks = Ticks + 1}),
+    case (Ticks + 1) rem ?RESEND_TICKS =:= 0 of
         true ->
-            answer_waiting(State);
+            Resent = State#state{asked = undefined, source = State#state.source + 1},
+            start_reader(tail(Resent));
         false ->
-            apply_smallest(gb_trees:smallest(Buffer), State)
+            State
     end.
 
-%% The rows of a record are written before the version is published.
-apply_smallest({LSN, _Record}, State = #state{version = Version, buffer = Buffer}) when
-    LSN =< Version
+%% Sends a request for records to a member of the epoch, if the StorageServer
+%% is a follower and has no request in progress.
+tail(State = #state{copy = Copy, asked = Asked, system = System}) when
+    Copy =/= undefined; Asked =/= undefined; System =:= undefined
 ->
-    apply_records(State#state{buffer = gb_trees:delete(LSN, Buffer)});
-apply_smallest({LSN, {Previous, Body}}, State = #state{version = Version}) when
+    State;
+tail(State = #state{system = #{epoch := Epoch}, joined = Epoch}) ->
+    State;
+tail(State = #state{system = #{epoch := Epoch, members := Members}, source = Source}) ->
+    #state{requests = Requests, request_number = Last, version = Version, caught_up = Wait} = State,
+    Member = member_at(Source, Members),
+    Number = Last + 1,
+    Sent = gen_server:send_request(Member, {tail, Epoch, Version, Wait}, Number, Requests),
+    State#state{requests = Sent, request_number = Number, asked = Number}.
+
+member_at(Source, Members) ->
+    lists:nth(Source rem length(Members) + 1, Members).
+
+%% The answer of a member to the last request. An answer without a record does
+%% not change the Known Committed Version.
+tail_answered({reply, {ok, [], IsLast, _KCV}}, State) ->
+    tail(caught_up(IsLast, State));
+tail_answered({reply, {ok, Records, IsLast, KCV}}, State = #state{kcv = Known}) ->
+    Followed = follow_records(Records, State#state{kcv = max(KCV, Known)}),
+    tail(caught_up(IsLast, applied(Followed)));
+tail_answered({reply, {removed, _Floor}}, State) ->
+    #state{system = #{members := Members}, source = Source, behind_log = Count} = State,
+    start_copy(member_at(Source, Members), State#state{behind_log = Count + 1});
+tail_answered({reply, {error, stopped}}, State = #state{system = #{epoch := Epoch}}) ->
+    schedule_refresh(State#state{ended = Epoch, system = undefined});
+%% The member does not run, or the connection to its node has ended. The
+%% epoch can have ended, or the follower can use another member.
+tail_answered({error, _Reason}, State) ->
+    tail_later(State).
+
+%% Applies the records of a member. The records follow the version of the
+%% StorageServer. A record that does not follow it is a defect or the result
+%% of a planted defect, and the StorageServer does not apply it.
+follow_records([{LSN, Previous, Body} | Rest], State = #state{version = Version}) when
     Previous =:= Version
 ->
-    ok = write_and_publish(without_clears(Body, State), LSN, State),
-    Applied = State#state{version = LSN, buffer = gb_trees:delete(LSN, State#state.buffer)},
-    apply_records(redwall_storage_watches:answer_changed(Body, Applied));
-apply_smallest(_PreviousRecordNotReceived, State) ->
-    answer_waiting(State).
+    Added = redwall_storage_log:add(LSN, Previous, Body, State),
+    follow_records(Rest, apply_record(LSN, Body, Added));
+follow_records(_NoRecordOrNotNext, State) ->
+    State.
 
+%% The worker tells the ClusterController that the StorageServer has caught
+%% up. The ClusterController can then widen the epoch.
+caught_up(true, State = #state{caught_up = false}) ->
+    CaughtUp = State#state{caught_up = true},
+    ok = register_with_worker(CaughtUp),
+    CaughtUp;
+caught_up(_IsLast, State) ->
+    State.
+
+%% @private
+%% Applies one record to the store.
+apply_record(LSN, Body, State) ->
+    ok = write_and_publish(without_clears(Body, State), LSN, State),
+    redwall_storage_watches:answer_changed(Body, State#state{version = LSN}).
+
+%% @private
+%% The work after a change of the version: the answers to the reads and to
+%% the followers that wait, and the removal of old versions and records.
+applied(State) ->
+    redwall_storage_log:trim(
+        advance_oldest(redwall_storage_log:answer_tails(answer_waiting(State)))
+    ).
+
+%% The rows of a record are written before the version is published.
 write_and_publish(Body, LSN, State = #state{rows_first = true, published = Published}) ->
     ok = write(Body, LSN, State),
     atomics:put(Published, ?PUBLISHED_VERSION, LSN);
@@ -1494,122 +1276,122 @@ write_entries([Entry | Rest], LSN, State = #state{engine = Engine, store = Store
 write_entries([_NoTransaction | Rest], LSN, State) ->
     write_entries(Rest, LSN, State).
 
-%% After the answer of a stopped LogServer, the StorageServer reads the
-%% coordinated state. After another answer, it sends the next request.
-follow_after_answer({_Epoch, Log, _Number}, true, State = #state{stopped = Stopped}) ->
-    refresh(State#state{stopped = lists:usort([Log | Stopped])});
-follow_after_answer(Label = {_Epoch, Log, _Number}, false, State0) ->
-    State = follow(State0),
-    case is_last_request(Label, State) of
-        true ->
-            tail(Log, State);
-        false ->
-            State
-    end.
+%% Whether the StorageServer has no log system: it has not read one yet, or
+%% its epoch has ended.
+waits_for_epoch(#state{system = System}) ->
+    System =:= undefined.
 
-%% The answer `{popped, Popped}' of the LogServer `Log' of `Epoch' to the
-%% request `Number': the LogServer has discarded the records at or below
-%% `Popped'. See "Pop" in the module documentation.
-popped(Label = {Epoch, _Log, _Number}, Popped, State = #state{system = #{epoch := Current}}) when
-    Epoch =:= Current
-->
-    popped_in_epoch(Label, Popped, State);
-popped(_OtherEpoch, _Popped, State) ->
-    {noreply, State}.
-
-%% With `Popped' at or below its version, the StorageServer has the
-%% discarded records. The next request is from its version.
-%%
-%% Otherwise the LogServer does not have the records that the
-%% StorageServer needs. A peer with a copy above the version has them. A
-%% StorageServer without a peer does not continue.
-popped_in_epoch(Label = {_Epoch, Log, _Number}, Popped, State = #state{version = Version}) when
-    Popped =< Version
-->
-    case is_last_request(Label, State) of
-        true ->
-            {noreply, tail(Log, State)};
-        false ->
-            {noreply, State}
-    end;
-popped_in_epoch(_Label, _Popped, State = #state{copy = undefined, peers = [], popped = Count}) ->
-    {noreply, State#state{popped = Count + 1}};
-popped_in_epoch(_Label, _Popped, State = #state{copy = undefined, popped = Count}) ->
-    {noreply, State#state{copy = reprobe, popped = Count + 1}, {continue, copy}};
-popped_in_epoch(_Label, _Popped, State) ->
-    {noreply, State}.
-
-%% Whether the StorageServer still reads the epoch of the request, and the
-%% request is the last request to its LogServer.
-is_last_request({Epoch, Log, Number}, #state{system = #{epoch := Current}, sent = Sent}) ->
-    Epoch =:= Current andalso maps:find(Log, Sent) =:= {ok, Number};
-is_last_request(_Label, _StateWithoutSystem) ->
-    false.
-
-%% Whether the StorageServer has no log system to read: it has none yet,
-%% or a LogServer of its epoch is stopped and the next epoch is not known.
-waits_for_epoch(#state{system = System, stopped = Stopped}) ->
-    System =:= undefined orelse Stopped =/= [].
-
+%% @private
 %% Starts the timer of an early read of the coordinated state, if the
 %% StorageServer waits for an epoch. The first epoch and the epoch after a
-%% recovery are in the coordinated state some milliseconds after the
-%% start of the recovery. With a read only at the interval `poll_ms', a
-%% read of a client waits for up to `poll_ms' in that time. The early
-%% read is after 10 ms, and the time doubles up to `poll_ms'.
-schedule_refresh(State = #state{refresh_timer = undefined}) ->
+%% recovery are in the coordinated state some milliseconds after the start of
+%% the recovery. The early read is after 10 ms, and the time doubles up to
+%% `poll_ms'.
+schedule_refresh(State = #state{refresh_timer = undefined, reader = undefined}) ->
     #state{poll_ms = PollMs, refresh_ms = RefreshMs} = State,
     case waits_for_epoch(State) of
         true ->
             Timer = erlang:send_after(min(RefreshMs, PollMs), self(), refresh),
-            State#state{refresh_timer = Timer};
+            State#state{refresh_timer = Timer, refresh_ms = min(PollMs, RefreshMs * 2)};
         false ->
             State#state{refresh_ms = ?REFRESH_MS}
     end;
 schedule_refresh(State) ->
     State.
 
-%% Reads the log systems from the coordinated state, and updates the log
-%% system that the StorageServer reads.
-refresh(State = #state{coordinators = Coordinators, cstate_timeout_ms = Timeout}) ->
-    try redwall_cstate:read(Coordinators, Timeout) of
-        {ok, CState = #{current := _, old := _}} ->
-            follow_cstate(CState, State);
-        _Error ->
-            State
-    catch
-        exit:_ ->
-            State
-    end.
-
-follow_cstate(CState = #{current := Current, old := Old}, State0) ->
-    State = follow_generation(CState, State0),
-    case Current of
-        undefined ->
-            State;
-        _ ->
-            follow(State#state{systems = sort_by_epoch([Current | Old])})
-    end.
-
-%% Compares the generation of the coordinated state with the generation
-%% of the StorageServer. After a reset of the database the generation is
-%% higher, and the StorageServer removes its data: the log systems of its
-%% data are not in the coordinated state, and the versions start again.
-%% See "Reset" in `redwall_recovery'. A StorageServer that copies from a
-%% peer ends the copy first.
-follow_generation(#{generation := Generation}, State = #state{generation = undefined}) ->
-    State#state{generation = Generation};
-follow_generation(
-    #{generation := Generation},
-    State = #state{generation = Known, copy = undefined}
-) when Generation =/= Known ->
-    remove_data_after_reset(Generation, State);
-follow_generation(_CState, State) ->
+%% Starts a process that reads the coordinated state, if no read is in
+%% progress.
+start_reader(State = #state{reader = undefined, coordinators = Coordinators}) ->
+    Timeout = State#state.cstate_timeout_ms,
+    {_Pid, Reader} = spawn_monitor(fun() ->
+        exit({cstate, redwall_cstate:read(Coordinators, Timeout)})
+    end),
+    State#state{reader = Reader};
+start_reader(State) ->
     State.
 
+cstate_read({cstate, {ok, CState = #{current := _, old := _}}}, State) ->
+    schedule_refresh(tail(follow_cstate(CState, State)));
+cstate_read(_NoAnswer, State) ->
+    schedule_refresh(State).
+
+%% Compares the generation of the coordinated state with the generation of
+%% the StorageServer. After a reset of the database the generation is higher,
+%% and the StorageServer removes its data: the versions start again. See
+%% "Reset" in `redwall_recovery'. A lower generation is from a read that
+%% started before the StorageServer joined an epoch.
+follow_cstate(CState = #{generation := Generation}, State = #state{generation = undefined}) ->
+    follow_current(CState, State#state{generation = Generation});
+follow_cstate(CState = #{generation := Generation}, State = #state{generation = Known}) when
+    Generation > Known
+->
+    follow_current(CState, remove_data(Generation, State));
+follow_cstate(CState = #{generation := Generation}, State = #state{generation = Known}) when
+    Generation =:= Known
+->
+    follow_current(CState, State);
+follow_cstate(_EarlierCState, State) ->
+    State.
+
+%% The StorageServer enters the current epoch of the coordinated state. The
+%% epoch is not the next one if a Sequencer has locked the StorageServer for a
+%% later epoch, or if a member has answered that the epoch has ended. A
+%% StorageServer that copies enters the epoch after the copy.
+follow_current(_CState, State = #state{copy = Copy}) when Copy =/= undefined ->
+    State;
+follow_current(#{current := undefined}, State) ->
+    State;
+%% An earlier version of redwall wrote the log system. Its epoch has no member.
+follow_current(#{current := Current}, State) when not is_map_key(members, Current) ->
+    State;
+follow_current(#{current := #{epoch := Epoch}}, State = #state{promised = Promised, ended = Ended}) when
+    Epoch < Promised; Epoch =< Ended
+->
+    State;
+follow_current(#{current := System = #{epoch := Epoch}, old := Old}, State = #state{epoch = Known}) ->
+    Entered =
+        case Known of
+            Epoch -> State;
+            undefined -> State#state{epoch = Epoch};
+            _Earlier -> enter_later_epoch(Epoch, end_version(Known, Old), State)
+        end,
+    without_membership(Entered#state{system = System, promised = Epoch}).
+
+%% The recovery does not use a StorageServer whose answer to the join arrived
+%% late. The StorageServer has then joined an epoch and is not one of its
+%% members, so it is a follower.
+without_membership(State = #state{joined = Epoch, system = #{epoch := Epoch, members := Members}}) ->
+    case lists:member(self(), Members) of
+        true -> State;
+        false -> State#state{joined = undefined}
+    end;
+without_membership(State) ->
+    State.
+
+end_version(Epoch, Old) ->
+    [End] = [Version || #{epoch := Ended, end_version := Version} <- Old, Ended =:= Epoch],
+    End.
+
+enter_later_epoch(Epoch, End, State = #state{version = Version}) when Version > End ->
+    enter_later_epoch(Epoch, End, rollback(End, State));
+enter_later_epoch(Epoch, _End, State) ->
+    Stopped = redwall_storage_log:stop_callers(State),
+    Stopped#state{epoch = Epoch, asked = undefined, caught_up = false}.
+
+%% @private
+%% A push of the epoch that the StorageServer has joined shows that the
+%% coordinated state has the epoch.
+enter_epoch(State = #state{epoch = Epoch, joined = Joined}) when Epoch =:= Joined ->
+    State;
+enter_epoch(State = #state{joined = Joined}) ->
+    State#state{epoch = Joined}.
+
+%% @private
+%% Removes the data of an earlier generation.
+%%
 %% A direct read with a read version of the time before the reset finds a
 %% version of 0, and a read in progress finds another number of resets.
-remove_data_after_reset(Generation, State = #state{published = Published}) ->
+remove_data(Generation, State = #state{published = Published}) ->
     logger:warning(
         "redwall: the StorageServer ~p removes its data at the version ~b, "
         "after the reset ~b of the database.",
@@ -1620,131 +1402,33 @@ remove_data_after_reset(Generation, State = #state{published = Published}) ->
     ok = (State#state.engine):clear(State#state.store),
     ok = atomics:put(Published, ?PUBLISHED_OLDEST, 0),
     ok = answer_too_old(State#state.waiting),
-    Emptied = without_log_system(redwall_storage_watches:cancel_all(State)),
-    Emptied#state{
+    Cancelled = redwall_storage_watches:cancel_all(redwall_storage_log:stop_callers(State)),
+    (redwall_storage_log:remove_all(0, Cancelled))#state{
         generation = Generation,
         resets = State#state.resets + 1,
         version = 0,
         oldest = 0,
         kcv = 0,
-        checked = -1,
-        polled = -1,
-        systems = [],
+        epoch = undefined,
+        system = undefined,
+        copy = undefined,
+        asked = undefined,
+        caught_up = false,
         waiting = []
     }.
 
-sort_by_epoch(Systems) ->
-    lists:sort(fun(#{epoch := EpochA}, #{epoch := EpochB}) -> EpochA =< EpochB end, Systems).
-
-%% Updates the log system that the StorageServer reads from the known log
-%% systems and the version.
-%%
-%% A StorageServer without a log system starts with the epoch of its
-%% version: the first epoch without an end version, or with an end version
-%% at or above the version. A StorageServer without data starts with the
-%% first epoch. A StorageServer with a copy starts with the epoch of the
-%% version of the copy.
-follow(State = #state{systems = []}) ->
-    State;
-follow(State = #state{system = undefined, systems = Systems, version = Version}) ->
-    [First | _] = [System || System <- Systems, ends_at_or_above(System, Version)],
-    follow(start_epoch(First, State));
-follow(State = #state{system = #{epoch := Epoch}, systems = Systems}) ->
-    case [System || System = #{epoch := Other} <- Systems, Other =:= Epoch] of
-        [Ended = #{end_version := End}] ->
-            follow_ended_epoch(Ended, End, State);
-        _CurrentEpoch ->
-            State
-    end.
-
-ends_at_or_above(#{end_version := End}, Version) ->
-    Version =< End;
-ends_at_or_above(_SystemWithoutEnd, _Version) ->
-    true.
-
-%% The StorageServer has learned that the epoch that it reads has ended
-%% with the end version `End'. See "Epochs" in the module documentation.
-%% The coordinated state has the next epoch, because the epoch has an end
-%% version. `Start' is the previous epoch's end version of the next epoch.
-%% With the planted defect `follow_at_pev => false', `Start' is `End'.
-follow_ended_epoch(Ended, End, State = #state{version = Version}) when Version > End ->
-    follow(rollback(End, State#state{system = Ended}));
-follow_ended_epoch(Ended = #{epoch := Epoch}, End, State = #state{version = Version}) ->
-    [Next | _] = [System || System = #{epoch := Later} <- State#state.systems, Later > Epoch],
-    case follow_from(Next, End, State) of
-        Start when Version >= Start ->
-            follow(start_epoch(Next, State#state{kcv = kcv_at_epoch_end(Version, State)}));
-        _AboveVersion ->
-            read_ended_epoch(Ended, End, State)
-    end.
-
-follow_from(Next, End, #state{follow_at_pev = true}) ->
-    maps:get(previous_epoch_end_version, Next, End);
-follow_from(_Next, End, #state{follow_at_pev = false}) ->
-    End.
-
-read_ended_epoch(Ended, End, State = #state{buffer = Buffer}) ->
-    UpToEnd = [Record || Record = {LSN, _} <- gb_trees:to_list(Buffer), LSN =< End],
-    State#state{system = Ended, buffer = gb_trees:from_orddict(UpToEnd)}.
-
-%% No recovery discards a record at or below the end version of an ended
-%% epoch, so the version of the StorageServer is committed. See "Known
-%% Committed Version" in the module documentation. With the planted defect
-%% `committed_at_epoch_end => false', the Known Committed Version does not
-%% change.
-kcv_at_epoch_end(Version, #state{committed_at_epoch_end = true, kcv = KCV}) ->
-    max(KCV, Version);
-kcv_at_epoch_end(_Version, #state{committed_at_epoch_end = false, kcv = KCV}) ->
-    KCV.
-
-%% Starts to read the log system `System'.
-start_epoch(System, State) ->
-    tail_all(State#state{
-        system = System,
-        buffer = gb_trees:empty(),
-        sent = #{},
-        cursors = #{},
-        stopped = [],
-        failed = []
-    }).
-
+%% @private
 %% Removes every write above `End'. A removed write can be the reason that
 %% the value of a watch did not differ, so the StorageServer reads the key
 %% of every watch again. With the planted defect `rollback => false', the
 %% StorageServer keeps the writes.
 rollback(End, State = #state{rollback = false}) ->
-    State#state{version = End, buffer = gb_trees:empty()};
+    redwall_storage_log:remove_above(End, State#state{version = End});
 rollback(End, State = #state{engine = Engine, store = Store, rollbacks = Rollbacks}) ->
     ok = atomics:put(State#state.published, ?PUBLISHED_VERSION, End),
     ok = Engine:rollback(Store, End),
-    redwall_storage_watches:recheck_all(State#state{
-        version = End, buffer = gb_trees:empty(), rollbacks = Rollbacks + 1
-    }).
-
-%% Sends a request to every LogServer of the epoch that runs and has not
-%% answered that it is stopped.
-tail_all(State = #state{system = undefined}) ->
-    State;
-tail_all(State = #state{system = #{logs := Logs}, stopped = Stopped}) ->
-    lists:foldl(fun tail/2, State, Logs -- Stopped).
-
-%% The request is from the version at the least. The LogServer can have
-%% discarded the records below the version.
-tail(Log, State = #state{system = #{epoch := Epoch}, version = Version}) ->
-    case redwall_log:ref(Log) of
-        undefined ->
-            State;
-        Pid ->
-            #state{requests = Requests, sent = Sent, cursors = Cursors} = State,
-            Number = maps:get(Log, Sent, 0) + 1,
-            After = max(maps:get(Log, Cursors, Version), Version),
-            Label = {Epoch, Log, Number},
-            State#state{
-                requests = gen_server:send_request(Pid, {tail, After}, Label, Requests),
-                sent = Sent#{Log => Number},
-                failed = lists:delete(Log, State#state.failed)
-            }
-    end.
+    Kept = redwall_storage_log:remove_above(End, State),
+    redwall_storage_watches:recheck_all(Kept#state{version = End, rollbacks = Rollbacks + 1}).
 
 %% Raises the oldest version, and removes the versions that no read at or
 %% above the oldest version returns. The oldest version stays at or below
@@ -1777,6 +1461,7 @@ publish_oldest(Oldest, #state{check_window = true, published = Published}) ->
 publish_oldest(_Oldest, #state{check_window = false}) ->
     ok.
 
+%% @private
 %% The lowest one of `Version' and of the versions of the copies that
 %% other StorageServers read from this one.
 lowest_with_pins(Version, Pins) ->
@@ -1800,14 +1485,14 @@ answer_waiting(State = #state{version = Applied, waiting = Waiting}) ->
     lists:foreach(fun({From, Query, Version}) -> answer(From, Query, Version, State) end, Ready),
     redwall_storage_watches:answer_ready(State#state{waiting = Later}).
 
-%% Answers a read at a version that the StorageServer has applied. A
-%% select can read many rows, so a temporary process performs the select
-%% as a direct read, and the StorageServer applies records in that time.
-answer(From, Query = {select, _Begin, _End, _MatchSpec, _Limit}, Version, State) ->
-    answer_from_process(From, Query, Version, State);
-answer(From, Query, Version, #state{engine = Engine, store = Store}) ->
+%% Answers a read at a version that the StorageServer has applied. A read of
+%% several keys can take a long time, so a temporary process performs it as a
+%% direct read. The StorageServer accepts records in that time.
+answer(From, Query = {key, _Key}, Version, #state{engine = Engine, store = Store}) ->
     gen_server:reply(From, Engine:read(Store, Query, Version)),
-    ok.
+    ok;
+answer(From, Query, Version, State) ->
+    answer_from_process(From, Query, Version, State).
 
 answer_from_process(From, Query, Version, State) ->
     Handle = handle_of(State),
@@ -1844,28 +1529,12 @@ handle_of(#state{engine = Engine, view = View, published = Published, wait = Wai
         features => Engine:features()
     }.
 
-%% The state without the log system that the StorageServer reads, and
-%% without the records and the requests of that log system.
-without_log_system(State) ->
-    State#state{
-        system = undefined,
-        buffer = gb_trees:empty(),
-        requests = gen_server:reqids_new(),
-        sent = #{},
-        cursors = #{},
-        stopped = [],
-        failed = []
-    }.
-
-%% Starts the timer of `poll', if it does not run.
-start_polling(State = #state{polling = false}) ->
-    self() ! poll,
-    State#state{polling = true};
-start_polling(State) ->
-    State.
-
 register_with_worker(#state{worker = undefined}) ->
     ok;
-register_with_worker(#state{worker = Worker}) ->
-    _ = redwall_worker:register_storage(Worker, self()),
-    ok.
+register_with_worker(State = #state{worker = Worker}) ->
+    CaughtUp =
+        case State of
+            #state{caught_up = true, epoch = Epoch} -> Epoch;
+            #state{caught_up = false} -> undefined
+        end,
+    redwall_worker:register_storage(Worker, self(), CaughtUp).

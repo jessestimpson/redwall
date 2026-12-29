@@ -25,7 +25,7 @@
 (*     version that is Gap above the last version.                         *)
 (*                                                                         *)
 (* The model does not contain:                                             *)
-(*   - LogServers, the recovery and the StorageServer. Recovery.tla models *)
+(*   - the recovery and the StorageServers. Recovery.tla models            *)
 (*     them. This model assumes that a recovery keeps every record.        *)
 (*   - the bounds of a key range. A read range and a write range of        *)
 (*     redwall are sets of keys in this model. The model does not have    *)

@@ -36,7 +36,7 @@ postgres_test_() ->
     end}.
 
 logs(Epoch) ->
-    #{epoch => Epoch, logs => [{log, Epoch, N} || N <- [1, 2, 3]]}.
+    #{epoch => Epoch, members => [{member, Epoch, N} || N <- [1, 2, 3]]}.
 
 %% ---------------------------------------------------------------------------
 %% The backend
@@ -406,7 +406,7 @@ one_node(Pg) ->
     end.
 
 %% The only Erlang node stops, and a node with another name starts the
-%% cluster. The new node cannot know that the LogServers of the old node
+%% cluster. The new node cannot know that the members of the old node
 %% are lost, so the cluster has no new epoch. After the stop of the
 %% cluster and the removal of its row, the cluster starts as a new one.
 new_node_name(Pg) ->

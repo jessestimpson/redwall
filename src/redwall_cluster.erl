@@ -2,7 +2,7 @@
 %%
 %% A node can run the processes of several clusters. Each cluster has its
 %% own coordinated state, coordinators, ClusterController, epochs,
-%% LogServers and StorageServers, and its own storage engine. Two clusters
+%% epochs and StorageServers, and its own storage engine. Two clusters
 %% share no process and no data.
 %%
 %% `redwall:start_cluster/2' starts the processes of a cluster on this

@@ -176,7 +176,7 @@
 %% is not in the paper.
 %%
 %% A Resolver records the writes of a transaction that it admits. If the
-%% Proxy then fails before the LogServers store the transaction, a later
+%% Proxy then fails before the members store the transaction, a later
 %% transaction can get a conflict with a transaction that did not commit.
 %% The paper accepts this (section 2.4.2).
 %%

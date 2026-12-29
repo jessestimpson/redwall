@@ -4,21 +4,21 @@
 
 **Data in memory.** etx uses the storage engine `ets` of redwall, and has no
 option for another storage engine. With this engine, the data of a table is in
-memory: a LogServer and a StorageServer of redwall have no disk. The data does
+memory: a StorageServer of redwall has no disk. The data does
 not survive the stop of every node of the cluster. The next two paragraphs
 hold for this engine.
 
 **Stop of every node.** After the stop of every node of a cluster, the cluster
 starts again without its tables. The coordinators keep the coordinated state
 on disk, so the nodes form the same cluster, and the recovery resets the
-database, because no LogServer of the last epoch runs.
+database, because no member of the last epoch runs.
 
-**Loss of every LogServer of an epoch.** The same reset happens when every
-LogServer of one epoch is lost while other nodes run. An epoch has a LogServer
-on each node that ran at its start, up to `logs` (default 3). An epoch that
-started with one node has its LogServers on that node only, until the
-ClusterController has started an epoch with more nodes (`widen_ms`).
-`etx:status/0` reports when a node can stop without this loss.
+**Loss of every member of an epoch.** The same reset happens when every member
+of one epoch is lost while other nodes run. An epoch has a member on each node
+that ran at its start, up to `members` (default 3). An epoch that started with
+one node has one member, until the ClusterController has started an epoch with
+more members (`widen_ms`). `etx:status/0` reports when a node can stop without
+this loss.
 
 **Restart of the nodes.** The nodes of a cluster can be restarted one after
 another without the loss of the tables only with a wait between two restarts.
@@ -29,12 +29,12 @@ another without the loss of the tables only with a wait between two restarts.
 
 **One of three nodes.** With one of three nodes, a cluster has no epoch, and a
 function waits. The tables are kept if that node runs until another node has
-started again, and if it has a LogServer of the last epoch. `etx:status/0` does not list the second node in `safe_to_stop`.
+started again, and if its StorageServer is a member of the last epoch. `etx:status/0` does not list the second node in `safe_to_stop`.
 
 **Cluster without an epoch.** A function waits without a limit of time while
 the cluster has no epoch. A cluster that cannot start an epoch, for example
-after the loss of every LogServer of the last epoch, makes a function wait
-without an end.
+after the loss of every member of the last epoch with the option
+`reset_after_log_loss => false`, makes a function wait without an end.
 
 **Read during a copy.** A read on a node whose StorageServer has not applied
 the read version, for example while the StorageServer copies after its start,
@@ -44,8 +44,7 @@ then goes to the StorageServer of another node.
 **Status.** `etx:status/0` reports the stop of nodes. It does not examine
 partitions, and its result is not the state of one moment.
 
-**Cluster of one node.** In a cluster of one node, every LogServer is on that
-node.
+**Cluster of one node.** In a cluster of one node, the epoch has one member.
 
 ## Transactions
 

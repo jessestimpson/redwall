@@ -89,12 +89,11 @@ cluster on the node ([src/etx_cluster.erl](src/etx_cluster.erl)).
 | `min_workers` | The number of nodes that an epoch needs to start | 1 with coordinators on one node, or else 2 |
 | `dir` | The directory of the coordinator of this node | A directory with the names of the cluster and of the node, below the cache directory of the user for `etx` |
 | `fresh` | Delete the data of the coordinator of this node before the start, for a cluster that starts as a new cluster | `false` |
-| `reset_after_log_loss` | Start the cluster again without its tables after the loss of the LogServers of an epoch, for example after the stop of every node. redwall writes a warning to the log at a reset, and `etx:status/0` has the number of resets in the key `generation` | The default of redwall: `true` for LogServers in memory |
-| `logs` | The number of LogServers of an epoch. Each LogServer has every record of the epoch. In a cluster of several nodes, each LogServer is on a node of its own, so an epoch has at most one LogServer for each node that runs | 3 |
-| `widen_ms` | The time in milliseconds that the ClusterController waits after a node joins, before it starts an epoch with LogServers on more nodes. Transactions wait during the start of the epoch. `infinity` turns this off | 1,000 |
+| `reset_after_log_loss` | Start the cluster again without its tables after the loss of the members of an epoch, for example after the stop of every node. redwall writes a warning to the log at a reset, and `etx:status/0` has the number of resets in the key `generation` | The default of redwall: `true`, because a StorageServer keeps its data in memory |
+| `members` | The number of members of an epoch. A member is a StorageServer that has each record before the commit is acknowledged. An epoch has at most one member for each node that runs | 3 |
+| `widen_ms` | The time in milliseconds that the ClusterController waits after a node joins, before it starts an epoch with more members. Transactions wait during the start of the epoch. `infinity` turns this off | 1,000 |
 | `automatic_idempotency` | Give each transaction an idempotency id of redwall, so that a transaction whose commit has no answer is not applied a second time | `true` |
-| `storage_copy` | A StorageServer that starts without data copies the data from the StorageServer of another node with a coordinator | `true` |
-| `storage` | Start a StorageServer on this node. Without one, the functions of `etx` on this node read from the StorageServers of the other nodes by message | `true` |
+| `storage` | Start a StorageServer on this node. Without one, the functions of `etx` on this node read from the StorageServers of the other nodes by message. The node is not a member of an epoch, and does not count for `min_workers` | `true` |
 
 ### Another system in the place of peace
 
@@ -149,14 +148,15 @@ This configuration keeps the coordinated state in PostgreSQL:
 
 ## Fault tolerance
 
-With the defaults and three nodes, each record of the log is on 3 LogServers on
-3 nodes, and each node has a copy of every object. A cluster of three nodes continues after
-the stop of one node. A function that runs at that time waits about 0.5 s for
+With the defaults and three nodes, each StorageServer is a member of the epoch,
+and each node has a copy of every object. A commit is acknowledged when every
+member has its record. A cluster of three nodes continues after the stop of one
+node. A function that runs at that time waits about 0.5 s for
 the new epoch. A node that starts again copies the data from another node.
 
-After the stop of every node, or the loss of every LogServer of one epoch, the
+After the stop of every node, or the loss of every member of one epoch, the
 cluster starts again without its tables. A cluster of three nodes whose epoch
-has 3 LogServers keeps the tables after the stop of two nodes. The functions
+has 3 members keeps the tables after the stop of two nodes. The functions
 wait until one of the two nodes has started again.
 
 `etx:status/0` returns the health of a cluster, the number of nodes that can

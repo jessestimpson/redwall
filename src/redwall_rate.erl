@@ -2,7 +2,7 @@
 %%
 %% `docs/commit-rate.md' has the design. The process of an epoch
 %% ({@link redwall_epoch}) owns the value of this module. It records each
-%% record that it sends to the LogServers (`sent/4'), and the version of
+%% record that it sends to the members (`sent/4'), and the version of
 %% each StorageServer that {@link redwall_sampler} reads (`sample/4').
 %% `rate/2' is the rate that the measurements give. The process admits
 %% transactions at that rate. See "Credit".
@@ -337,7 +337,7 @@ is_open(#rate{limit = Limit, credit = Credit}) ->
 charge(Work, Rate = #rate{credit = Credit}) ->
     Rate#rate{credit = Credit - Work}.
 
-%% @doc The process charged `Work' more than it sent to the LogServers. A
+%% @doc The process charged `Work' more than it sent to the members. A
 %% negative number is work that it sent and did not charge.
 -spec refund(integer(), rate()) -> rate().
 refund(Work, Rate = #rate{credit = Credit}) ->

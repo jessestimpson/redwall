@@ -50,6 +50,7 @@ These properties also have no check, or only example-based tests:
 ## Known problem
 
 With random loss of single messages, every commit of a cluster stopped in 18
-of 40 seeds on 2026-11-23, because redwall does not send a message to a
-LogServer again. The simulation of etx therefore loses no single message.
+of 40 seeds on 2026-11-23, because redwall did not send a message to a
+LogServer again. The present design has no LogServer, and redwall does not send
+a record to a member again. The simulation of etx therefore loses no single message.
 Erlang distribution loses messages only when a connection ends.

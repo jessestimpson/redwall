@@ -61,7 +61,7 @@ three_nodes() ->
          || Worker <- Workers
         ],
         ?assertEqual([{counter, 90}], peer:call(P2, etx, lookup, [T, counter])),
-        %% The cluster is healthy when the epoch has a LogServer on each of
+        %% The cluster is healthy when the epoch has a member on each of
         %% the 3 nodes. The first epoch can start with 2 nodes. One node can
         %% then stop, and each node is safe to stop.
         Nodes = lists:sort([Node || {_Peer, Node} <- Peers]),
@@ -70,7 +70,7 @@ three_nodes() ->
             #{
                 generation := 0,
                 problems := [],
-                logs := #{total := 3, up := 3},
+                members := #{total := 3, up := 3},
                 coordinators := #{total := 3, up := 3, majority := 2},
                 storages := #{total := 3, up := 3, current := 3},
                 workers := #{registered := 3, min := 2},
@@ -84,7 +84,7 @@ three_nodes() ->
         ),
         ?assertEqual(Nodes, lists:sort(maps:keys(maps:get(nodes, Healthy)))),
         %% One node stops. The two other nodes have a majority of the
-        %% coordinators, and each record of the log is on 3 LogServers.
+        %% coordinators, and each record of the log is on 3 members.
         %% The cluster starts a new epoch, and a function waits for it.
         ok = peer:stop(P3),
         ?assertEqual(pang, net_adm:ping(N3)),
@@ -155,7 +155,7 @@ full_restart() ->
         [ok = peer:stop(Peer) || {Peer, _Node} <- First],
         %% The nodes start again with the same names and the same
         %% directories. The coordinated state has the cluster and its last
-        %% epoch, whose LogServers do not run.
+        %% epoch, whose members do not run.
         Second = [{Q1, _}, {Q2, _}, {Q3, _}] = Start(),
         try
             T2 = peer:call(Q1, etx, open, [accounts], 60000),
