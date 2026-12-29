@@ -209,20 +209,27 @@ order(Answers) ->
     [{LSN, Index} || {ok, LSN, Index} <- Answers].
 
 %% Two transactions of one batch read and write one key. The Resolver admits
-%% the first one. The second one has a conflict with the first one.
+%% the first one. The second one has a conflict with the first one. The third
+%% one writes the key and does not read it, and has no conflict.
+%%
+%% The order of the batch is the order of the arrival. One process sends the
+%% 3 requests, so the order of the arrival is the order of the list. With one
+%% process for each request, the third transaction can arrive first, and then
+%% the other two have a conflict with it. The batch closes at the third
+%% transaction, and the batch time of 5 s does not end before that.
 conflict_in_batch(Servers) ->
-    {_Sequencer, Proxy, Logs} = epoch(Servers, #{batch_ms => 300, batch_idle => false}),
+    {_Sequencer, Proxy, Logs} = epoch(Servers, #{batch_ms => 5000, batch_idle => false, batch_max => 3}),
     {ok, 1} = redwall_epoch:read_version(Proxy),
-    Answers = commit_at_once(Proxy, [
-        #{read_version => 1, reads => [x], writes => [{x, a}]},
-        #{read_version => 1, reads => [x], writes => [{x, b}]},
-        #{read_version => 1, reads => [y], writes => [{x, c}]}
-    ]),
-    %% The order of the batch is the order of the arrival. The first
-    %% transaction with a read of `x' is admitted, at the index 0 or 1.
-    ?assertEqual(1, length([x || {error, not_committed} <- Answers])),
-    ?assertEqual(2, length([x || {ok, 2, _Index} <- Answers])),
-    ?assertMatch({ok, 2, _}, lists:nth(3, Answers)),
+    Requests = [
+        redwall_epoch:commit_request(Proxy, T)
+     || T <- [
+            #{read_version => 1, reads => [x], writes => [{x, a}]},
+            #{read_version => 1, reads => [x], writes => [{x, b}]},
+            #{read_version => 1, reads => [y], writes => [{x, c}]}
+        ]
+    ],
+    Answers = [gen_server:receive_response(R, 10000) || R <- Requests],
+    ?assertEqual([{reply, {ok, 2, 0}}, {reply, {error, not_committed}}, {reply, {ok, 2, 2}}], Answers),
     [?assertMatch(#{dv := 2}, info(L)) || L <- Logs],
     %% The record has 3 entries, and one of them has no transaction.
     Entries = lists:usort([Entry || L <- Logs, {2, Entry} <- bodies(L)]),
