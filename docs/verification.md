@@ -1045,7 +1045,7 @@ The unit tests are of two kinds, in the terms of the
 
 | Kind | Tests | Supports an entry of VERIFIED.md |
 |---|---|---|
-| Generated | `random_test`, `random_window_test`, `random_backlog_test` and `random_batch_test` in `test/redwall_resolver_tests.erl`. `select_random`, `range_options_random` and `futures_random` in `test/redwall_tests.erl`. `random_test` in `test/redwall_version_batcher_tests.erl`. | Yes: `T3`, `C1`, `C2`, `C5`, `X2` and `X4`, with the method `GEN` |
+| Generated | `random_test`, `random_window_test`, `random_backlog_test_` and `random_batch_test` in `test/redwall_resolver_tests.erl`. `select_random`, `range_options_random` and `futures_random` in `test/redwall_tests.erl`. `random_test` in `test/redwall_version_batcher_tests.erl`. | Yes: `T3`, `C1`, `C2`, `C5`, `X2` and `X4`, with the method `GEN` |
 | Generated | `removal_model_test_` in `test/redwall_storage_tests.erl`: 40 seeds of 300 random steps on the tables of a StorageServer | No. No entry names this test, and `test/mutations.sh` has no mutation for it |
 | Example-based | Every other test in `test/`, and every test in `coordinators/` | No |
 

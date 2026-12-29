@@ -33,11 +33,12 @@ run_test() {
 resolver() {
     echo "fun redwall_resolver_tests:$1/0"
 }
+backlog='{generator, fun redwall_resolver_tests:random_backlog_test_/0}'
 batcher='fun redwall_version_batcher_tests:random_test/0'
 client='{generator, fun redwall_tests:client_test_/0}'
 
 mkdir mutant
-for test in "$(resolver random_test)" "$(resolver random_window_test)" "$(resolver random_backlog_test)" "$(resolver random_batch_test)" "$batcher" "$client"; do
+for test in "$(resolver random_test)" "$(resolver random_window_test)" "$backlog" "$(resolver random_batch_test)" "$batcher" "$client"; do
     if ! run_test "$test"; then
         cat output.log
         echo "BROKEN   $test fails without a mutation"
@@ -91,7 +92,7 @@ mutate "$(resolver random_window_test)" random_window_test src/redwall_resolver.
     'max(Oldest, Version - Window + 1).'
 
 # T3. The removal of an old version of a key also removes a later version.
-mutate "$(resolver random_backlog_test)" random_backlog_test src/redwall_resolver.erl \
+mutate "$backlog" random_backlog src/redwall_resolver.erl \
     'ets:lookup_element(Keys, Key, 2, 0) =:= Version andalso' \
     'ets:lookup_element(Keys, Key, 2, 0) >= Version andalso'
 

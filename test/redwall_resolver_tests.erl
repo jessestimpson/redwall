@@ -433,8 +433,12 @@ expire_large_transaction_test() ->
 %% `random_window_test/0' while old entries wait for their removal, for 50
 %% histories with 40 transactions each. Each history starts with 5,000
 %% keys and 1,248 ranges between the keys of the model, all below the
-%% window.
-random_backlog_test() ->
+%% window. The test took 1.9 s on a computer with 10 cores, and more than
+%% the default limit of 5 s of EUnit in one run of GitHub Actions.
+random_backlog_test_() ->
+    {timeout, 60, fun random_backlog/0}.
+
+random_backlog() ->
     Keys = [1, 2, 3, 4, 5, 6],
     Window = 8,
     Old = [{K, N} || K <- Keys, N <- lists:seq(1, 833)],

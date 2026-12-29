@@ -214,7 +214,7 @@ MVCC window of 3 versions and a `MaxStep` of 2.
 |---|---|---|---|
 | `T1` | `NoConflict`. No committed transaction read a key that another committed transaction wrote between the read version and the commit version of the first one, or at that commit version and earlier in the batch. | `TLC` | 3 epochs, 15 versions and `Gap` 3. 2 epochs, 10 versions and `Gap` 2. |
 | `T2` | `BlindWritesCommit`. A transaction without read keys is never rejected. | `TLC` | The same. |
-| `T3` | The tables of `redwall_resolver`, with the written keys and the bounds of the written ranges, give the same decisions as one version for each key. | `GEN` | Random transactions over 6 keys, in `test/redwall_resolver_tests.erl`. `random_test`: 3,000 transactions without an MVCC window. `random_window_test`: 5,000 transactions with a window of 8 versions. `random_backlog_test`: 50 histories of 40 transactions, in which old entries wait for their removal. `random_batch_test`: 2,000 batches of 1 to 8 transactions with a window of 8 versions. |
+| `T3` | The tables of `redwall_resolver`, with the written keys and the bounds of the written ranges, give the same decisions as one version for each key. | `GEN` | Random transactions over 6 keys, in `test/redwall_resolver_tests.erl`. `random_test`: 3,000 transactions without an MVCC window. `random_window_test`: 5,000 transactions with a window of 8 versions. `random_backlog_test_`: 50 histories of 40 transactions, in which old entries wait for their removal. `random_batch_test`: 2,000 batches of 1 to 8 transactions with a window of 8 versions. |
 
 ### Watches: the model
 
