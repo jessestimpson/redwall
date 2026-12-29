@@ -43,6 +43,7 @@ core() ->
             {disconnects, correct(fun T:disconnects/2)},
             {controller_calm, fun(Seed) -> (controller(Seed, #{faults => false}))#{net => true} end},
             {controller_faults, fun(Seed) -> controller(Seed, #{}) end},
+            {three_workers, correct(fun T:three_workers/2)},
             {controller_partitions, correct(fun T:controller_partitions/2)},
             {pop_calm, fun(Seed) -> (controller(Seed, #{faults => false, pop => true}))#{net => true} end},
             {pop_faults, correct(fun T:pop/2)},
@@ -251,7 +252,7 @@ kind(Property) ->
 final_checks() ->
     [
         %% redwall_dst
-        leader, stale_leader, epoch, worker_db_info, watch_fires, late_commit,
+        leader, stale_leader, epoch, worker_db_info, log_copies, watch_fires, late_commit,
         commit_answered, session_final, owned_final, coordinator_change_done,
         coordinator_members, coordinator_list, coordinators_learned, b_live,
         %% etx_dst, and `final' also of redwall_registry_dst

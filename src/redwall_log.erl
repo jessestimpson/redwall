@@ -15,9 +15,11 @@
 %% <li>the previous LSN: the LSN that the Sequencer assigned before this
 %%   LSN;</li>
 %% <li>the Known Committed Version (KCV) of the Proxy;</li>
-%% <li>a body, or the atom `empty'. The k LogServers that replicate the
-%%   record receive the body. The other LogServers receive `empty'.</li>
+%% <li>the body. Every LogServer of the epoch receives the body.</li>
 %% </ul>
+%%
+%% FoundationDB sends the body to the LogServers that replicate the tags of
+%% the record, and an empty body to the others. redwall has no tags.
 %%
 %% A LogServer stores the records in the order of the LSNs. The LogServer
 %% stores a record only when the previous LSN of the record is the Durable
@@ -149,7 +151,6 @@
 
 -export([start/1, start_link/1, stop/1, ref/1]).
 -export([lost/2, alive/1, durability/0]).
--export([replicas/3]).
 -export([push/6, push/7, send_push/6, lock/2, lock/3, confirm/2]).
 -export([peek/3, peek/4, tail/2, tail/3, info/1]).
 -export([pop/2, pop/3]).
@@ -165,9 +166,8 @@
 -type epoch() :: redwall_cstate:epoch().
 -type version() :: redwall_cstate:version().
 
-%% The body of a log record, or `empty' on a LogServer that does not
-%% replicate the record.
--type body() :: {body, term()} | empty.
+%% The body of a log record. A LogServer does not interpret the body.
+-type body() :: term().
 
 %% `{LSN, PreviousLSN, Body}'.
 -type record() :: {version(), version(), body()}.
@@ -340,20 +340,6 @@ alive(Pid) ->
             false
     end.
 
-%% @doc The LogServers that receive the body of the record `LSN', out of
-%% the LogServers `Logs', with the replication degree `Replication'. The
-%% choice rotates with the LSN.
-%%
-%% FoundationDB chooses the LogServers from the tags of the record.
-%% redwall has no tags yet. This part is not in the paper.
--spec replicas([Log], pos_integer(), version()) -> [Log].
-replicas(Logs, Replication, LSN) ->
-    Count = length(Logs),
-    [
-        lists:nth((LSN + Offset) rem Count + 1, Logs)
-     || Offset <- lists:seq(0, Replication - 1)
-    ].
-
 %% @equiv push(Log, Epoch, Prev, LSN, KCV, Body, 5000)
 -spec push(gen_server:server_ref(), epoch(), version(), version(), version(), body()) ->
     {ok, version()} | {error, term()}.
@@ -415,7 +401,7 @@ peek(Log, After, UpTo) ->
     peek(Log, After, UpTo, ?TIMEOUT_MS).
 
 %% @doc Returns the stored records with `After < LSN =< UpTo', in the order
-%% of the LSNs. The result includes the records with an `empty' body.
+%% of the LSNs.
 -spec peek(gen_server:server_ref(), version(), version() | infinity, timeout()) ->
     {ok, [record()]}.
 peek(Log, After, UpTo, Timeout) ->

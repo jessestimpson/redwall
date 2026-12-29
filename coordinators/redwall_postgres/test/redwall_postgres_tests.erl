@@ -36,7 +36,7 @@ postgres_test_() ->
     end}.
 
 logs(Epoch) ->
-    #{epoch => Epoch, logs => [{log, Epoch, N} || N <- [1, 2, 3]], replication => 2}.
+    #{epoch => Epoch, logs => [{log, Epoch, N} || N <- [1, 2, 3]]}.
 
 %% ---------------------------------------------------------------------------
 %% The backend

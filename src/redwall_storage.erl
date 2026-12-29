@@ -19,8 +19,8 @@
 %% runs (`redwall_log:tail/2'). A LogServer answers when it has a record
 %% that the StorageServer has not received from it, or when a Sequencer
 %% locks it. After an answer, the StorageServer sends the next request.
-%% Each record has its body on k of the LogServers. The StorageServer
-%% applies a record when it has received the body.
+%% Every LogServer has every record. The StorageServer applies the first
+%% copy of a record that it receives.
 %%
 %% While the StorageServer has no log system, or a LogServer of its epoch
 %% is stopped, it reads the coordinated state after 10 ms, and doubles the
@@ -1411,14 +1411,11 @@ add_records([{LSN, Previous, Body} | Rest], Version, End, Buffer) when
 add_records([_Record | Rest], Version, End, Buffer) ->
     add_records(Rest, Version, End, Buffer).
 
-%% Each record has its body on k of the LogServers. The body from one
-%% LogServer replaces the record without a body from another one.
+%% Several LogServers send one record. The buffer keeps the first copy.
 add_record(LSN, Previous, Body, Buffer) ->
     case gb_trees:lookup(LSN, Buffer) of
         none ->
             gb_trees:insert(LSN, {Previous, Body}, Buffer);
-        {value, {Buffered, empty}} when Buffered =:= Previous, Body =/= empty ->
-            gb_trees:update(LSN, {Previous, Body}, Buffer);
         {value, _} ->
             Buffer
     end.
@@ -1437,13 +1434,13 @@ apply_smallest({LSN, _Record}, State = #state{version = Version, buffer = Buffer
     LSN =< Version
 ->
     apply_records(State#state{buffer = gb_trees:delete(LSN, Buffer)});
-apply_smallest({LSN, {Previous, {body, Body}}}, State = #state{version = Version}) when
+apply_smallest({LSN, {Previous, Body}}, State = #state{version = Version}) when
     Previous =:= Version
 ->
     ok = write_and_publish(without_clears(Body, State), LSN, State),
     Applied = State#state{version = LSN, buffer = gb_trees:delete(LSN, State#state.buffer)},
     apply_records(redwall_storage_watches:answer_changed(Body, Applied));
-apply_smallest(_BodyNotReceivedOrPreviousRecordNotReceived, State) ->
+apply_smallest(_PreviousRecordNotReceived, State) ->
     answer_waiting(State).
 
 write_and_publish(Body, LSN, State = #state{rows_first = true, published = Published}) ->

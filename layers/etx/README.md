@@ -90,8 +90,8 @@ cluster on the node ([src/etx_cluster.erl](src/etx_cluster.erl)).
 | `dir` | The directory of the coordinator of this node | A directory with the names of the cluster and of the node, below the cache directory of the user for `etx` |
 | `fresh` | Delete the data of the coordinator of this node before the start, for a cluster that starts as a new cluster | `false` |
 | `reset_after_log_loss` | Start the cluster again without its tables after the loss of the LogServers of an epoch, for example after the stop of every node. redwall writes a warning to the log at a reset, and `etx:status/0` has the number of resets in the key `generation` | The default of redwall: `true` for LogServers in memory |
-| `logs` | The number of LogServers of an epoch. In a cluster of several nodes, each LogServer is on a node of its own, so an epoch has at most one LogServer for each node that runs | 3 |
-| `replication` | The number of LogServers with each record. It is at most the number of LogServers of the epoch | 2 |
+| `logs` | The number of LogServers of an epoch. Each LogServer has every record of the epoch. In a cluster of several nodes, each LogServer is on a node of its own, so an epoch has at most one LogServer for each node that runs | 3 |
+| `widen_ms` | The time in milliseconds that the ClusterController waits after a node joins, before it starts an epoch with LogServers on more nodes. Transactions wait during the start of the epoch. `infinity` turns this off | 1,000 |
 | `automatic_idempotency` | Give each transaction an idempotency id of redwall, so that a transaction whose commit has no answer is not applied a second time | `true` |
 | `storage_copy` | A StorageServer that starts without data copies the data from the StorageServer of another node with a coordinator | `true` |
 | `storage` | Start a StorageServer on this node. Without one, the functions of `etx` on this node read from the StorageServers of the other nodes by message | `true` |
@@ -149,13 +149,15 @@ This configuration keeps the coordinated state in PostgreSQL:
 
 ## Fault tolerance
 
-With the defaults, each record of the log is on 2 LogServers on 2 nodes, and
-each node has a copy of every object. A cluster of three nodes continues after
+With the defaults and three nodes, each record of the log is on 3 LogServers on
+3 nodes, and each node has a copy of every object. A cluster of three nodes continues after
 the stop of one node. A function that runs at that time waits about 0.5 s for
 the new epoch. A node that starts again copies the data from another node.
 
-After the stop of every node, or the loss of 2 LogServers of one epoch, the
-cluster starts again without its tables.
+After the stop of every node, or the loss of every LogServer of one epoch, the
+cluster starts again without its tables. A cluster of three nodes whose epoch
+has 3 LogServers keeps the tables after the stop of two nodes. The functions
+wait until one of the two nodes has started again.
 
 `etx:status/0` returns the health of a cluster, the number of nodes that can
 stop, and the nodes that are safe to stop. An operator uses it to restart the

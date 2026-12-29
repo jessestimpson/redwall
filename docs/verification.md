@@ -2,16 +2,15 @@
 
 | Level | What it checks | Command | Time |
 |---|---|---|---|
-| Unit tests | The rules of the coordinated state. One LogServer: the order of the LSNs, the KCV, repeated records and the lock. The recovery, with a `redwall_cstate_local` process as the coordinated state: the first epoch, a second epoch with records to copy, 1 and 2 LogServers down, and two recoveries at the same time. The Proxy: commits in sequence, 50 commits at the same time, a recovery after commits, a LogServer down and the Sequencer down. Two clusters on one node, with two storage engines | `make test` | 40 seconds |
+| Unit tests | The rules of the coordinated state. One LogServer: the order of the LSNs, the KCV, repeated records and the lock. The recovery, with a `redwall_cstate_local` process as the coordinated state: the first epoch, a second epoch with records to copy, 1, 2 and 3 LogServers down, an epoch of an earlier version, and two recoveries at the same time. The Proxy: commits in sequence, 50 commits at the same time, a recovery after commits, a LogServer down and the Sequencer down. Two clusters on one node, with two storage engines | `make test` | 40 seconds |
 | Unit tests of `redwall_peace` | The coordinated state in a peace cluster of three servers on one node: the values, a restart, and the election of the ClusterController. A change of the coordinators and the replacement of a coordinator, with four servers on one node. The coordinator of a node first in the list of the coordinators. The status of a cluster on one node and on two nodes, with a coordinator down | `make coordinators` | 40 seconds, with the tests of `redwall_postgres` and `redwall_ra` |
 | Unit tests of `redwall_ra` | The coordinated state in a ra cluster of three servers on one node: the values, a restart, a second formation, coordinators that do not answer, concurrent locks while the leader stops, and a snapshot. A cluster of redwall on three nodes with a coordinator on each, and the stop of the node of the leader | `make coordinators` | 40 seconds, with the tests of `redwall_peace` and `redwall_postgres` |
 | Unit tests of `redwall_postgres` | The coordinated state in a PostgreSQL database: the values, 8 connections at the same time, the first use of a database without the table, a statement that another transaction blocks, a server that does not answer, a crash of the server, a standby server, a failover to a synchronous standby server, and settings of the server, the role and the schema. A cluster of redwall on one node, with a node that returns with the same name and with a new name. A cluster on three nodes that commits while PostgreSQL does not run | `make coordinators` | 40 seconds, with the tests of `redwall_peace` and `redwall_ra` |
 | Unit tests of `redwall_erlfdb` | The coordinated state in a FoundationDB database: the values, 8 processes at the same time, a coordinated state above the limit of a value, a server that does not answer, and the end of the process of the server. A cluster of redwall on one node, with a node that returns with the same name and with a new name. A cluster on three nodes that commits while FoundationDB does not run | `make coordinators-erlfdb` | 30 seconds |
 | Simulation | The LogServer, the recovery, the Sequencer, the Resolver, the Proxy and the StorageServer under the scheduler and the simulated network of eta, with kills, partitions, disconnects and delayed messages. Changes and replacements of the coordinators, and two clusters on the same nodes. Sessions and owned keys | `make dst` | about 13 minutes |
-| Model checking | The logging protocol, the recovery, the read versions, the StorageServer and the Resolver, with 2 epochs, the watch, the sessions, and the owned keys of a session | `make tlc` | about 20 minutes |
-| Model checking | The logging protocol, the recovery and the StorageServer, with 3 epochs | `make tlc-long` | about 4 hours |
+| Model checking | The logging protocol, the recovery, the read versions, the StorageServer and the Resolver, with 3 epochs, the watch, the sessions, and the owned keys of a session | `make tlc` | about 13 minutes |
 
-The models have 26 planted bugs. TLC finds a counterexample for each. See
+The models have 25 planted bugs. TLC finds a counterexample for each. See
 [formal/README.md](../formal/README.md).
 
 ## Dependencies
@@ -40,7 +39,8 @@ of eta. The harness is [dst/redwall_dst.erl](../dst/redwall_dst.erl).
 
 The simulated system has one process for the coordinated state
 ([redwall_cstate_local](../src/redwall_cstate_local.erl)), or a peace
-cluster of 3 servers in the tests with the name `peace_`. It has 3 LogServers for each epoch and a replication degree of 2.
+cluster of 3 servers in the tests with the name `peace_`. It has 3 LogServers for each epoch,
+except in the runs with 3 worker nodes. See "Copies of the log and widening".
 A run has 1, 2 or 3 StorageServers. The number depends on the seed. Each
 node with the process of an epoch, a LogServer or a StorageServer has
 the process of each LogServer from the coordinated state. The process of
@@ -69,8 +69,9 @@ table of that StorageServer. The other clients read by message. 1 client in 2
 starts its reads of keys and of ranges, and then waits for them in the reverse
 order. The other clients wait for each read before the next one.
 
-**Kill of a LogServer.** The workload kills a LogServer of the current epoch,
-at most 1 for each epoch.
+**Kill of a LogServer.** The workload kills a LogServer of the current epoch.
+At least one LogServer of each epoch keeps running, so the workload kills at
+most 2 of 3 LogServers.
 
 **Kill of the process of an epoch.** This kill can occur during the recovery
 of the process. The workload has three operations for this kill, from the time
@@ -188,7 +189,7 @@ The harness checks these invariants after every step:
 |---|---|
 | `durable` | An acknowledged LSN of an ended epoch is at or below the Recovery Version that ended the epoch. `Durable` of the model |
 | `unique_versions` | No LSN is acknowledged in two epochs or to two clients. `UniqueVersions` of the model |
-| `no_loss` | No recovery ends with a missing body. `NoLoss` of the model |
+| `no_loss` | No recovery ends with a missing record |
 | `body_available` | The body of every acknowledged record is on a LogServer of its epoch that runs, or the record is at or below the popped version of such a LogServer |
 | `copied` | Every LogServer of a new epoch has the body of every acknowledged record above the previous epoch's end version and above the popped version of the LogServer |
 | `popped_stored` | A StorageServer that runs has a version at or above the popped version of every LogServer that runs |
@@ -221,7 +222,7 @@ Results of `make dst` on 2026-11-22:
 | Planted defect: the coordinated state accepts the proposal of a candidate for the ClusterController with any term | Seeds from 1, runs with cuts between ClusterController nodes | Found at seed 1, `one_leader`: two processes are the leader of term 1 |
 | Planted defect: a ClusterController does not recruit after the failure of a role | Seeds from 1, runs with cuts between ClusterController nodes | Found at seed 10, `epoch`: the run ends with an epoch whose Sequencer or Proxy does not run |
 | Planted defect: a ClusterController stays the leader when the coordinated state has another term | Seeds from 1, runs with cuts between ClusterController nodes | Found at seed 1, `stale_leader` |
-| Planted defect: the Proxy answers after 2 of 3 LogServers | Seeds from 1 | Found at seed 9, `kcv_below_dv`. In 120 seeds the defect also violates `durable`, the counterexample of `RecoveryAckReplicasOnly` |
+| Planted defect: the Proxy answers after 2 of 3 LogServers | Seeds from 1 | Found at seed 1, `kcv_below_dv`. In 120 seeds the defect also violates `durable`, the counterexample of `RecoveryAckEarly` |
 | Planted defect: a recovery copies no record | Seeds from 1 | Found at seed 1, `copied` |
 | Planted defect: the coordinated state accepts any write | Seeds from 1 | Found at seed 3, `kcv_below_dv` |
 | Planted defect: the Resolver admits every transaction | Seeds from 1 | Found at seed 1, `no_conflict` |
@@ -576,7 +577,7 @@ Results of `make dst` on 2026-12-19, with peace at commit `2cdddf0`. The 82 test
 | `peace_second_cluster_test_` | 50 seeds, with a second cluster | No violation. 140 acknowledged transactions of the first cluster, 32 changes and 46 replacements of a coordinator, 3 changes that waited for the worker nodes, 36 kills of a coordinator |
 | Planted defect `no_list_write`: a change does not write the list to the coordinated state | Seeds from 1 | Found at seed 2, `coordinator_list` |
 | Planted defect `fixed_coordinators`: the workers keep the first list of the coordinators | Seeds from 1 | Found at seed 1, `coordinators_learned` |
-| Planted defect `no_apply_wait`: a replacement does not wait for the application of the configuration | Seeds from 201 | Found at seed 228 on 2026-12-26, `epoch`: the run ends without an epoch. 8 of the seeds 1 to 900 find the defect, and each of these 8 seeds passes without it |
+| Planted defect `no_apply_wait`: a replacement does not wait for the application of the configuration | Seeds from 81 | Found at seed 91 on 2026-12-29, `coordinator_change_done`: a replacement still runs at the end of the run. 2 of the seeds 1 to 900 find the defect: 91, and 544 with `epoch`. Seed 91 passes without the defect |
 
 
 ### Runs with two clusters
@@ -802,6 +803,26 @@ The number of delayed transactions is a lower bound. The harness reads the
 number at each check, and does not count the delays between the last check
 and a kill of the process.
 
+### Copies of the log and widening
+
+Every LogServer of an epoch stores every record since 2026-12-29. The harness
+kills up to 2 of 3 LogServers of an epoch in every kind of run with kills of
+LogServers. This change also changed the schedule of each seed. The tables of
+other sections with an earlier date have the counts and the seeds of the runs
+before the change. [VERIFIED.md](../VERIFIED.md) has the counts after the change.
+Results of a run of `make dst` on 2026-12-29:
+
+| Test | Runs | Result |
+|---|---|---|
+| 3 worker nodes, a `min_workers` of 1 and faults (`three_workers_test_`) | 100 seeds in 1 test, 80 operations each | No violation, and each run ends with LogServers on as many nodes as the workers allow. 40 widenings, 38 epochs with 2 killed LogServers |
+| ClusterControllers and faults (`controller_faults_`) | 200 seeds in 2 tests, 80 operations each | No violation. 817 acknowledged transactions, 1,259 recoveries, 531 kills of a worker node, 90 epochs with 2 killed LogServers |
+| Every test of `make dst` | 119 tests | 945 epochs with 2 killed LogServers |
+| Planted defect `no_widening`: a ClusterController does not widen an epoch | Seeds from 1, runs with 3 worker nodes | Found at seed 2, `log_copies` |
+
+The model `Recovery.tla` has one number of LogServers for all epochs. The
+simulation covers a recovery from an epoch with 1 or 2 LogServers to an epoch
+with 3 LogServers.
+
 ### Wider sweep of 2026-12-14
 
 A sweep outside `make dst` ran each test without a planted defect with 10
@@ -859,7 +880,7 @@ The workflow [nightly.yml](../.github/workflows/nightly.yml) runs
 each runner. Each night uses seeds that no earlier night used. A manual start
 of the workflow can set the time and select one workload.
 
-The sweep has 51 workloads without a planted defect: 40 of `make dst`, 7 of
+The sweep has 56 workloads without a planted defect: 45 of `make dst`, 7 of
 `make etx-dst` and 4 of `make registry-dst`. `workloads/0` in
 [dst/redwall_dst_sweep.erl](../dst/redwall_dst_sweep.erl) lists them. A new
 workload of a suite is added to that list by hand.
@@ -973,22 +994,21 @@ One operation of the model is one transaction. The state is the value of
 each of the 4 keys. A transaction of the client `C` sets a key to the
 value `{client, C}`, so each value is written at most once.
 
-Results of 2026-12-26. The 18 tests pass in 164 s with 8 nodes, while
-other test suites ran on the computer. If Porcupine
+Results of 2026-12-29. The 18 tests pass in 73 s with 8 nodes. If Porcupine
 has no verdict for a history after 60 seconds, the test repeats the check
 with a limit of 1,200 seconds.
 
 | Runs | Seeds | Operations | Verdict |
 |---|---|---|---|
-| No faults | 40 | 2,667 | ok |
-| Faults | 100 | 2,808 | ok |
-| ClusterControllers and faults | 40 | 993 | ok |
-| The pop and kills of StorageServers | 30 | 1,785 | ok |
-| Mixed keys and faults | 40 | 1,112 | ok |
-| A peace cluster and faults | 40 | 1,090 | ok |
-| Watches and faults | 40 | 769 | ok |
-| Mixed keys, the pop and kills of StorageServers | 30 | 1,738 | ok |
-| A limit of the commit rate and faults, with 80 operations in each run | 40 | 1,057 | ok |
+| No faults | 40 | 2,677 | ok |
+| Faults | 100 | 2,644 | ok |
+| ClusterControllers and faults | 40 | 1,021 | ok |
+| The pop and kills of StorageServers | 30 | 1,769 | ok |
+| Mixed keys and faults | 40 | 991 | ok |
+| A peace cluster and faults | 40 | 882 | ok |
+| Watches and faults | 40 | 636 | ok |
+| Mixed keys, the pop and kills of StorageServers | 30 | 1,776 | ok |
+| A limit of the commit rate and faults, with 80 operations in each run | 40 | 962 | ok |
 
 On 2026-12-22, the Proxy rejected 112 transactions with `process_behind` in
 the runs with a limit of the commit rate. A run with 160 operations has more
@@ -998,14 +1018,14 @@ history after 60 seconds.
 | Planted defect | First seed that Porcupine rejects | Invariants of the simulation at that seed |
 |---|---|---|
 | `no_check` | 1 | violation |
-| `no_range_check` | 1 | violation |
-| `no_batch_check` | 2 | violation |
-| `no_write_range` | 47 | violation |
-| `no_equal_keys`, with mixed keys | 8 | violation |
-| `no_confirm` | 22 | violation |
+| `no_range_check` | 9 | violation |
+| `no_batch_check` | 1 | violation |
+| `no_write_range` | 12 | violation |
+| `no_equal_keys`, with mixed keys | 1 | violation |
+| `no_confirm` | 6 | violation |
 | `no_report` | 1 | violation |
-| `no_clear` | 6 | violation |
-| `no_copy_rows` | 27 | violation |
+| `no_clear` | 4 | violation |
+| `no_copy_rows` | 3 | violation |
 
 The harness copies the history before eta releases the processes of the
 run. A run with a history continues after a violation of an invariant, so
@@ -1021,7 +1041,7 @@ Porcupine rejected `no_confirm` first at seed 58 before the change.
 Limitations of this check:
 
 - Porcupine rejected no history with `no_rollback` in 300 seeds, and none
-  with `no_copy` or `ack_replicas` in 120 seeds. A client that read the
+  with `no_copy` in 120 seeds. A client that read the
   value of a transaction without a known result makes that transaction
   committed in the model.
 - A transaction without a known result is in the model only if a client
@@ -1112,12 +1132,14 @@ VERIFIED.md before the convention excluded example-based tests.
 
 | Subject | Removed entry | What the tests show | Tests |
 |---|---|---|---|
-| The recovery | `K9` | The recovery handles the first epoch, a second epoch with records to copy, 1 and 2 LogServers down, and two recoveries at the same time. | `test/redwall_recovery_tests.erl`: one Erlang node, with a `redwall_cstate_local` process as the coordinated state. |
+| The recovery | `K9` | The recovery handles the first epoch, a second epoch with records to copy, 1, 2 and 3 LogServers down, and two recoveries at the same time. The recovery refuses an epoch of an earlier version whose replication degree is below the number of LogServers, while a LogServer of the epoch runs. | `test/redwall_recovery_tests.erl`: one Erlang node, with a `redwall_cstate_local` process as the coordinated state. |
 | Sessions | `S6` | `redwall_session:options/1` gives the defaults and rejects a `grace_ms` at or below the `timeout_ms`. On one Erlang node: a worker receives a session, `set_owned/4` raises `session_ended` for a session that is not open, the session of a stopped worker ends after `grace_ms`, the cleanup clears its owned keys and keeps the other keys, a new leader keeps the open sessions, a subscriber receives `lost`, `held` and `ended`, and a transaction of a lower term returns `superseded`. The functions of the owned keys, a cleanup by the leader with a batch of 2, a key that `redwall:set/3` has replaced, and each transaction of a cleanup with a key that another session has taken. `redwall_session:close/2` ends the session before `grace_ms`, returns `{error, timeout}` while the leader does not answer, clears the owned key of the session, and gives the worker no new session. | The 6 tests of `test/redwall_session_tests.erl`. |
 | The application and two nodes | `U1` | On one Erlang node, the application starts without a cluster, and `redwall:open/0` raises `no_cluster`. `redwall:start_cluster/2` starts a cluster, a second call returns `{error, {already_started, Pid}}`, and `redwall:open/0` returns a database of that cluster. The database writes and reads before and after the stop of the process of an epoch. `redwall:stop_cluster/1` stops the worker, the candidate and the StorageServer of the cluster, and a second call returns `{error, not_found}`. The cluster starts again after the stop, and the stop of the application stops it. A coordinator that `start_cluster/2` starts keeps the coordinated state over a stop of the cluster and a stop of the application. On two Erlang nodes, a database with the Proxy of one node and the StorageServers of both nodes writes and reads on both nodes, and the worker of each node receives the same information about the database from the ClusterController. | `application_test_` in `test/redwall_cluster_controller_tests.erl` and `application_test_` in `coordinators/redwall_peace/test/redwall_peace_tests.erl` on one node. `two_nodes_test_` and `controller_test_` in `test/redwall_nodes_tests.erl` on two nodes: these tests start the application without a cluster and start the roles with their own functions. No test cuts the connection between the two nodes. |
 | One LogServer | `U2` | One LogServer keeps the order of the LSNs, the Known Committed Version, repeated records and the lock. | `test/redwall_log_tests.erl`: one LogServer on one Erlang node. |
-| The Proxy | `U3` | The Proxy handles commits in sequence, 50 commits at the same time, a recovery after commits, a LogServer down and the Sequencer down. With a LogServer that runs and does not answer, the Proxy answers `{error, commit_unknown_result}` and stops with `{shutdown, {log, LSN, push_timeout}}`. | `log_silent` in `test/redwall_epoch_tests.erl`: one Erlang node, a suspended LogServer, `push_timeout_ms` of 100. The test fails when the Proxy has no time limit for a record. |
-| The status | `U4` | `redwall_status:status/1` reports the epoch, the ClusterController, the storage engine, the counts of coordinators, LogServers, workers and StorageServers, and these problems: no coordinated state, a coordinator down, no epoch, no ClusterController, too few workers, a StorageServer down, a LogServer down and a StorageServer that limits the commits. With 2 nodes, the fault tolerance in nodes follows from the replication degree, the StorageServers and `min_workers`. With a `redwall_cstate_local` process as the coordinated state, the majority of the coordinators is 0. A healthy cluster of 3 nodes with that process on a fourth node, a replication degree of 2 and `min_workers` of 2 has each of the 3 nodes in `safe_to_stop`. After the stop of the node of the ClusterController, the other 2 nodes start the next epoch, and `safe_to_stop` is empty. With `redwall_ra` and a coordinator on each of 3 nodes, the majority is 2 and one node can stop. After the stop of one node, the status has 2 coordinators up, the problem `coordinator_down` and an empty `safe_to_stop`. Without the option `min_workers`, the value is the `min_workers` of the candidate in the configuration of the cluster, or 1. | Two tests in `coordinators/redwall_peace/test/redwall_peace_status_tests.erl`: one Erlang node, and two Erlang nodes on one computer. `backend_nodes_test_` in `test/redwall_status_tests.erl`: four Erlang nodes on one computer. The cluster runs on 3 of the nodes, and the fourth node has only the `redwall_cstate_local` process. `nodes_test_` in `coordinators/redwall_ra/test/redwall_ra_tests.erl`: three Erlang nodes on one computer. `status_min_workers_test_` in `test/redwall_cluster_controller_tests.erl`: one Erlang node, a candidate with `min_workers` of 3 and a candidate without it. The test fails when the status does not read the configuration. No test has the problems `epoch_not_recruited`, `storage_copying` or `storage_behind`, and no test has a cluster of more than 3 nodes.  The test `engine` of `test/redwall_storage_tests.erl` has the problem `storage_engines_differ`. |
+| The Proxy | `U3` | The Proxy handles commits in sequence, 50 commits at the same time, a recovery after commits, a LogServer down and the Sequencer down. With a LogServer that runs and does not answer, the Proxy answers `{error, commit_unknown_result}` and stops with `{shutdown, {log, LSN, push_timeout}}`. | `log_silent` in `test/redwall_epoch_tests.erl`: one Erlang node, a suspended LogServer, `push_timeout_ms` of 100. The test fails when the Proxy has no time limit for a record. `read_version_with_log_down` and `read_version_with_log_suspended` in the same file: the process of the epoch stops when a LogServer does not confirm a read version. |
+| The status | `U4` | `redwall_status:status/1` reports the epoch, the ClusterController, the storage engine, the counts of coordinators, LogServers, workers and StorageServers, and these problems: no coordinated state, a coordinator down, no epoch, no ClusterController, too few workers, a StorageServer down, a LogServer down and a StorageServer that limits the commits. With 2 nodes, the fault tolerance in nodes follows from the LogServers, the StorageServers and `min_workers`. With a `redwall_cstate_local` process as the coordinated state, the majority of the coordinators is 0. A healthy cluster of 3 nodes with that process on a fourth node and a `min_workers` of 2 has each of the 3 nodes in `safe_to_stop`. After the stop of the node of the ClusterController, the other 2 nodes start the next epoch, and `safe_to_stop` is empty. With `redwall_ra` and a coordinator on each of 3 nodes, the majority is 2 and one node can stop. After the stop of one node, the status has 2 coordinators up, the problem `coordinator_down` and an empty `safe_to_stop`. Without the option `min_workers`, the value is the `min_workers` of the candidate in the configuration of the cluster, or 1. | Two tests in `coordinators/redwall_peace/test/redwall_peace_status_tests.erl`: one Erlang node, and two Erlang nodes on one computer. `backend_nodes_test_` in `test/redwall_status_tests.erl`: four Erlang nodes on one computer. The cluster runs on 3 of the nodes, and the fourth node has only the `redwall_cstate_local` process. `nodes_test_` in `coordinators/redwall_ra/test/redwall_ra_tests.erl`: three Erlang nodes on one computer. `status_min_workers_test_` in `test/redwall_cluster_controller_tests.erl`: one Erlang node, a candidate with `min_workers` of 3 and a candidate without it. The test fails when the status does not read the configuration. No test has the problems `epoch_not_recruited`, `storage_copying` or `storage_behind`, and no test has a cluster of more than 3 nodes.  The test `engine` of `test/redwall_storage_tests.erl` has the problem `storage_engines_differ`. |
+| Widening of an epoch | None | A ClusterController with 1 worker recruits one epoch with LogServers on 3 workers after 2 more workers register. The epoch keeps the records, and the status has the problem `copies` before it. A worker that stops within `widen_ms` and `widen_ms => infinity` cause no recovery. | The tests `widening_` in `test/redwall_cluster_controller_tests.erl`: one Erlang node with workers of the test. |
+| The stop of 2 of 3 nodes | None | The first epoch has 2 LogServers, and the ClusterController widens it to 3 LogServers. Two nodes stop one directly after the other. One of them starts again without data, and the other one does not. The cluster has the value of an earlier transaction, commits a new one, and has a `generation` of 0. | `second_stop_before_recovery_test_` in `coordinators/redwall_peace/test/redwall_peace_nodes_tests.erl`: three Erlang nodes on one computer, with a peace cluster. |
 | A second application of a value of the coordinated state | `U5` | The second application of a value of the coordinated state gives the same reply. It does not change the state for the values `lock`, `write`, `elect`, `storage`, `forget_storage` and `coordinators`. For the value `reset`, it raises the generation again and changes nothing else. | `values_are_idempotent_test`, `elect_is_compare_and_set_test`, `coordinators_is_compare_and_set_test` and `second_application_test` in `test/redwall_cstate_tests.erl`, on the function `redwall_cstate:transition/2`. |
 | `redwall_peace:change/2` and `redwall_peace:replace/2` | `U6` | `redwall_peace:change/2` changes the coordinators from c1, c2 and c3 to c2, c3 and c4. After the change, the peace cluster has the new members, the coordinated state has the new list, and the `persistent_term` of the caller has the new list. The term of another process learns the list with its next read, and a lower number of changes does not replace a higher one. A process that names c1, c2 and c3 reads the coordinated state while c1 runs and after c1 stops. A list without a coordinator of the present list is refused. A second call with the same list changes nothing. A call after a change that stopped between the change of the members of peace and the write of the list completes the change. `redwall_peace:replace/2` makes a coordinator that lost its directory a member again. | `change_test_` and `learn_test` in `coordinators/redwall_peace/test/redwall_peace_tests.erl`: two changes, 3 to 3 coordinators and 3 to 2 coordinators, on a peace cluster of 3 servers on one Erlang node, without faults. The reads of the test are repeated until they succeed. |
 | Futures | None | On one Erlang node with reads by message: the operations that start before the read version use one request to the Proxy, and their reads are at the StorageServer together. The functions for futures return a result, a timeout, 2015 for a future that is not ready, 1101 after a cancel, and 1025 after a reset, a cancel or the end of the transaction. No answer is in the mailbox after the end of a transaction. A read continues with the next StorageServer after a kill of the first one. `watch/2` does not wait for the value. A commit has the read conflict of a `get/2` without a `wait/1`. | `test/redwall_tests.erl`: `futures`, `futures_after_the_end`, `futures_next_storage` and `futures_of_a_watch`. |
@@ -1166,8 +1188,8 @@ a process with these tables is atomic.
 
 **Strict serializability outside the bounds of `X6`.** The transactions of the
 watches are in no history. Porcupine rejected no history with the planted
-defect `no_rollback` in 300 seeds, and none with `no_copy` or `ack_replicas`
-in 120 seeds. The invariants of the simulation find these three defects. No
+defect `no_rollback` in 300 seeds, and none with `no_copy` in 120 seeds. The
+invariants of the simulation find these two defects. No
 check examines a history of real nodes.
 
 **`redwall:transactional/2` in the simulation.** Unit tests cover it.
@@ -1193,15 +1215,13 @@ the time of the batch.
 Trace validation covers `Recovery.tla`. It does not cover `Resolver.tla` or
 `Watch.tla`. Within `Recovery.tla`:
 
-- It does not compare the content of the body of a record, on the
-  LogServers of its epoch or on the new LogServers after a recovery.
-  It compares which LogServers have a body.
+- It does not compare the body of a record, or the records that a
+  recovery copies to the new LogServers. The invariants `copied` and
+  `body_available` of the simulation check these records.
 - It does not validate the values of the LSNs or the limit on the
   versions in flight.
 - A `LockLog` action is placed at the write of the Sequencer, and not
   at the step in which the LogServer was stopped.
-- It does not validate that the LogServer that answers a confirmation
-  is not stopped. The trace does not have the name of that LogServer.
 - It does not have the time at which a client sent a request for a
   read version. One confirmation is one request of the model.
 - It does not follow a StorageServer after a copy from a peer or after
@@ -1222,13 +1242,18 @@ run.
 
 **The pop, in a model.** `SIM` covers it.
 
-**More than 3 epochs, more than 3 LogServers or a replication degree other
-than 2**, in a model or in the simulation.
+**The copy of records to the new LogServers, in a model.** `SIM` covers it.
+
+**More than 3 epochs in a model, or more than 3 LogServers** in a model or in
+the simulation.
+
+**Epochs of different sizes, in a model.** Every epoch of `Recovery.tla` has
+the same number of LogServers. `SIM` covers a widening.
 
 ### Loss of data and failures
 
-**The loss of 2 LogServers of one epoch, and the reset of the database.** The
-simulation kills at most 1 LogServer of each epoch.
+**The loss of every LogServer of an epoch, and the reset of the database.** The
+simulation keeps at least one LogServer of each epoch running.
 
 **The stop of every node.**
 

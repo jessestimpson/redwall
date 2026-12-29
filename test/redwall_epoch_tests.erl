@@ -4,7 +4,7 @@
 
 %% Each test has a new `redwall_cstate_local' process as the coordinated
 %% state, with
-%% 3 LogServers and a replication degree of 2.
+%% 3 LogServers.
 epoch_test_() ->
     {foreach, fun setup/0, fun cleanup/1, [
         fun(Servers) -> {timeout, 30, fun() -> commit(Servers) end} end,
@@ -23,6 +23,7 @@ epoch_test_() ->
         fun(Servers) -> {timeout, 30, fun() -> versions(Servers) end} end,
         fun(Servers) -> {timeout, 30, fun() -> read_version_of_ended_epoch(Servers) end} end,
         fun(Servers) -> {timeout, 30, fun() -> read_version_with_log_down(Servers) end} end,
+        fun(Servers) -> {timeout, 30, fun() -> read_version_with_log_suspended(Servers) end} end,
         fun(Servers) -> {timeout, 30, fun() -> idle_batches(Servers) end} end,
         fun(Servers) -> {timeout, 30, fun() -> shared_read_versions(Servers) end} end
     ]}.
@@ -44,7 +45,7 @@ epoch(Servers) ->
     epoch(Servers, #{}).
 
 epoch(Servers, Options) ->
-    Base = #{coordinators => Servers, logs => 3, replication => 2, lock_timeout_ms => 200, versions_per_second => 0},
+    Base = #{coordinators => Servers, logs => 3, lock_timeout_ms => 200, versions_per_second => 0},
     {ok, Proxy} = redwall_epoch:start(maps:merge(Base, Options)),
     {ok, #{log_system := #{logs := Logs}}} = redwall_epoch:recovered(Proxy),
     {Proxy, Proxy, Logs}.
@@ -61,7 +62,7 @@ bodies(Log) ->
             {batch, Entries} -> [{LSN, Entry} || Entry <- Entries];
             _ -> [{LSN, Body}]
         end
-     || {LSN, _Prev, {body, Body}} <- Records
+     || {LSN, _Prev, Body} <- Records
     ]).
 
 %% Returns the reason of the stop of a process. `Monitor' is a monitor that
@@ -81,13 +82,7 @@ commit(Servers) ->
     ?assertEqual(#{epoch => 1, kcv => 4, waiting => 0}, maps:remove(stats, redwall_epoch:info(Proxy))),
     %% Every LogServer has every LSN. The record 4 carried the KCV 3.
     [?assertMatch(#{dv := 4, kcv := 3}, info(L)) || L <- Logs],
-    %% Each body is on 2 of the 3 LogServers.
-    All = lists:append([bodies(L) || L <- Logs]),
-    [
-        ?assertEqual(2, length([x || {LSN, B} <- All, LSN =:= N, B =:= Body]))
-     || {N, Body} <- [{1, recovery_transaction}, {2, a}, {3, b}, {4, c}]
-    ],
-    ?assertEqual(8, length(All)).
+    [?assertEqual([{1, recovery_transaction}, {2, a}, {3, b}, {4, c}], bodies(L)) || L <- Logs].
 
 %% Sends one commit from each of `N' clients at the same time. Returns the
 %% answers in the order of the clients.
@@ -132,13 +127,13 @@ batches(Servers) ->
     %% A record has the writes of its batch in the order of the indexes.
     Records = lists:usort(lists:append([element(2, redwall_log:peek(redwall_log:ref(L), 1, infinity)) || L <- Logs])),
     lists:foreach(
-        fun({LSN, _Prev, {body, {batch, Entries}}}) ->
+        fun({LSN, _Prev, {batch, Entries}}) ->
             ?assertEqual(
                 [N || {{L, _Index}, {ok, _, _}, N} <- lists:sort(lists:zip3(order(Answers), Answers, lists:seq(1, 50))), L =:= LSN],
                 [N || [{set, N, N}] <- Entries]
             )
         end,
-        [Record || Record = {_LSN, _Prev, {body, _}} <- Records]
+        [Record || Record = {_LSN, _Prev, _} <- Records]
     ),
     %% One commit is a batch of one transaction after the batch time.
     Start = erlang:monotonic_time(millisecond),
@@ -306,28 +301,18 @@ transactions(Servers) ->
     {ok, 7} = redwall_epoch:commit(Proxy, #{read_version => 5, read_ranges => [{a, z}], writes => [{w, 5}]}),
     ?assertEqual(#{epoch => 1, kcv => 7, waiting => 0}, maps:remove(stats, redwall_epoch:info(Proxy))),
     [?assertMatch(#{dv := 7}, info(L)) || L <- Logs],
-    %% The records 4 and 6 have no transaction. Each body is on 2
-    %% LogServers.
-    All = lists:sort(lists:append([bodies(L) || L <- Logs])),
-    ?assertEqual(
-        [
-            {1, recovery_transaction},
-            {1, recovery_transaction},
-            {2, [{set, x, 1}]},
-            {2, [{set, x, 1}]},
-            {3, [{set, x, 2}]},
-            {3, [{set, x, 2}]},
-            {4, no_transaction},
-            {4, no_transaction},
-            {5, [{set, y, 4}]},
-            {5, [{set, y, 4}]},
-            {6, no_transaction},
-            {6, no_transaction},
-            {7, [{set, w, 5}]},
-            {7, [{set, w, 5}]}
-        ],
-        All
-    ).
+    %% The records 4 and 6 have no transaction. Each LogServer has every
+    %% body.
+    Expected = [
+        {1, recovery_transaction},
+        {2, [{set, x, 1}]},
+        {3, [{set, x, 2}]},
+        {4, no_transaction},
+        {5, [{set, y, 4}]},
+        {6, no_transaction},
+        {7, [{set, w, 5}]}
+    ],
+    [?assertEqual(Expected, bodies(L)) || L <- Logs].
 
 %% The commit versions follow the clock, and a new epoch starts above the
 %% MVCC window. A transaction with a read version of the first epoch is too
@@ -367,17 +352,26 @@ read_version_of_ended_epoch(Servers) ->
     ?assertEqual({shutdown, {log, read_version, stopped}}, await_down(Monitor)),
     ?assertEqual({ok, 1003}, redwall_epoch:read_version(P2)).
 
-%% With 3 LogServers and a replication degree of 2, the Proxy gives a read
-%% version when 1 LogServer does not run, and stops when 2 do not run.
+%% The Proxy gives a read version only if every LogServer confirms the
+%% epoch. It stops when a LogServer does not run.
 read_version_with_log_down(Servers) ->
-    {_Sequencer, Proxy, [L1, L2 | _]} = epoch(Servers),
+    {_Sequencer, Proxy, [L1 | _]} = epoch(Servers),
     {ok, 2} = redwall_epoch:commit(Proxy, a),
     ok = redwall_log:stop(redwall_log:ref(L1)),
-    ?assertEqual({ok, 2}, redwall_epoch:read_version(Proxy)),
-    ok = redwall_log:stop(redwall_log:ref(L2)),
     Monitor = erlang:monitor(process, Proxy),
     ?assertMatch({error, _}, redwall_epoch:read_version(Proxy)),
     ?assertEqual({shutdown, {log, read_version, noproc}}, await_down(Monitor)).
+
+%% A LogServer runs and does not answer. The Proxy stops after
+%% `push_timeout_ms'.
+read_version_with_log_suspended(Servers) ->
+    {_Sequencer, Proxy, [L1 | _]} = epoch(Servers, #{push_timeout_ms => 100}),
+    {ok, 2} = redwall_epoch:commit(Proxy, a),
+    ok = sys:suspend(redwall_log:ref(L1)),
+    Monitor = erlang:monitor(process, Proxy),
+    ?assertMatch({error, _}, redwall_epoch:read_version(Proxy)),
+    ?assertEqual({shutdown, {log, read_version, confirm_timeout}}, await_down(Monitor)),
+    ok = sys:resume(redwall_log:ref(L1)).
 
 %% The process measures the lag of the StorageServers of its list. It has
 %% no measurement without a list, starts another sampler after a failure of

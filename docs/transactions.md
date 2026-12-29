@@ -13,8 +13,7 @@ The process of an epoch commits a batch of transactions in five steps
    answers the client of that transaction with an error.
 3. The process sends one record to every LogServer of the epoch. The
    record has the writes of the admitted transactions, in the order of
-   the batch. The k LogServers that replicate the record receive the
-   body.
+   the batch.
 4. When every LogServer of the epoch has answered, the process raises its
    KCV and its read version to the LSN.
 5. The process then answers the clients of the admitted transactions.
@@ -58,10 +57,10 @@ Because of step 4, the Sequencer knows that an LSN is committed before any
 client does. A client that starts after an answer gets a read version at
 or above that LSN.
 
-The Proxy waits for every LogServer, and not only for the k LogServers
-with the body. The config `RecoveryAckReplicasOnly` of the model shows
-that a Proxy that waits for k LogServers lets a recovery discard an
-acknowledged record.
+The Proxy waits for every LogServer. A recovery needs the answer of one
+LogServer only, and discards the records above the DV of that LogServer.
+The config `RecoveryAckEarly` of the model shows that a Proxy that waits
+for 2 of 3 LogServers lets a recovery discard an acknowledged record.
 
 If the Resolver, a LogServer or the Sequencer answers with an error or is
 not alive, the Proxy answers `{error, commit_unknown_result}` to every
@@ -95,11 +94,11 @@ A Proxy gives a read version in three steps. The rule is from
 FoundationDB 7.3. The paper does not state it.
 
 1. The process of the epoch takes its read version.
-2. At the same time, it asks every LogServer of the epoch that runs
+2. At the same time, it asks every LogServer of the epoch
    whether the epoch is live. A LogServer confirms until a Sequencer of a
    later epoch locks it.
-3. When the Sequencer and k LogServers have answered, the Proxy answers
-   the client. k is the replication degree.
+3. When the Sequencer and every LogServer have answered, the Proxy answers
+   the client.
 
 The requests of several clients share these messages. The requests that
 arrive while the Proxy waits for the answers of one confirmation wait,
@@ -107,18 +106,22 @@ and then share the next confirmation. A request does not use a
 confirmation that started before the request arrived. The option
 `read_version_share => false` gives each request its own messages.
 
-A recovery needs answers to its lock from more than m - k of the m
-LogServers of the epoch, so at least one LogServer that confirmed is among
-them. That LogServer answered the lock after the client asked. A commit of
+A recovery needs the answer of at least one LogServer of the epoch to its
+lock, and every LogServer of the epoch confirmed. The LogServer therefore
+answered the lock after the client asked. A commit of
 a later epoch is therefore acknowledged after the client asked. The read
 version is at or above the commit version of every transaction that was
 acknowledged before the client asked, in any epoch.
 
-The Proxy stops in two cases:
+The Proxy stops in three cases, because it cannot confirm the epoch:
 
 - A LogServer answers that it is stopped. The epoch has ended.
-- More than m - k LogServers of the epoch do not run. The Proxy cannot
-  confirm the epoch, and the epoch cannot commit.
+- A LogServer of the epoch does not run. The epoch also cannot commit.
+- A LogServer has not answered `push_timeout_ms` after the request.
+
+The reason is `{shutdown, {log, read_version, Reason}}`, with the `Reason`
+`stopped`, `noproc` or `confirm_timeout`. The ClusterController then recruits
+a new epoch.
 
 ## The Resolver
 

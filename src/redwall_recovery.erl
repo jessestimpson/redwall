@@ -14,13 +14,14 @@
 %%   count by 1. The new count is the epoch of the Sequencer.</li>
 %% <li>Lock every LogServer of the previous epoch. A locked LogServer stores
 %%   no more records, and answers with its Durable Version (DV) and its
-%%   Known Committed Version (KCV). The recovery needs more than `m - k'
-%%   answers, where `m' is the number of LogServers of the previous epoch
-%%   and `k' is the replication degree.</li>
+%%   Known Committed Version (KCV). Every LogServer has every record, so
+%%   the recovery needs one answer. The paper requires more than `m - k'
+%%   answers for `m' LogServers and a replication degree of `k', which is
+%%   one answer for `k = m'.</li>
 %% <li>Compute the previous epoch's end version (PEV) as the maximum of the
 %%   KCVs, and the Recovery Version (RV) as the minimum of the DVs.</li>
-%% <li>Read the records with `PEV &lt; LSN =&lt; RV' from the LogServers that
-%%   answered.</li>
+%% <li>Read the records with `PEV &lt; LSN =&lt; RV' from one of the
+%%   LogServers that answered.</li>
 %% <li>Recruit the LogServers of the new epoch. Each new LogServer starts
 %%   with the DV `RV', the KCV `PEV' and the records of step 4.</li>
 %% <li>Write the new log system to the coordinated state. The write succeeds
@@ -43,11 +44,10 @@
 %%
 %% == Reset ==
 %%
-%% A LogServer of redwall keeps its records in memory. When `replication'
-%% LogServers of the previous epoch do not run, a record of that epoch can
-%% be on no LogServer, and a recovery cannot end the epoch: fewer
-%% LogServers than it needs answer the lock. After the stop of every node
-%% of a cluster, no LogServer of the previous epoch runs.
+%% A LogServer of redwall keeps its records in memory. When no LogServer of
+%% the previous epoch runs, the records of that epoch are lost, and a
+%% recovery cannot end the epoch: no LogServer answers the lock. This is
+%% the state after the stop of every node of a cluster.
 %%
 %% The recovery then resets the database, if the LogServers of the
 %% previous epoch keep their records in memory. The log system of the
@@ -63,7 +63,7 @@
 %%   whether the process runs (`redwall_log:lost/2'). A LogServer counts
 %%   only if its node answers that it does not run. A node that does not
 %%   answer can be cut off, and its LogServer can run.</li>
-%% <li>If at least `replication' LogServers are lost in this way, the
+%% <li>If every LogServer is lost in this way, the
 %%   recovery writes a reset to the coordinated state
 %%   (`redwall_cstate:reset/4'): the coordinated state then has no log
 %%   system, and a generation that is 1 higher.</li>
@@ -73,13 +73,12 @@
 %%   and reads the log of the new epoch.</li>
 %% </ol>
 %%
-%% The data of the database is lost by a reset, also the data of the
-%% records that a LogServer still has, and the data of a StorageServer
-%% that runs. A reset is reported in three places: the recovery writes a
+%% The data of the database is lost by a reset, also the data of a
+%% StorageServer that runs. A reset is reported in three places: the recovery writes a
 %% warning to the log, the ClusterController sends the event `{reset,
 %% Epoch}' to its `notify' function, and `redwall_status:status/1' has the
 %% number of resets in the key `generation'. Without a reset, the recovery
-%% fails with `too_few_replies', and the cluster has no epoch.
+%% fails with `no_replies', and the cluster has no epoch.
 %% FoundationDB has no reset. Its LogServers write to disk, and a cluster
 %% that has lost them needs an operator. This part is not in the paper.
 %%
@@ -87,12 +86,22 @@
 %% commit version, so a transaction of the time before a reset does not
 %% commit after it.
 %%
+%% == Epochs of an earlier version ==
+%%
+%% An earlier version of redwall had the option `replication', and sent the
+%% body of a record to that number of LogServers. The log system of such an
+%% epoch has the key `replication'. One LogServer of the epoch does not
+%% have every record, so the recovery fails with `partial_replication' if
+%% a LogServer of the epoch answers. After the stop of every node, no
+%% LogServer answers, and the recovery resets the database.
+%%
 %% == Departures from the paper ==
 %%
 %% <ul>
 %% <li>The recovery copies each record of step 4 to every new LogServer.
 %%   FoundationDB copies a record to the new LogServers that replicate the
-%%   tags of the record.</li>
+%%   tags of the record, and collects the records from several old
+%%   LogServers.</li>
 %% <li>The recovery waits for the answer of every old LogServer until
 %%   `lock_timeout_ms' has passed. This part is not in the paper.</li>
 %% <li>The recovery has no recovery transaction and no transaction state
@@ -117,7 +126,6 @@
 -type options() :: #{
     coordinators := redwall_cstate:servers(),
     logs := pos_integer(),
-    replication := pos_integer(),
     recruit => fun((redwall_log:options()) -> {ok, term()} | {error, term()}),
     lock_timeout_ms => non_neg_integer(),
     %% The options of the Sequencer. See `redwall_sequencer'.
@@ -164,14 +172,16 @@
 %%   state during this recovery.</li>
 %% <li>`{error, {locked, Epoch}}': the Sequencer of a higher epoch locked a
 %%   LogServer of the previous epoch.</li>
-%% <li>`{error, {too_few_replies, Replies, Needed}}': fewer old LogServers
-%%   answered than the recovery needs.</li>
+%% <li>`{error, no_replies}': no LogServer of the previous epoch
+%%   answered.</li>
+%% <li>`{error, {partial_replication, Epoch}}': an earlier version of
+%%   redwall started the previous epoch `Epoch'. See "Epochs of an earlier
+%%   version".</li>
 %% <li>`{error, {copy_failed, Logs}}': the LogServers `Logs' answered the
-%%   lock and did not answer the read of their records, and a body is
-%%   missing.</li>
-%% <li>`{error, {missing_body, LSN}}': the recovery read every LogServer that
-%%   answered the lock, and none of them has the body of a record that the
-%%   recovery must copy.</li>
+%%   lock, and none of them answered the read of its records.</li>
+%% <li>`{error, {missing_record, LSN}}': a LogServer that answered the lock
+%%   does not have every record that the recovery must copy. `LSN' is the
+%%   Recovery Version.</li>
 %% <li>`{error, {recruit, Reason}}': a new LogServer did not start.</li>
 %% <li>`{error, {write_unknown, Reason}}': the write of the new log system
 %%   to the coordinated state had no answer. The coordinated state has the
@@ -181,8 +191,8 @@
 %% </ul>
 -spec recover(options()) -> {ok, result()} | {error, term()}.
 recover(
-    Options = #{coordinators := Coordinators, logs := LogCount, replication := Replication}
-) when is_integer(LogCount), is_integer(Replication), Replication >= 1, Replication =< LogCount ->
+    Options = #{coordinators := Coordinators, logs := LogCount}
+) when is_integer(LogCount), LogCount >= 1 ->
     Timeout = maps:get(cstate_timeout_ms, Options, ?CSTATE_TIMEOUT_MS),
     Owner = make_ref(),
     maybe
@@ -193,7 +203,6 @@ recover(
         LogSystem = #{
             epoch => Epoch,
             logs => Logs,
-            replication => Replication,
             durability => redwall_log:durability()
         },
         write_log_system(LogSystem, Ended, Owner, Options)
@@ -211,20 +220,28 @@ end_previous_epoch(_Epoch, #{current := undefined}, _Options) ->
     }};
 end_previous_epoch(
     Epoch,
-    #{current := Previous = #{logs := OldLogs, replication := OldReplication}},
+    #{current := Previous = #{logs := OldLogs}},
     Options
 ) ->
-    Needed = length(OldLogs) - OldReplication + 1,
     LockTimeoutMs = maps:get(lock_timeout_ms, Options, ?LOCK_TIMEOUT_MS),
     case lock_logs(OldLogs, Epoch, LockTimeoutMs) of
-        {ok, Replies} when length(Replies) >= Needed ->
-            ended_epoch(Replies);
+        {ok, []} ->
+            reset(Epoch, Previous, Options);
         {ok, Replies} ->
-            TooFew = {error, {too_few_replies, length(Replies), Needed}},
-            reset(Epoch, Previous, TooFew, Options);
+            case is_partial(Previous) of
+                true -> {error, {partial_replication, maps:get(epoch, Previous)}};
+                false -> ended_epoch(Replies)
+            end;
         {error, Locked} ->
             {error, Locked}
     end.
+
+%% Whether a LogServer of the epoch can lack the body of a record. See
+%% "Epochs of an earlier version" in the module documentation.
+is_partial(#{logs := Logs, replication := Replication}) ->
+    Replication < length(Logs);
+is_partial(_LogSystem) ->
+    false.
 
 %% Sends a lock to every old LogServer, and collects the answers until
 %% every LogServer has answered or the time has passed. A LogServer that is
@@ -311,38 +328,45 @@ ended_epoch(Replies) ->
         }}
     end.
 
-%% Reads the records with `PEV < LSN =< RecoveryVersion' from the
+%% Reads the records with `PEV < LSN =< RecoveryVersion' from one of the
 %% LogServers that answered the lock. Every one of these LogServers has a
-%% DV at or above the Recovery Version, so every one of them has every LSN
-%% of the range. The body of a record is on the LogServers that replicate
-%% the record.
+%% DV at or above the Recovery Version, so every one of them has every
+%% record of the range. A LogServer discards no record above the PEV (see
+%% "Pop" in `redwall_log').
 %%
-%% A LogServer can fail between its answer to the lock and the read. If a
-%% body is then missing, the error is `copy_failed', and a later recovery
-%% can succeed. The error is `missing_body' only if the recovery read every
-%% LogServer that answered the lock. `NoLoss' of the model states that this
-%% case does not occur.
+%% A LogServer can fail between its answer to the lock and the read. The
+%% recovery then reads the next LogServer.
 copy_records(_Logs, PEV, RecoveryVersion) when RecoveryVersion =< PEV ->
     {ok, []};
 copy_records(Logs, PEV, RecoveryVersion) ->
-    {Bodies, Failed} = peek_logs(Logs, {PEV, RecoveryVersion}, #{}, []),
-    Records = lists:sort(maps:to_list(Bodies)),
-    WithoutBody = [LSN || {LSN, empty} <- Records],
-    copied_records(Records, WithoutBody, Failed, RecoveryVersion).
+    copy_records(Logs, PEV, RecoveryVersion, Logs).
 
-%% Returns the body of each LSN of the range that a LogServer has, and the
-%% LogServers that did not answer, with the last LogServer first.
-peek_logs([], _Range, Bodies, Failed) ->
-    {Bodies, Failed};
-peek_logs([Log | Rest], Range, Bodies, Failed) ->
-    case peek_log(Log, Range) of
+copy_records([], _PEV, _RecoveryVersion, Failed) ->
+    {error, {copy_failed, Failed}};
+copy_records([Log | Rest], PEV, RecoveryVersion, All) ->
+    case peek_log(Log, PEV, RecoveryVersion) of
         {ok, Records} ->
-            peek_logs(Rest, Range, merge_bodies(Records, Bodies), Failed);
+            complete_records(Records, PEV, RecoveryVersion);
         failed ->
-            peek_logs(Rest, Range, Bodies, [Log | Failed])
+            copy_records(Rest, PEV, RecoveryVersion, All)
     end.
 
-peek_log(Log, {PEV, RecoveryVersion}) ->
+%% The first record follows a record at or below the PEV, and the last
+%% record is the Recovery Version. Another result shows that the LogServer
+%% has discarded a record that the recovery must copy, which is a defect.
+complete_records(Records = [{_First, Previous, _Body} | _], PEV, RecoveryVersion) when
+    Previous =< PEV
+->
+    case lists:last(Records) of
+        {RecoveryVersion, _, _} ->
+            {ok, [{LSN, Body} || {LSN, _Prev, Body} <- Records]};
+        _Earlier ->
+            {error, {missing_record, RecoveryVersion}}
+    end;
+complete_records(_Incomplete, _PEV, RecoveryVersion) ->
+    {error, {missing_record, RecoveryVersion}}.
+
+peek_log(Log, PEV, RecoveryVersion) ->
     try
         redwall_log:ref(Log) =/= undefined andalso
             redwall_log:peek(redwall_log:ref(Log), PEV, RecoveryVersion)
@@ -356,74 +380,41 @@ peek_log(Log, {PEV, RecoveryVersion}) ->
             failed
     end.
 
-%% A LogServer that does not replicate a record has the record with an
-%% empty body. An empty body does not replace the body of another
-%% LogServer.
-merge_bodies([], Bodies) ->
-    Bodies;
-merge_bodies([{LSN, _Prev, empty} | Rest], Bodies) ->
-    merge_bodies(Rest, maps:merge(#{LSN => empty}, Bodies));
-merge_bodies([{LSN, _Prev, Body} | Rest], Bodies) ->
-    merge_bodies(Rest, Bodies#{LSN => Body}).
-
-copied_records(Records = [_ | _], [], _Failed, _RecoveryVersion) ->
-    {ok, Records};
-copied_records(_Records, _WithoutBody, Failed = [_ | _], _RecoveryVersion) ->
-    {error, {copy_failed, lists:reverse(Failed)}};
-copied_records([], [], [], RecoveryVersion) ->
-    {error, {missing_body, RecoveryVersion}};
-copied_records(_Records, [LSN | _], [], _RecoveryVersion) ->
-    {error, {missing_body, LSN}}.
-
 %% Resets the database after the loss of the LogServers of the previous
 %% epoch `Previous', if those LogServers keep their records in memory.
-%% See "Reset" in the module documentation. `TooFew' is the result without
-%% a reset.
+%% See "Reset" in the module documentation.
 %%
 %% The records of a LogServer in memory are lost when its process stops. A
 %% LogServer with a disk would have its records when it starts again, so
 %% the recovery would wait for it.
-reset(Epoch, Previous, TooFew, Options) ->
+reset(Epoch, Previous, Options) ->
     InMemory = maps:get(durability, Previous, memory) =:= memory,
     case maps:get(reset_after_log_loss, Options, InMemory) of
         true ->
-            reset_if_logs_lost(Epoch, Previous, TooFew, Options);
+            reset_if_logs_lost(Epoch, Previous, Options);
         false ->
-            TooFew
+            {error, no_replies}
     end.
 
-reset_if_logs_lost(Epoch, Previous, TooFew, Options) ->
-    #{logs := OldLogs, replication := OldReplication} = Previous,
+reset_if_logs_lost(Epoch, Previous = #{logs := OldLogs}, Options) ->
     Timeout = maps:get(cstate_timeout_ms, Options, ?CSTATE_TIMEOUT_MS),
-    LostCount = count_lost_logs(OldLogs, Timeout, 0),
-    case LostCount >= OldReplication of
+    case lists:all(fun(Log) -> redwall_log:lost(Log, Timeout) end, OldLogs) of
         true ->
-            write_reset(Epoch, Previous, LostCount, Options);
+            write_reset(Epoch, Previous, Options);
         false ->
-            TooFew
+            {error, no_replies}
     end.
 
-count_lost_logs([], _Timeout, Count) ->
-    Count;
-count_lost_logs([Log | Rest], Timeout, Count) ->
-    case redwall_log:lost(Log, Timeout) of
-        true ->
-            count_lost_logs(Rest, Timeout, Count + 1);
-        false ->
-            count_lost_logs(Rest, Timeout, Count)
-    end.
-
-write_reset(Epoch, Previous, LostCount, Options = #{coordinators := Coordinators}) ->
-    #{epoch := LostEpoch, logs := OldLogs, replication := OldReplication} = Previous,
+write_reset(Epoch, Previous, Options = #{coordinators := Coordinators}) ->
+    #{epoch := LostEpoch, logs := OldLogs} = Previous,
     Timeout = maps:get(cstate_timeout_ms, Options, ?CSTATE_TIMEOUT_MS),
     case redwall_cstate:reset(Coordinators, Epoch, maps:get(owner, Options), Timeout) of
         ok ->
             logger:warning(
-                "redwall: the database is reset. ~b of ~b LogServers of the epoch ~b do not "
-                "run, and each record is on ~b of them. "
-                "The LogServers keep their records in memory, so records of the epoch are "
+                "redwall: the database is reset. None of the ~b LogServers of the epoch ~b "
+                "runs. The LogServers keep their records in memory, so records of the epoch are "
                 "lost. The epoch ~b starts without data.",
-                [LostCount, length(OldLogs), LostEpoch, OldReplication, Epoch]
+                [length(OldLogs), LostEpoch, Epoch]
             ),
             {ok, #{
                 previous_epoch_end_version => 0,

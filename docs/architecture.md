@@ -94,7 +94,7 @@ redwall that is not in the paper.
 | Topic | redwall | FoundationDB |
 |---|---|---|
 | Records of a LogServer (*) | In memory, with every storage engine | On disk |
-| LogServers that receive the body of a record | The Proxy chooses them from the LSN | Chosen from the tags of the record |
+| LogServers that receive the body of a record | Every LogServer of the epoch. No replication degree | k LogServers, chosen from the tags of the record |
 | Data of a StorageServer (*) | In memory, with the storage engine `ets`. redwall has the interface of a storage engine ([redwall_storage_engine](../src/redwall_storage_engine.erl)) and no engine on a disk | The versions of the MVCC window in memory, and older data in a storage engine on a disk |
 | Division of the key space | Each StorageServer has every key | Shards, each with a team of StorageServers |
 | Source of the log systems for a StorageServer (*) | The coordinated state | The ClusterController |

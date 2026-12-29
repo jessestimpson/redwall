@@ -20,7 +20,7 @@ two_nodes() ->
     {ok, _} = application:ensure_all_started(redwall),
     {ok, CState} = redwall_cstate_local:start(#{}),
     Servers = {local, CState},
-    Options = #{coordinators => Servers, logs => 3, replication => 2, lock_timeout_ms => 200, versions_per_second => 0},
+    Options = #{coordinators => Servers, logs => 3, lock_timeout_ms => 200, versions_per_second => 0},
     {ok, Proxy} = redwall_epoch:start(Options),
     {ok, First} = redwall_storage:start(#{coordinators => Servers, poll_ms => 5}),
     %% The test controls the second node through its standard input and
@@ -82,7 +82,7 @@ lost_connection() ->
     {ok, _} = application:ensure_all_started(redwall),
     {ok, CState} = redwall_cstate_local:start(#{}),
     Servers = {local, CState},
-    Options = #{coordinators => Servers, logs => 3, replication => 2, lock_timeout_ms => 200, versions_per_second => 0},
+    Options = #{coordinators => Servers, logs => 3, lock_timeout_ms => 200, versions_per_second => 0},
     {ok, Ended} = redwall_epoch:start(Options),
     {ok, 2} = redwall_epoch:commit(Ended, #{writes => [{x, 1}]}),
     Logs = log_pids(Servers),
@@ -146,7 +146,7 @@ controller() ->
         ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, a, 1) end),
         %% A candidate on the second node watches the leader.
         {ok, B} = peer:call(Peer, redwall_cluster_controller, start, [Options]),
-        ok = await(fun() -> peer:call(Peer, redwall_cluster_controller, info, [B]) =:= #{role => candidate, term => 1, workers => [], storages => [], db_info => undefined} end, 100),
+        ok = await(fun() -> peer:call(Peer, redwall_cluster_controller, info, [B]) =:= #{role => candidate, term => 1, workers => [], storages => [], copies => undefined, allowed_copies => 0, db_info => undefined} end, 100),
         %% The leader stops. The candidate of the second node wins the
         %% election of term 2. Both workers register with it, and it
         %% recruits the epoch 2.

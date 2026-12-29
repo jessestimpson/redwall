@@ -202,6 +202,70 @@ rotation_test_() ->
         end)
     end}.
 
+%% ---------------------------------------------------------------------------
+%% Widening
+%% ---------------------------------------------------------------------------
+
+%% The first epoch has every LogServer on the first worker. Two more workers register within `widen_ms'. The leader
+%% recruits one epoch with 3 copies, and the epoch has the records of the
+%% first epoch.
+widening_test_() ->
+    {timeout, 60, fun() ->
+        with_controller(#{widen_ms => 200}, fun(Controller, CState) ->
+            W1 = fake(Controller, w1, unset),
+            {recovered, #{epoch := 1, proxy := Proxy}} = next(recovered),
+            ?assertMatch(#{copies := 1, allowed_copies := 1}, redwall_cluster_controller:info(Controller)),
+            {ok, Committed} = redwall_epoch:commit(Proxy, #{mutations => [{set, a, 1}]}),
+            W2 = fake(Controller, w2, unset),
+            W3 = fake(Controller, w3, unset),
+            ok = await(fun() -> length(maps:get(workers, redwall_cluster_controller:info(Controller))) =:= 3 end, 100),
+            ?assertMatch(#{copies := 1, allowed_copies := 3}, redwall_cluster_controller:info(Controller)),
+            #{problems := Problems} = redwall_status:status(#{coordinators => {local, CState}}),
+            ?assert(lists:member({copies, 1, 3}, Problems)),
+            ?assertEqual({widening, 1, 3}, next(widening)),
+            {recruiting, 2, #{logs := Logs}} = next(recruiting),
+            ?assertEqual(lists:sort([W1, W2, W3]), lists:sort(Logs)),
+            {recovered, #{epoch := 2, reset := false, recovery_version := RV}} = next(recovered),
+            ?assert(RV >= Committed),
+            ?assertMatch(#{copies := 3, allowed_copies := 3}, redwall_cluster_controller:info(Controller)),
+            #{problems := Later} = redwall_status:status(#{coordinators => {local, CState}}),
+            ?assertEqual([], [P || P = {copies, _, _} <- Later]),
+            timer:sleep(400),
+            ?assertEqual(none, peek(widening)),
+            ?assertEqual(none, peek(recruiting))
+        end)
+    end}.
+
+%% A worker that registers and stops within `widen_ms' causes no recovery.
+widening_worker_stops_test_() ->
+    {timeout, 60, fun() ->
+        with_controller(#{widen_ms => 200}, fun(Controller, _CState) ->
+            _ = fake(Controller, w1, unset),
+            {recovered, #{epoch := 1}} = next(recovered),
+            W2 = fake(Controller, w2, unset),
+            ok = await(fun() -> length(maps:get(workers, redwall_cluster_controller:info(Controller))) =:= 2 end, 100),
+            exit(W2, kill),
+            ok = await(fun() -> length(maps:get(workers, redwall_cluster_controller:info(Controller))) =:= 1 end, 100),
+            timer:sleep(400),
+            ?assertEqual(none, peek(widening)),
+            ?assertMatch(#{db_info := #{epoch := 1}}, redwall_cluster_controller:info(Controller))
+        end)
+    end}.
+
+%% With `widen_ms => infinity', the leader does not widen an epoch.
+widening_off_test_() ->
+    {timeout, 60, fun() ->
+        with_controller(#{widen_ms => infinity}, fun(Controller, _CState) ->
+            _ = fake(Controller, w1, unset),
+            {recovered, #{epoch := 1}} = next(recovered),
+            _ = fake(Controller, w2, unset),
+            ok = await(fun() -> length(maps:get(workers, redwall_cluster_controller:info(Controller))) =:= 2 end, 100),
+            timer:sleep(100),
+            ?assertEqual(none, peek(widening)),
+            ?assertMatch(#{copies := 1, allowed_copies := 2, db_info := #{epoch := 1}}, redwall_cluster_controller:info(Controller))
+        end)
+    end}.
+
 %% A role does not start. The leader recruits again.
 start_failure_test_() ->
     {timeout, 60, fun() ->
@@ -360,7 +424,7 @@ lost_election_test_() ->
         try
             ok = proposed({elect, 0, Controller}),
             ok = await(
-                fun() -> redwall_cluster_controller:info(Controller) =:= #{role => candidate, term => 1, workers => [], storages => [], db_info => undefined} end,
+                fun() -> redwall_cluster_controller:info(Controller) =:= #{role => candidate, term => 1, workers => [], storages => [], copies => undefined, allowed_copies => 0, db_info => undefined} end,
                 100
             ),
             %% The coordinated state has the term 1 from now on, and
@@ -419,7 +483,7 @@ lost_answer_test_() ->
             ok = proposed({elect, 0, Controller}),
             ?assertMatch(#{role := candidate}, redwall_cluster_controller:info(Controller)),
             Stub ! {set, #{read => {1, Controller}}},
-            ok = await(fun() -> redwall_cluster_controller:info(Controller) =:= #{role => leader, term => 1, workers => [], storages => [], db_info => #{term => 1, epoch => undefined, proxies => [], storages => []}} end, 100)
+            ok = await(fun() -> redwall_cluster_controller:info(Controller) =:= #{role => leader, term => 1, workers => [], storages => [], copies => undefined, allowed_copies => 0, db_info => #{term => 1, epoch => undefined, proxies => [], storages => []}} end, 100)
         after
             exit(Controller, kill),
             exit(Stub, kill),
@@ -822,7 +886,7 @@ two_clusters_test_() ->
 
 %% The leader sends a pop to the LogServers when every StorageServer of
 %% the list of the coordinated state has answered, and the list has at
-%% least `replication' StorageServers.
+%% least 2 StorageServers.
 pop_test_() ->
     {timeout, 60, fun pop/0}.
 

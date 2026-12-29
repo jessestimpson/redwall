@@ -99,10 +99,10 @@ peace_faults_test_() ->
 %% The following tests show that TLC can reject a trace. Each test plants
 %% a defect and searches for a seed whose trace TLC rejects.
 
-%% A Proxy answers a client when the LogServers with the body have stored
-%% the record. The model requires every LogServer of the epoch.
-ack_replicas_is_rejected_test_() ->
-    {timeout, ?TIMEOUT, fun() -> rejected("ack-replicas", ack_replicas, "\"Ack\"") end}.
+%% A Proxy answers a client when all LogServers except one have stored the
+%% record. The model requires every LogServer of the epoch.
+ack_early_is_rejected_test_() ->
+    {timeout, ?TIMEOUT, fun() -> rejected("ack-early", ack_early, "\"Ack\"") end}.
 
 %% A Sequencer writes the coordinated state without the comparison of the
 %% recovery count.
@@ -121,12 +121,6 @@ no_push_order_is_rejected_test_() ->
 %% live. The model requires the confirmation of `Confirms' LogServers.
 no_confirm_is_rejected_test_() ->
     {timeout, ?TIMEOUT, fun() -> rejected("no-confirm", no_confirm, "\"ReadDone\"") end}.
-
-%% A recovery copies no record to the new LogServers. The model copies
-%% the records between the previous epoch's end version and the Recovery
-%% Version.
-no_copy_is_rejected_test_() ->
-    {timeout, ?TIMEOUT, fun() -> rejected("no-copy", no_copy, "\"data\"") end}.
 
 %% A StorageServer keeps the writes above the end version of an epoch. The
 %% StorageServer of the model removes them.

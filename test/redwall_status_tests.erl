@@ -45,17 +45,17 @@ backend_nodes() ->
         Options = #{coordinators => Backend, min_workers => 2, timeout => 300},
         Complete = fun() ->
             case redwall_status:status(Options) of
-                #{healthy := true, workers := #{registered := 3}, storages := #{current := 3}} -> true;
+                #{healthy := true, workers := #{registered := 3}, storages := #{current := 3}, logs := #{up := 3}} -> true;
                 _Incomplete -> false
             end
         end,
         ok = await(Complete, 500),
-        %% Each record is on 2 LogServers. The stop of any one node leaves
-        %% a LogServer with each record, 2 workers and 2 StorageServers.
-        %% The stop of 2 nodes can lose data.
+        %% The leader has widened the epoch to 3 LogServers. The stop of
+        %% any one node leaves 2 workers. The stop of any 2 nodes leaves a
+        %% LogServer with each record and a StorageServer.
         #{fault_tolerance := Tolerance} = Status = redwall_status:status(Options),
-        ?assertMatch(#{coordinators := #{total := 0, up := 0, majority := 0}, logs := #{replication := 2}}, Status),
-        ?assertEqual(#{max_node_failures_without_losing_data => 1, max_node_failures_without_losing_availability => 1, safe_to_stop => Nodes}, Tolerance),
+        ?assertMatch(#{coordinators := #{total := 0, up := 0, majority := 0}, logs := #{total := 3, up := 3}}, Status),
+        ?assertEqual(#{max_node_failures_without_losing_data => 2, max_node_failures_without_losing_availability => 1, safe_to_stop => Nodes}, Tolerance),
         %% The result is the same for `{local, Server}'.
         ?assertMatch(#{coordinators := #{majority := 0}, fault_tolerance := Tolerance}, redwall_status:status(Options#{coordinators => {local, CState}})),
         %% With `min_workers' of 3, no node can stop.

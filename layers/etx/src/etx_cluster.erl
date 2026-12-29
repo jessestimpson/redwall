@@ -63,12 +63,15 @@
 %%   option, redwall decides: it resets the database, because its
 %%   LogServers keep their records in memory. With `false', such a
 %%   cluster has no epoch, and a function of {@link etx} waits.</li>
-%% <li>`logs' and `replication': the number of LogServers of an epoch, and
-%%   the number of LogServers with each record. The defaults are 3 and
-%%   2. In a cluster of several nodes, each LogServer of an epoch is on a
+%% <li>`logs': the number of LogServers of an epoch. The default is 3.
+%%   Each LogServer has every record. In a cluster of several nodes, each LogServer of an epoch is on a
 %%   node of its own, so an epoch has at most one LogServer for each node
 %%   that runs. An epoch starts when 2 nodes run. In a cluster of one
 %%   node, every LogServer is on that node.</li>
+%% <li>`widen_ms': the time in milliseconds from the start of a node that
+%%   allows more LogServers until the start of an epoch with a LogServer on
+%%   that node. The default of redwall is 1,000. With `infinity', the
+%%   cluster does not start an epoch for that purpose.</li>
 %% <li>`automatic_idempotency': each transaction has an idempotency id of
 %%   redwall, so a transaction whose commit has no answer is not applied
 %%   a second time. The default is `true'. With `false', a function of
@@ -92,7 +95,7 @@
 %%   tables. The coordinators keep the coordinated state on disk, so the
 %%   nodes form the same cluster again, and the recovery resets the
 %%   database, because no LogServer of the last epoch runs. The same
-%%   happens when 2 LogServers of one epoch are lost while other nodes
+%%   happens when every LogServer of one epoch is lost while other nodes
 %%   run: the cluster continues without its tables.</li>
 %% <li>A coordinator of peace whose directory is lost while the other coordinators
 %%   run does not become a member of the cluster again.</li>
@@ -119,7 +122,7 @@
     fresh => boolean(),
     reset_after_log_loss => boolean(),
     logs => pos_integer(),
-    replication => pos_integer(),
+    widen_ms => timeout(),
     automatic_idempotency => boolean(),
     storage_copy => boolean(),
     storage => boolean()
@@ -180,7 +183,6 @@ options(Name, Options) ->
         dir => filename:join(filename:basedir(user_cache, "etx"), NodeDir),
         fresh => false,
         logs => 3,
-        replication => 2,
         automatic_idempotency => true,
         storage_copy => true,
         storage => true
@@ -288,7 +290,7 @@ former_children([Id | _Rest], Coordinators) ->
 %% The option `proxy' of the candidate has an option of the process of an
 %% epoch, for its recovery.
 worker_child(Name, Options = #{coordinators := Coordinators}) ->
-    Candidate = (maps:with([logs, replication, min_workers], Options))#{
+    Candidate = (maps:with([logs, min_workers, widen_ms], Options))#{
         proxy => maps:with([reset_after_log_loss], Options)
     },
     WorkerOptions = #{

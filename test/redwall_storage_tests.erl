@@ -4,7 +4,7 @@
 
 %% Each test has a new `redwall_cstate_local' process as the coordinated
 %% state, with
-%% 3 LogServers and a replication degree of 2.
+%% 3 LogServers.
 storage_test_() ->
     {foreach, fun setup/0, fun cleanup/1, [
         fun(Servers) -> {timeout, 30, fun() -> reads(Servers) end} end,
@@ -174,7 +174,7 @@ cleanup({local, CState}) ->
 %% Starts the process of a new epoch. Each commit version is
 %% the previous one plus 1.
 epoch(Servers) ->
-    Options = #{coordinators => Servers, logs => 3, replication => 2, lock_timeout_ms => 200, versions_per_second => 0},
+    Options = #{coordinators => Servers, logs => 3, lock_timeout_ms => 200, versions_per_second => 0},
     {ok, Proxy} = redwall_epoch:start(Options),
     {ok, #{log_system := #{logs := Logs}}} = redwall_epoch:recovered(Proxy),
     {Proxy, Logs}.
@@ -359,7 +359,7 @@ all_data(Storage) ->
 %% Two transactions of one batch write the key `x'. A read returns the
 %% write of the transaction with the higher index.
 batch(Servers) ->
-    Options = #{coordinators => Servers, logs => 3, replication => 2, lock_timeout_ms => 200, versions_per_second => 0},
+    Options = #{coordinators => Servers, logs => 3, lock_timeout_ms => 200, versions_per_second => 0},
     {ok, Proxy} = redwall_epoch:start(Options#{batch_ms => 300, batch_idle => false}),
     Storage = storage(Servers),
     Self = self(),
@@ -418,7 +418,7 @@ rollback(Servers) ->
     {P1, [L1, L2, _L3]} = epoch(Servers),
     Storage = storage(Servers),
     {ok, 2} = redwall_epoch:commit(P1, #{writes => [{x, 1}]}),
-    [{ok, 3} = redwall_log:push(redwall_log:ref(L), 1, 2, 3, 2, {body, [{x, discarded}]}) || L <- [L1, L2]],
+    [{ok, 3} = redwall_log:push(redwall_log:ref(L), 1, 2, 3, 2, [{x, discarded}]) || L <- [L1, L2]],
     ok = await_version(Storage, 3),
     {P2, _} = epoch(Servers),
     %% The Recovery Version is 2. The recovery transaction of epoch 2 has
@@ -528,7 +528,7 @@ watches(Servers) ->
     %% and the StorageServer answers the watch.
     {ok, 7} = redwall_epoch:commit(P1, #{writes => [{x, w}]}),
     {ok, 8} = redwall_epoch:commit(P1, #{writes => [{x, z}]}),
-    [{ok, 9} = redwall_log:push(redwall_log:ref(L), 1, 8, 9, 8, {body, {batch, [[{set, x, w}]]}}) || L <- [L1, L2]],
+    [{ok, 9} = redwall_log:push(redwall_log:ref(L), 1, 8, 9, 8, {batch, [[{set, x, w}]]}) || L <- [L1, L2]],
     ok = await_version(Storage, 9),
     ?assertEqual({ok, w}, redwall_storage:read(Storage, x, 9)),
     E = watcher(Storage, x, {ok, w}, 7),
@@ -587,7 +587,7 @@ starts_late(Servers) ->
 %% record.
 small_tail_answers(Servers) ->
     Recruit = fun(LogOptions) -> redwall_log:start(LogOptions#{tail_bytes => 1}) end,
-    Options = #{coordinators => Servers, logs => 3, replication => 2, lock_timeout_ms => 200, versions_per_second => 0, recruit => Recruit},
+    Options = #{coordinators => Servers, logs => 3, lock_timeout_ms => 200, versions_per_second => 0, recruit => Recruit},
     Commit = fun(Proxy, Keys) -> lists:last([element(2, {ok, _} = redwall_epoch:commit(Proxy, #{writes => [{K, K}]})) || K <- Keys]) end,
     {ok, P1} = redwall_epoch:start(Options),
     _ = Commit(P1, lists:seq(1, 50)),
@@ -799,7 +799,7 @@ await_copy(Storage, N) ->
 %% database, and the StorageServer removes its data. The LogServers keep
 %% their records in memory, so the reset is the default.
 reset(Servers) ->
-    Options = #{coordinators => Servers, logs => 3, replication => 2, lock_timeout_ms => 200, versions_per_second => 0},
+    Options = #{coordinators => Servers, logs => 3, lock_timeout_ms => 200, versions_per_second => 0},
     {Proxy1, Logs1} = epoch(Servers),
     Storage = storage(Servers),
     {ok, _} = redwall_epoch:commit(Proxy1, #{mutations => [{set, a, 1}, {set, b, 1}]}),
@@ -822,7 +822,7 @@ reset(Servers) ->
     exit(Proxy2, kill),
     [exit(Pid, kill) || {_Id, Pid} <- Logs2],
     {ok, Proxy3} = redwall_epoch:start(Options#{reset_after_log_loss => false}),
-    ?assertExit({{shutdown, {recovery, {too_few_replies, 0, 2}}}, _}, redwall_epoch:recovered(Proxy3)),
+    ?assertExit({{shutdown, {recovery, no_replies}}, _}, redwall_epoch:recovered(Proxy3)),
     ?assertMatch({ok, #{generation := 0, current := #{epoch := 2}}}, redwall_cstate:read(Servers)),
     %% Without the option, the recovery resets the database: the
     %% coordinated state has the new log system only, and the next

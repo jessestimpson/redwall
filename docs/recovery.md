@@ -6,13 +6,13 @@ section 2.4.4):
 1. The Sequencer reads the coordinated state and locks it. The new
    recovery count is the epoch of the Sequencer.
 2. The Sequencer locks every LogServer of the previous epoch. The recovery
-   needs more than m - k answers, where m is the number of LogServers of
-   the previous epoch and k is the replication degree.
+   needs the answer of one LogServer, because every LogServer stores every
+   record.
 3. The Sequencer computes the previous epoch's end version (PEV) as the
    maximum of the KCVs, and the Recovery Version (RV) as the minimum of the
    DVs.
-4. The Sequencer reads the records above the PEV, up to the RV, from the
-   LogServers that answered.
+4. The Sequencer reads the records above the PEV, up to the RV, from one
+   LogServer that answered.
 5. The Sequencer recruits the LogServers of the new epoch. Each new
    LogServer starts with the DV RV, the KCV PEV and the records of step 4.
 6. The Sequencer writes the new log system to the coordinated state.
@@ -74,10 +74,10 @@ source.
 
 This section holds for a cluster with the storage engine `ets`, which
 is the only engine of redwall. A LogServer of such a cluster keeps its
-records in memory. When `replication` LogServers of an epoch do not run, a record of that epoch can be on no LogServer, and
-no recovery can end the epoch. This is the state of a cluster after the
-stop of every node, and after the stop of a second node before the
-cluster has recovered from the stop of the first.
+records in memory. When no LogServer of an epoch runs, the records of that
+epoch are lost, and no recovery can end the epoch. This is the state of a
+cluster after the stop of every node with a LogServer of the epoch, before a
+recovery has ended the epoch.
 
 The recovery then resets the database
 ([redwall_recovery](../src/redwall_recovery.erl), "Reset"). The reset
@@ -85,7 +85,7 @@ depends on the kind of LogServer of the previous epoch. The log system of
 the coordinated state has the kind in the key `durability`, from
 `redwall_log:durability/0`.
 
-| `durability` | Records of a LogServer after its process stops | Recovery after the loss of `replication` LogServers |
+| `durability` | Records of a LogServer after its process stops | Recovery after the loss of every LogServer |
 |---|---|---|
 | `memory` | Lost | Resets the database |
 | `disk` (no such LogServer exists yet) | Kept | Waits for the LogServers |
@@ -97,7 +97,7 @@ The steps of a reset are:
    answers that it does not run. A node that does not answer can be cut
    off. If every node returns with a new name, no node answers, and the
    recovery does not reset the database.
-2. If at least `replication` LogServers are lost, the recovery removes
+2. If every LogServer is lost, the recovery removes
    every log system from the coordinated state and raises its
    generation.
 3. The recovery continues as the first recovery of a database, and the
@@ -114,7 +114,7 @@ A reset is reported in three places:
   the key `generation`.
 
 The option `reset_after_log_loss => false` of the process of an epoch
-turns the reset off. The recovery then fails with `too_few_replies`, and
+turns the reset off. The recovery then fails with `no_replies`, and
 the cluster has no epoch.
 
 - The data of the database is lost by a reset. With the storage engine
@@ -128,3 +128,15 @@ the cluster has no epoch.
 - The Resolver rejects a transaction with a read version at or above its
   commit version, so a transaction of the time before a reset does not
   commit after it.
+
+## Epochs of an earlier version
+
+An earlier version of redwall had a replication degree, and a LogServer could
+store a record without its body. The log system of such an epoch has the key
+`replication` in the coordinated state. One LogServer of the epoch is not
+sufficient for a recovery if the value is below the number of LogServers.
+
+The recovery does not read the records of such an epoch. It fails with
+`{partial_replication, Epoch}` while a LogServer of the epoch answers. An
+upgrade from such a version needs the stop of every node. The recovery then
+finds every LogServer lost and resets the database.

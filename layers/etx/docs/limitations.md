@@ -13,11 +13,12 @@ starts again without its tables. The coordinators keep the coordinated state
 on disk, so the nodes form the same cluster, and the recovery resets the
 database, because no LogServer of the last epoch runs.
 
-**Loss of 2 LogServers.** The same reset happens when 2 LogServers of one
-epoch are lost while other nodes run, for example when a second node stops
-before the cluster has recovered from the stop of the first. The cluster then
-continues without its tables. `etx:status/0` reports when a node can stop
-without this loss.
+**Loss of every LogServer of an epoch.** The same reset happens when every
+LogServer of one epoch is lost while other nodes run. An epoch has a LogServer
+on each node that ran at its start, up to `logs` (default 3). An epoch that
+started with one node has its LogServers on that node only, until the
+ClusterController has started an epoch with more nodes (`widen_ms`).
+`etx:status/0` reports when a node can stop without this loss.
 
 **Restart of the nodes.** The nodes of a cluster can be restarted one after
 another without the loss of the tables only with a wait between two restarts.
@@ -28,8 +29,7 @@ another without the loss of the tables only with a wait between two restarts.
 
 **One of three nodes.** With one of three nodes, a cluster has no epoch, and a
 function waits. The tables are kept if that node runs until another node has
-started again, and if the second node stopped after the cluster had a new
-epoch. `etx:status/0` does not list the second node in `safe_to_stop`.
+started again, and if it has a LogServer of the last epoch. `etx:status/0` does not list the second node in `safe_to_stop`.
 
 **Cluster without an epoch.** A function waits without a limit of time while
 the cluster has no epoch. A cluster that cannot start an epoch, for example

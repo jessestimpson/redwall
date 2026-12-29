@@ -391,7 +391,11 @@ functions. The remaining parts, in the planned order:
 - Validate the traces of the simulation runs with sessions against
   `formal/Session.tla`: 380 runs, and 8 planted defects that TLC rejects.
 - Start a cluster again after the stop of every node: a recovery that finds
-  `replication` LogServers of the previous epoch lost resets the database.
+  every LogServer of the previous epoch lost resets the database.
+- Store each record on every LogServer of the epoch, and remove the replication
+  degree.
+- Recruit a new epoch when the registered workers allow LogServers on more
+  nodes than the epoch has.
 - Copy the data of a StorageServer from another StorageServer, so that a new
   StorageServer does not need every record of the LogServers of every epoch.
 - Discard the records of a LogServer that every StorageServer has stored (the
@@ -441,13 +445,9 @@ node of the cluster. See [etx](layers/etx).
       records of a LogServer at or below its Known Committed Version and
       at or below the version of the StorageServer. The model has no
       pop.
-- [ ] Model the copy of records to a subset of the new LogServers. The
-      model copies each record to every new LogServer.
-- [ ] Reduce the time of the Recovery configs with 3 epochs, which is
-      about 4 hours. Until then, run them as `formal/README.md` states
-      under "When to run TLC".
-- [ ] Extend trace validation to the LogServer that answers a
-      confirmation, and to a StorageServer after a copy from a peer.
+- [ ] Add the copy of records to the new LogServers to `formal/Recovery.tla`.
+      The simulation checks the copy on the code.
+- [ ] Extend trace validation to a StorageServer after a copy from a peer.
 - [ ] Find the two planted defects of the direct read that the runs with
       preemption points do not find: the version that is published
       before the rows, and the read without the second read of the row.
@@ -472,8 +472,6 @@ node of the cluster. See [etx](layers/etx).
   `make trace`, for the logging protocol and the recovery of `Recovery.tla`.
 - Extend trace validation to the requests for a read version and to the
   StorageServer of `Recovery.tla`.
-- Compare, in trace validation, the records that a recovery copies to the new
-  LogServers.
 - Use keys of several types in the simulation, also keys that are equal and
   not identical.
 - Add unit tests for `redwall_status` in redwall.

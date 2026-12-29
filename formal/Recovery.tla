@@ -37,8 +37,10 @@
 (*     Resolver.tla models the Resolver.                                   *)
 (*   - keys and values. The StorageServer of the model has a set of        *)
 (*     applied records.                                                    *)
-(*   - tags. A log record has a set of K LogServers that store the body    *)
-(*     of the record.                                                      *)
+(*   - tags. Every LogServer of an epoch stores every record, as in        *)
+(*     redwall. In the paper, k of the m LogServers store a record.        *)
+(*   - the copy of records to new LogServers. The invariants `copied' and  *)
+(*     `body_available' of the simulation check the copy.                  *)
 (*   - the content of the recovery transaction and the transaction state   *)
 (*     store.                                                              *)
 (*   - the clock. An LSN is the previous LSN plus 1.                       *)
@@ -48,16 +50,12 @@
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS
-    Logs,        \* the ids of the LogServers of one epoch (m LogServers)
-    K,           \* the replication degree of a log record (k in the paper)
+    Logs,        \* the ids of the LogServers of one epoch
     MaxEpoch,    \* bound: the highest epoch
     MaxVersion,  \* bound: the highest LSN
-    AckAll,      \* TRUE: a Proxy answers a client after every LogServer of
-                 \*   the epoch has persisted the LSN.
-                 \* FALSE: a Proxy answers after the K LogServers that store
-                 \*   the body have persisted the LSN. This is unsafe.
-    MinReplies,  \* the number of old LogServers that must answer a recovery.
-                 \*   The paper requires more than m - k replies.
+    Acks,        \* the number of LogServers that must persist an LSN before
+                 \*   a Proxy answers the client. The rule is every
+                 \*   LogServer. A lower number is unsafe.
     CasWrite,    \* TRUE: a Sequencer writes the coordinated state only if
                  \*   the recovery count is still the count that the
                  \*   Sequencer wrote. FALSE is unsafe.
@@ -72,14 +70,13 @@ CONSTANTS
                  \*   versions.
     Confirms,    \* the number of LogServers that must confirm that the
                  \*   epoch is live before a Proxy gives a read version.
-                 \*   The rule is K. A lower number is unsafe.
+                 \*   The rule is every LogServer. A lower number is unsafe.
     Reads,       \* the ids of the requests for a read version
     Storage,     \* TRUE: the model has the StorageServer
     Rollback     \* TRUE: the StorageServer removes the records above the
                  \*   end version of an epoch. FALSE is unsafe.
 
-ASSUME K \in 1..Cardinality(Logs)
-ASSUME MinReplies \in 1..Cardinality(Logs)
+ASSUME Acks \in 1..Cardinality(Logs)
 ASSUME Gap \in Nat \ {0}
 ASSUME Confirms \in 0..Cardinality(Logs)
 
@@ -102,8 +99,7 @@ VARIABLES
     first,     \* first[e]: the LSN of the recovery transaction, or 0
     live,      \* live[e]: the read version of the Sequencer
     \* The log records of each epoch.
-    rep,       \* rep[e][v]: the LogServers that store the body of LSN v.
-               \*   The empty set means that v is not assigned in e.
+    sent,      \* sent[e]: the LSNs that the Sequencer of e assigned
     prevOf,    \* prevOf[e][v]: the previous LSN, sent with LSN v
     kcvOf,     \* kcvOf[e][v]: the KCV of the Proxy, sent with LSN v
     \* The Proxy of each epoch.
@@ -111,7 +107,6 @@ VARIABLES
     \* The LogServers of each epoch.
     dv,        \* dv[e][l]: the Durable Version
     kcv,       \* kcv[e][l]: the maximum KCV received
-    data,      \* data[e][l]: the LSNs whose body the LogServer stores
     stop,      \* stop[e][l]: the epoch that stopped the LogServer, or 0
     \* The requests of clients for a read version.
     rEpoch,    \* rEpoch[r]: the epoch of the Proxy that r asked, or 0
@@ -126,17 +121,16 @@ VARIABLES
     \* History variables.
     succ,      \* succ[e]: the epoch that ended epoch e, or 0
     acked,     \* <<e, v>>: the Proxy of e answered "committed" for LSN v
-    lost,      \* <<e, v>>: a recovery kept LSN v of epoch e and found no body
     given,     \* the read versions that a Sequencer has had
     rSeen      \* rSeen[r]: the highest acknowledged LSN when r started
 
-logVars  == <<rep, prevOf, kcvOf, dv, kcv, data, stop>>
+logVars  == <<sent, prevOf, kcvOf, dv, kcv, stop>>
 csVars   == <<csCount, csCur, csEnded, csEnd, succ>>
 seqVars  == <<phase, old, replied, pev, rv, last, first, live, given>>
 readVars == <<rEpoch, rConf, rSeq, rVer, rSeen>>
 ssVars   == <<ssEpoch, ssVersion, ssApplied, ssRolled>>
 
-vars == <<logVars, csVars, seqVars, readVars, ssVars, pkcv, acked, lost>>
+vars == <<logVars, csVars, seqVars, readVars, ssVars, pkcv, acked>>
 
 Max(S) == CHOOSE x \in S : \A y \in S : y <= x
 Min(S) == CHOOSE x \in S : \A y \in S : x <= y
@@ -165,16 +159,14 @@ TypeOK ==
     /\ ssVersion \in 0..MaxVersion
     /\ ssApplied \subseteq Epochs \X Versions
     /\ ssRolled \in BOOLEAN
-    /\ rep \in [Epochs -> [Versions -> SUBSET Logs]]
+    /\ sent \in [Epochs -> SUBSET Versions]
     /\ prevOf \in [Epochs -> [Versions -> 0..MaxVersion]]
     /\ kcvOf \in [Epochs -> [Versions -> 0..MaxVersion]]
     /\ pkcv \in [Epochs -> 0..MaxVersion]
     /\ dv \in [Epochs -> [Logs -> 0..MaxVersion]]
     /\ kcv \in [Epochs -> [Logs -> 0..MaxVersion]]
-    /\ data \in [Epochs -> [Logs -> SUBSET Versions]]
     /\ stop \in [Epochs -> [Logs -> 0..MaxEpoch]]
     /\ acked \subseteq Epochs \X Versions
-    /\ lost \subseteq Epochs \X Versions
 
 \* Epoch 1 is the first transaction system. In the initial state, its
 \* Sequencer has written the coordinated state and has not sent the recovery
@@ -203,16 +195,14 @@ Init ==
     /\ ssVersion = 0
     /\ ssApplied = {}
     /\ ssRolled = FALSE
-    /\ rep = [e \in Epochs |-> [v \in Versions |-> {}]]
+    /\ sent = [e \in Epochs |-> {}]
     /\ prevOf = [e \in Epochs |-> [v \in Versions |-> 0]]
     /\ kcvOf = [e \in Epochs |-> [v \in Versions |-> 0]]
     /\ pkcv = [e \in Epochs |-> 0]
     /\ dv = [e \in Epochs |-> [l \in Logs |-> 0]]
     /\ kcv = [e \in Epochs |-> [l \in Logs |-> 0]]
-    /\ data = [e \in Epochs |-> [l \in Logs |-> {}]]
     /\ stop = [e \in Epochs |-> [l \in Logs |-> 0]]
     /\ acked = {}
-    /\ lost = {}
 
 -----------------------------------------------------------------------------
 (* The commit path. Paper, sections 2.4.1 and 2.4.3.                       *)
@@ -224,19 +214,18 @@ First(n) == IF rv[n] = 0 THEN 1 ELSE rv[n] + Gap
 \* The Sequencer of epoch n sends the recovery transaction to every
 \* LogServer of the epoch. Its previous LSN is the Recovery Version, and its
 \* KCV is the previous epoch's end version. Paper, section 2.4.4.
-RecoveryTxn(n, R) ==
+RecoveryTxn(n) ==
     /\ phase[n] = "written"
     /\ first[n] = 0
-    /\ Cardinality(R) = K
     /\ First(n) <= MaxVersion
     /\ LET v == First(n) IN
-        /\ rep' = [rep EXCEPT ![n][v] = R]
+        /\ sent' = [sent EXCEPT ![n] = @ \cup {v}]
         /\ prevOf' = [prevOf EXCEPT ![n][v] = rv[n]]
         /\ kcvOf' = [kcvOf EXCEPT ![n][v] = pev[n]]
         /\ last' = [last EXCEPT ![n] = v]
         /\ first' = [first EXCEPT ![n] = v]
     /\ UNCHANGED <<csVars, phase, old, replied, pev, rv, live, given, pkcv,
-                   dv, kcv, data, stop, acked, lost, readVars, ssVars>>
+                   dv, kcv, stop, acked, readVars, ssVars>>
 
 \* ACCEPTING_COMMITS. Every LogServer of epoch n has persisted the recovery
 \* transaction. The Sequencer starts to assign LSNs. Its read version is
@@ -249,43 +238,39 @@ Accept(n) ==
     /\ live' = [live EXCEPT ![n] = first[n]]
     /\ given' = given \cup {first[n]}
     /\ UNCHANGED <<csVars, logVars, old, replied, pev, rv, last, first, pkcv,
-                   acked, lost, readVars, ssVars>>
+                   acked, readVars, ssVars>>
 
 \* The Sequencer of epoch e assigns the next LSN. The Proxy sends the record
-\* to every LogServer of the epoch. The LogServers in R receive the body. The
-\* other LogServers receive an empty body. The record carries the previous
-\* LSN and the KCV of the Proxy.
+\* to every LogServer of the epoch. The record carries the previous LSN and
+\* the KCV of the Proxy.
 \*
 \* With LimitInFlight, the Sequencer assigns an LSN only if the LSN is less
 \* than Gap above its read version.
-Assign(e, R) ==
+Assign(e) ==
     /\ phase[e] = "accepting"
     /\ last[e] < MaxVersion
     /\ LimitInFlight => last[e] + 1 < live[e] + Gap
-    /\ Cardinality(R) = K
     /\ LET v == last[e] + 1 IN
-        /\ rep' = [rep EXCEPT ![e][v] = R]
+        /\ sent' = [sent EXCEPT ![e] = @ \cup {v}]
         /\ prevOf' = [prevOf EXCEPT ![e][v] = last[e]]
         /\ kcvOf' = [kcvOf EXCEPT ![e][v] = pkcv[e]]
         /\ last' = [last EXCEPT ![e] = v]
     /\ UNCHANGED <<csVars, phase, old, replied, pev, rv, first, live, given,
-                   pkcv, dv, kcv, data, stop, acked, lost, readVars, ssVars>>
+                   pkcv, dv, kcv, stop, acked, readVars, ssVars>>
 
 \* LogServer l of epoch e persists LSN v. A LogServer processes the records
 \* in the order of the LSNs, so the previous LSN of the record must be the
-\* Durable Version of the LogServer. A stopped LogServer accepts no record.
+\* Durable Version of the LogServer. The LogServer then has every record of
+\* the epoch up to its Durable Version. A stopped LogServer accepts no
+\* record.
 Persist(e, l, v) ==
-    /\ rep[e][v] # {}
+    /\ v \in sent[e]
     /\ stop[e][l] = 0
     /\ dv[e][l] = prevOf[e][v]
     /\ dv' = [dv EXCEPT ![e][l] = v]
     /\ kcv' = [kcv EXCEPT ![e][l] = IF kcvOf[e][v] > @ THEN kcvOf[e][v] ELSE @]
-    /\ data' = [data EXCEPT ![e][l] = IF l \in rep[e][v] THEN @ \cup {v} ELSE @]
-    /\ UNCHANGED <<csVars, seqVars, rep, prevOf, kcvOf, pkcv, stop, acked,
-                   lost, readVars, ssVars>>
-
-\* The LogServers that must persist LSN v before the Proxy answers.
-Required(e, v) == IF AckAll THEN Logs ELSE rep[e][v]
+    /\ UNCHANGED <<csVars, seqVars, sent, prevOf, kcvOf, pkcv, stop, acked,
+                   readVars, ssVars>>
 
 \* The Proxy of epoch e raises its KCV to LSN v, reports the LSN to the
 \* Sequencer, and answers "committed". The model joins the three steps.
@@ -295,16 +280,16 @@ Required(e, v) == IF AckAll THEN Logs ELSE rep[e][v]
 \* The recovery transaction has no client, and is not acknowledged.
 Ack(e, v) ==
     /\ phase[e] = "accepting"
-    /\ rep[e][v] # {}
+    /\ v \in sent[e]
     /\ v > first[e]
     /\ <<e, v>> \notin acked
-    /\ \A l \in Required(e, v) : dv[e][l] >= v
+    /\ Cardinality({l \in Logs : dv[e][l] >= v}) >= Acks
     /\ acked' = acked \cup {<<e, v>>}
     /\ pkcv' = [pkcv EXCEPT ![e] = IF v > @ THEN v ELSE @]
     /\ live' = [live EXCEPT ![e] = IF Report /\ v > @ THEN v ELSE @]
     /\ given' = IF Report THEN given \cup {v} ELSE given
     /\ UNCHANGED <<csVars, logVars, phase, old, replied, pev, rv, last, first,
-                   lost, readVars, ssVars>>
+                   readVars, ssVars>>
 
 -----------------------------------------------------------------------------
 (* Read versions. The rule is the rule of getLiveCommittedVersion and      *)
@@ -319,7 +304,7 @@ ReadStart(r, e) ==
     /\ phase[e] = "accepting"
     /\ rEpoch' = [rEpoch EXCEPT ![r] = e]
     /\ rSeen' = [rSeen EXCEPT ![r] = MaxAcked]
-    /\ UNCHANGED <<csVars, logVars, seqVars, pkcv, acked, lost, rConf, rSeq,
+    /\ UNCHANGED <<csVars, logVars, seqVars, pkcv, acked, rConf, rSeq,
                    rVer, ssVars>>
 
 \* LogServer l confirms that the epoch is live: no Sequencer has stopped
@@ -330,7 +315,7 @@ ReadConfirm(r, l) ==
     /\ l \notin rConf[r]
     /\ stop[rEpoch[r]][l] = 0
     /\ rConf' = [rConf EXCEPT ![r] = @ \cup {l}]
-    /\ UNCHANGED <<csVars, logVars, seqVars, pkcv, acked, lost, rEpoch, rSeq,
+    /\ UNCHANGED <<csVars, logVars, seqVars, pkcv, acked, rEpoch, rSeq,
                    rVer, rSeen, ssVars>>
 
 \* The Sequencer answers with its read version.
@@ -338,7 +323,7 @@ ReadSeq(r) ==
     /\ rEpoch[r] # 0
     /\ rSeq[r] = 0
     /\ rSeq' = [rSeq EXCEPT ![r] = live[rEpoch[r]]]
-    /\ UNCHANGED <<csVars, logVars, seqVars, pkcv, acked, lost, rEpoch, rConf,
+    /\ UNCHANGED <<csVars, logVars, seqVars, pkcv, acked, rEpoch, rConf,
                    rVer, rSeen, ssVars>>
 
 \* The Proxy answers the client.
@@ -347,24 +332,24 @@ ReadDone(r) ==
     /\ rVer[r] = 0
     /\ Cardinality(rConf[r]) >= Confirms
     /\ rVer' = [rVer EXCEPT ![r] = rSeq[r]]
-    /\ UNCHANGED <<csVars, logVars, seqVars, pkcv, acked, lost, rEpoch, rConf,
+    /\ UNCHANGED <<csVars, logVars, seqVars, pkcv, acked, rEpoch, rConf,
                    rSeq, rSeen, ssVars>>
 
 -----------------------------------------------------------------------------
 (* The StorageServer. Paper, sections 2.4.3 and 2.4.4.                     *)
 
 \* The StorageServer applies LSN v of the epoch that it reads. It has
-\* received the body from LogServer l. The previous LSN of the record is
+\* received the record from one LogServer. The previous LSN of the record is
 \* the version of the StorageServer. The StorageServer does not wait until
 \* every LogServer has persisted the record.
-SSApply(l, v) ==
+SSApply(v) ==
     /\ Storage
-    /\ rep[ssEpoch][v] # {}
-    /\ v \in data[ssEpoch][l]
+    /\ v \in sent[ssEpoch]
+    /\ \E l \in Logs : dv[ssEpoch][l] >= v
     /\ prevOf[ssEpoch][v] = ssVersion
     /\ ssVersion' = v
     /\ ssApplied' = ssApplied \cup {<<ssEpoch, v>>}
-    /\ UNCHANGED <<csVars, logVars, seqVars, pkcv, acked, lost, readVars,
+    /\ UNCHANGED <<csVars, logVars, seqVars, pkcv, acked, readVars,
                    ssEpoch, ssRolled>>
 
 \* The StorageServer learns from the coordinated state that the epoch that
@@ -385,7 +370,7 @@ SSFollow ==
         \/ /\ ssVersion = end
            /\ ssEpoch' = succ[ssEpoch]
            /\ UNCHANGED <<ssVersion, ssApplied, ssRolled>>
-    /\ UNCHANGED <<csVars, logVars, seqVars, pkcv, acked, lost, readVars>>
+    /\ UNCHANGED <<csVars, logVars, seqVars, pkcv, acked, readVars>>
 
 -----------------------------------------------------------------------------
 (* Recovery. Paper, section 2.4.4. The phase names in the comments are the *)
@@ -402,7 +387,7 @@ LockCState(n) ==
     /\ phase' = [phase EXCEPT ![n] = "locking"]
     /\ old' = [old EXCEPT ![n] = csCur]
     /\ UNCHANGED <<csCur, csEnded, csEnd, succ, logVars, replied, pev, rv,
-                   last, first, live, given, pkcv, acked, lost, readVars,
+                   last, first, live, given, pkcv, acked, readVars,
                    ssVars>>
 
 \* The Sequencer of epoch n stops LogServer l of the old epoch. The
@@ -414,61 +399,52 @@ LockLog(n, l) ==
     /\ stop' = [stop EXCEPT ![old[n]][l] = n]
     /\ replied' = [replied EXCEPT ![n] = @ \cup {l}]
     /\ UNCHANGED <<csVars, phase, old, pev, rv, last, first, live, given,
-                   rep, prevOf, kcvOf, pkcv, dv, kcv, data, acked, lost,
+                   sent, prevOf, kcvOf, pkcv, dv, kcv, acked,
                    readVars, ssVars>>
 
-\* RECRUITING. With enough answers, the Sequencer computes the PEV as the
-\* maximum of the KCVs and the RV as the minimum of the DVs.
+\* RECRUITING. With at least one answer, the Sequencer computes the PEV as
+\* the maximum of the KCVs and the RV as the minimum of the DVs. Every
+\* LogServer that answered has every record up to the RV. The paper requires
+\* more than m - k answers for m LogServers and a replication degree of k,
+\* which is one answer for k = m.
 Recruit(n) ==
     /\ phase[n] = "locking"
-    /\ Cardinality(replied[n]) >= MinReplies
+    /\ replied[n] # {}
     /\ pev' = [pev EXCEPT ![n] = Max({kcv[old[n]][l] : l \in replied[n]})]
     /\ rv' = [rv EXCEPT ![n] = Min({dv[old[n]][l] : l \in replied[n]})]
     /\ phase' = [phase EXCEPT ![n] = "recruited"]
     /\ UNCHANGED <<csVars, logVars, old, replied, last, first, live, given,
-                   pkcv, acked, lost, readVars, ssVars>>
+                   pkcv, acked, readVars, ssVars>>
 
 \* WRITING_CSTATE. The Sequencer of epoch n writes the new log system and
 \* the end of the old epoch to the coordinated state. The write is a
 \* compare-and-set on the recovery count. The Sequencer then sends the
 \* recovery transaction (RecoveryTxn) and accepts commits (Accept).
 \*
-\* The records of the old epoch in PEV + 1 .. RV are copied from the old
-\* LogServers that answered to the new LogServers. The model copies each record to every new
-\* LogServer. A record in that range whose body is on no LogServer that
-\* answered is added to `lost'.
+\* The new LogServers start with the RV as their DV and the PEV as their
+\* KCV.
 WriteCState(n) ==
     /\ phase[n] = "recruited"
     /\ CasWrite => csCount = n
-    /\ LET o == old[n]
-           \* The LSNs between the PEV and the RV that are records of the
-           \* old epoch. With the gap between epochs, not every number in
-           \* that range is the LSN of a record.
-           range == {v \in (pev[n] + 1)..rv[n] :
-                        rep[o][v] # {} \/ \E l \in Logs : v \in data[o][l]}
-           have == {v \in range : \E l \in replied[n] : v \in data[o][l]}
-       IN
+    /\ LET o == old[n] IN
         /\ csCur' = n
         /\ csEnded' = csEnded \cup {o}
         /\ csEnd' = [csEnd EXCEPT ![o] = rv[n]]
         /\ succ' = [succ EXCEPT ![o] = n]
-        /\ data' = [data EXCEPT ![n] = [l \in Logs |-> have]]
-        /\ lost' = lost \cup {<<o, v>> : v \in range \ have}
         /\ dv' = [dv EXCEPT ![n] = [l \in Logs |-> rv[n]]]
         /\ kcv' = [kcv EXCEPT ![n] = [l \in Logs |-> pev[n]]]
         /\ last' = [last EXCEPT ![n] = rv[n]]
         /\ pkcv' = [pkcv EXCEPT ![n] = pev[n]]
     /\ phase' = [phase EXCEPT ![n] = "written"]
-    /\ UNCHANGED <<csCount, old, replied, pev, rv, first, live, given, rep,
+    /\ UNCHANGED <<csCount, old, replied, pev, rv, first, live, given, sent,
                    prevOf, kcvOf, stop, acked, readVars, ssVars>>
 
 Next ==
-    \/ \E e \in Epochs, R \in SUBSET Logs : RecoveryTxn(e, R) \/ Assign(e, R)
-    \/ \E e \in Epochs : Accept(e)
+    \/ \E e \in Epochs : RecoveryTxn(e) \/ Assign(e) \/ Accept(e)
     \/ \E r \in Reads, e \in Epochs : ReadStart(r, e)
     \/ \E r \in Reads, l \in Logs : ReadConfirm(r, l)
     \/ \E r \in Reads : ReadSeq(r) \/ ReadDone(r)
-    \/ \E l \in Logs, v \in Versions : SSApply(l, v)
+    \/ \E v \in Versions : SSApply(v)
     \/ SSFollow
     \/ \E e \in Epochs, l \in Logs, v \in Versions : Persist(e, l, v)
     \/ \E e \in Epochs, v \in Versions : Ack(e, v)
@@ -485,10 +461,6 @@ Spec == Init /\ [][Next]_vars
 \* the Recovery Version that ended the epoch.
 Durable ==
     \A a \in acked : a[1] \in csEnded => a[2] <= csEnd[a[1]]
-
-\* Every record that a recovery keeps and must copy has its body on an old
-\* LogServer that answered the recovery.
-NoLoss == lost = {}
 
 \* An LSN is acknowledged in one epoch only. Two epochs that accept commits
 \* at the same time violate this property.

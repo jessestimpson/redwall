@@ -63,21 +63,23 @@
 %% batch of requests with one read version. The option
 %% `read_version_share => false' gives each request its own messages.
 %%
-%% The process answers the client when k LogServers have answered, where k
-%% is the replication degree. FoundationDB has the same
-%% rule (`getLiveCommittedVersion' in `fdbserver/GrvProxyServer.actor.cpp'
-%% and `confirmEpochLive' in `fdbserver/TagPartitionedLogSystem.actor.cpp').
-%% The paper does not state it.
+%% The process answers the client when every LogServer of the epoch has
+%% answered. FoundationDB waits for k LogServers, where k is the
+%% replication degree (`getLiveCommittedVersion' in
+%% `fdbserver/GrvProxyServer.actor.cpp' and `confirmEpochLive' in
+%% `fdbserver/TagPartitionedLogSystem.actor.cpp'). In redwall, every
+%% LogServer has every record, so k is the number of LogServers. The paper
+%% does not state the rule.
 %%
 %% The confirmation gives this guarantee: the read version is at or above
 %% the commit version of every transaction that was acknowledged before
 %% the client asked, in any epoch. The reason has three parts, for a Proxy
-%% of epoch `E' and m LogServers:
+%% of epoch `E':
 %%
 %% <ul>
-%% <li>A recovery needs answers to its lock from more than m - k
-%%   LogServers of epoch `E'. At least one of the k LogServers that
-%%   confirmed is among them. That LogServer answered the lock after its
+%% <li>A recovery needs the answer of at least one LogServer of epoch `E'
+%%   to its lock. That LogServer has confirmed, because every LogServer
+%%   has. It answered the lock after its
 %%   confirmation, and so after the client asked. A commit of a later
 %%   epoch is therefore acknowledged after the client asked.</li>
 %% <li>A commit of epoch `E' that was acknowledged before the client asked
@@ -87,9 +89,9 @@
 %%   commit version of epoch `E'.</li>
 %% </ul>
 %%
-%% If a LogServer answers that it is stopped, or more than m - k LogServers
-%% of the epoch do not run, the epoch has ended or cannot commit, and the
-%% Proxy stops.
+%% If a LogServer answers that it is stopped, does not run, or does not
+%% answer in `push_timeout_ms', the epoch has ended or cannot commit, and
+%% the Proxy stops. The ClusterController then recruits a new epoch.
 %%
 %% == Batch ==
 %%
@@ -142,9 +144,7 @@
 %%   the batch in the order of the batch. The entry of an admitted
 %%   transaction has the mutations of the transaction: sets of keys,
 %%   clears of keys and clears of key ranges. The entry of another
-%%   transaction is `no_transaction'. The k LogServers that replicate the
-%%   record receive the body. The other LogServers receive an empty
-%%   body.</li>
+%%   transaction is `no_transaction'.</li>
 %% <li>When every LogServer of the epoch has answered, the process raises
 %%   its KCV and its read version to the LSN.</li>
 %% <li>The process then answers the client of each admitted transaction
@@ -160,11 +160,11 @@
 %% committed. A client that starts after an answer therefore gets a read
 %% version at or above that LSN.
 %%
-%% The process waits for every LogServer, and not only for the k
-%% LogServers with the body. A recovery computes the Recovery Version as
-%% the minimum of the Durable Versions of the LogServers that answer. The
-%% config `RecoveryAckReplicasOnly' of the model shows that a process that
-%% waits for k LogServers lets a recovery discard an acknowledged record.
+%% The process waits for every LogServer. A recovery computes the Recovery
+%% Version as the minimum of the Durable Versions of the LogServers that
+%% answer. The config `RecoveryAckEarly' of the model shows that a process
+%% that waits for all LogServers except one lets a recovery discard an
+%% acknowledged record.
 %%
 %% == Failure ==
 %%
@@ -237,9 +237,8 @@
 %%   process" above.</li>
 %% <li>The time of a batch is fixed, and a batch has no limit in bytes.
 %%   The time of a batch of FoundationDB changes with the load.</li>
-%% <li>The process chooses the LogServers that receive the body from the
-%%   LSN (`redwall_log:replicas/3'). FoundationDB chooses them from the
-%%   tags of the record.</li>
+%% <li>Every LogServer receives the body of each record. FoundationDB
+%%   chooses the LogServers from the tags of the record.</li>
 %% <li>The process commits and gives read versions. FoundationDB has
 %%   CommitProxies and GrvProxies.</li>
 %% </ul>
@@ -262,10 +261,10 @@
 
 -type version() :: redwall_cstate:version().
 
-%% `ack => replicas' plants a defect for the simulation: the Proxy answers
-%% the client when the k LogServers with the body have answered. The config
-%% `RecoveryAckReplicasOnly' of the model has the same defect. The default
-%% is `all'.
+%% `ack => early' plants a defect for the simulation: the Proxy answers the
+%% client when all LogServers except one have answered. The config
+%% `RecoveryAckEarly' of the model has the same defect. The default is
+%% `all'.
 %%
 %% `report => false' plants a second defect: the process answers the
 %% client and does not raise its read version. The read version then does
@@ -280,9 +279,8 @@
 -type options() :: #{
     coordinators := redwall_cstate:servers(),
     logs := pos_integer(),
-    replication := pos_integer(),
     _ => _,
-    ack => all | replicas,
+    ack => all | early,
     report => boolean(),
     confirm => boolean(),
     %% The time of a batch in milliseconds, and the highest number of
@@ -298,8 +296,8 @@
     %% confirmation share the next confirmation. The default is `true'.
     read_version_share => boolean(),
     %% The time in milliseconds that the process waits for every
-    %% LogServer to answer a record before it stops. The default is
-    %% 1,000. See "Failure".
+    %% LogServer to answer a record, or to confirm a read version, before
+    %% it stops. The default is 1,000. See "Failure".
     push_timeout_ms => pos_integer(),
     %% The StorageServers whose lag the process measures, or a function
     %% that returns them. The default is the list of the worker with the
@@ -392,8 +390,8 @@
     version :: version() | undefined,
     %% The number of confirmations that the Proxy still needs.
     needed :: non_neg_integer(),
-    %% The number of LogServers that do not run or did not answer.
-    unreachable = 0 :: non_neg_integer()
+    %% The timer of `push_timeout_ms'.
+    timer :: reference()
 }).
 
 -record(state, {
@@ -410,8 +408,7 @@
     history :: redwall_resolver:history() | undefined,
     epoch :: redwall_cstate:epoch() | undefined,
     logs = [] :: [{redwall_log:id(), pid()}],
-    replication = 1 :: pos_integer(),
-    ack = all :: all | replicas,
+    ack = all :: all | early,
     report = true :: boolean(),
     confirm = true :: boolean(),
     kcv = 0 :: version(),
@@ -679,10 +676,9 @@ start_sampler(State = #state{options = Options}) ->
 %% Version as its previous LSN. The KCV of the record is the previous
 %% epoch's end version.
 recovery_transaction(Recovered, First) ->
-    #{log_system := #{logs := Logs, replication := Replication}} = Recovered,
-    Replicas = redwall_log:replicas(Logs, Replication, First),
+    #{log_system := #{logs := Logs}} = Recovered,
     try
-        push_recovery_transaction(Logs, Replicas, Recovered, First)
+        push_recovery_transaction(Logs, Recovered, First)
     catch
         exit:{Reason, {_Module, call, _Arguments}} ->
             {error, {recovery_transaction, Reason}};
@@ -692,20 +688,19 @@ recovery_transaction(Recovered, First) ->
             {error, {recovery_transaction, Reason}}
     end.
 
-push_recovery_transaction([], _Replicas, _Recovered, _First) ->
+push_recovery_transaction([], _Recovered, _First) ->
     ok;
-push_recovery_transaction([Log | Rest], Replicas, Recovered, First) ->
+push_recovery_transaction([Log | Rest], Recovered, First) ->
     #{
         epoch := Epoch,
         recovery_version := RecoveryVersion,
         previous_epoch_end_version := PEV
     } = Recovered,
-    Body = body_for_log(recovery_transaction, Log, Replicas),
     Pid = redwall_log:ref(Log),
     _ = is_pid(Pid) orelse exit(noproc),
-    Push = {push, Epoch, RecoveryVersion, First, PEV, Body},
+    Push = {push, Epoch, RecoveryVersion, First, PEV, recovery_transaction},
     {ok, _DV} = gen_server:call(Pid, Push, ?RECOVERY_TIMEOUT_MS),
-    push_recovery_transaction(Rest, Replicas, Recovered, First).
+    push_recovery_transaction(Rest, Recovered, First).
 
 %% The history of the Resolver has no transaction. The recovery
 %% transaction gives the history the first version of the epoch, so a
@@ -716,7 +711,7 @@ start_epoch(Recovered, First, State = #state{options = Options}) ->
     #{
         epoch := Epoch,
         previous_epoch_end_version := PEV,
-        log_system := #{logs := Logs, replication := Replication}
+        log_system := #{logs := Logs}
     } = Recovered,
     #{mvcc_window := Window} = redwall_sequencer:defaults(Options),
     RecoveryTransaction = #{read_version => 0, reads => [], writes => []},
@@ -726,7 +721,6 @@ start_epoch(Recovered, First, State = #state{options = Options}) ->
         recovered = Recovered#{recovery_transaction_version => First},
         epoch = Epoch,
         logs = Logs,
-        replication = Replication,
         kcv = PEV,
         last = First,
         last_time = now_us(),
@@ -929,6 +923,10 @@ handle_info({push_timeout, LSN}, State = #state{commits = Commits}) ->
         _Committed ->
             {noreply, State}
     end;
+handle_info({confirm_timeout, Id}, State = #state{reads = Reads}) when is_map_key(Id, Reads) ->
+    fail({shutdown, {log, read_version, confirm_timeout}}, State);
+handle_info({confirm_timeout, _Id}, State) ->
+    {noreply, State};
 handle_info({'DOWN', Sampler, process, _Pid, _Reason}, State = #state{sampler = Sampler}) ->
     {noreply, start_sampler(State)};
 handle_info(Message, State = #state{requests = Requests}) ->
@@ -946,11 +944,9 @@ handle_info(Message, State = #state{requests = Requests}) ->
 %% epoch of the Proxy has then ended.
 answered({confirm, Id}, ok, State = #state{reads = Reads}) ->
     case Reads of
-        #{Id := Read = #read{needed = Needed}} when Needed > 0 ->
+        #{Id := Read = #read{needed = Needed}} ->
             Confirmed = Reads#{Id := Read#read{needed = Needed - 1}},
-            read_progress(Id, noproc, State#state{reads = Confirmed});
-        _AnsweredOrEnoughConfirmations ->
-            {noreply, State}
+            read_progress(Id, State#state{reads = Confirmed})
     end;
 answered({confirm, _Id}, {error, Reason}, State) ->
     fail({shutdown, {log, read_version, Reason}}, State);
@@ -960,14 +956,8 @@ answered({push, LSN}, {error, Reason}, State) ->
     fail({shutdown, {log, LSN, Reason}}, State).
 
 %% A LogServer did not answer a request, for the reason `Reason'.
-not_answered({confirm, Id}, Reason, State = #state{reads = Reads}) ->
-    case Reads of
-        #{Id := Read = #read{unreachable = Unreachable}} ->
-            Counted = Reads#{Id := Read#read{unreachable = Unreachable + 1}},
-            read_progress(Id, Reason, State#state{reads = Counted});
-        _Answered ->
-            {noreply, State}
-    end;
+not_answered({confirm, _Id}, Reason, State) ->
+    fail({shutdown, {log, read_version, Reason}}, State);
 not_answered({push, LSN}, Reason, State) ->
     fail({shutdown, {log, LSN, Reason}}, State).
 
@@ -1117,43 +1107,34 @@ unassigned_commit(Batch) ->
     #commit{clients = lists:enumerate(0, Froms), prev = 0, entries = Entries}.
 
 %% Sends the record to every LogServer of the epoch.
-push(LSN, State = #state{logs = Logs, replication = Replication, commits = Commits}) ->
+push(LSN, State = #state{logs = Logs, commits = Commits}) ->
     #{LSN := Commit} = Commits,
-    Pids = [{Log, redwall_log:ref(Log)} || Log <- Logs],
-    case has_stopped_log(Pids) of
+    Pids = [redwall_log:ref(Log) || Log <- Logs],
+    case lists:member(undefined, Pids) of
         true ->
             fail({shutdown, {log, LSN, noproc}}, State);
         false ->
-            Replicas = redwall_log:replicas(Logs, Replication, LSN),
-            Requests = send_pushes(Pids, Replicas, LSN, State, State#state.requests),
+            Requests = send_pushes(Pids, LSN, State, State#state.requests),
             _ = erlang:send_after(State#state.push_timeout_ms, self(), {push_timeout, LSN}),
             Pushed = Commits#{LSN := Commit#commit{left = acks_needed(State)}},
             {noreply, State#state{requests = Requests, commits = Pushed}}
     end.
 
-has_stopped_log([]) ->
-    false;
-has_stopped_log([{_Log, undefined} | _Rest]) ->
-    true;
-has_stopped_log([{_Log, _Pid} | Rest]) ->
-    has_stopped_log(Rest).
-
-send_pushes([], _Replicas, _LSN, _State, Requests) ->
+send_pushes([], _LSN, _State, Requests) ->
     Requests;
-send_pushes([{Log, Pid} | Rest], Replicas, LSN, State, Requests) ->
+send_pushes([Pid | Rest], LSN, State, Requests) ->
     #state{epoch = Epoch, kcv = KCV, commits = #{LSN := Commit}} = State,
     #commit{prev = Prev, entries = Entries} = Commit,
-    Body = body_for_log({batch, Entries}, Log, Replicas),
-    Push = {push, Epoch, Prev, LSN, KCV, Body},
+    Push = {push, Epoch, Prev, LSN, KCV, {batch, Entries}},
     Sent = gen_server:send_request(Pid, Push, {push, LSN}, Requests),
-    send_pushes(Rest, Replicas, LSN, State, Sent).
+    send_pushes(Rest, LSN, State, Sent).
 
-%% The number of answers of LogServers that a commit needs. `ack =>
-%% replicas' is a planted defect.
+%% The number of answers of LogServers that a commit needs. `ack => early'
+%% is a planted defect.
 acks_needed(#state{ack = all, logs = Logs}) ->
     length(Logs);
-acks_needed(#state{ack = replicas, replication = Replication}) ->
-    Replication.
+acks_needed(#state{ack = early, logs = Logs}) ->
+    length(Logs) - 1.
 
 %% One LogServer has stored the record `LSN'. When the last one has, the
 %% process raises the read version and then answers the clients. A client
@@ -1161,7 +1142,7 @@ acks_needed(#state{ack = replicas, replication = Replication}) ->
 %% the LSN.
 %%
 %% The process can receive an answer for a record that it has finished.
-%% This case occurs only with the planted defect `ack => replicas'.
+%% This case occurs only with the planted defect `ack => early'.
 stored(LSN, State = #state{commits = Commits}) ->
     case Commits of
         #{LSN := Commit = #commit{left = 1}} ->
@@ -1211,25 +1192,24 @@ close_if_idle(State) ->
 %% raises it before it answers the client of a commit, so the read version
 %% is at or above every commit that was acknowledged before this point.
 %%
-%% The process sends to a LogServer only if the LogServer runs.
-confirm(Froms, State = #state{epoch = Epoch, live = Live, reads = Reads, next_read = Id}) ->
+%% If a LogServer does not run, the epoch cannot commit, and the process
+%% stops.
+confirm(Froms, State = #state{live = Live, reads = Reads, next_read = Id}) ->
     Pids = confirming_logs(State),
-    Running = [Pid || Pid <- Pids, Pid =/= undefined],
-    Requests = send_confirms(Running, Epoch, Id, State#state.requests),
-    Read = #read{
-        from = Froms,
-        time = now_us(),
-        version = Live,
-        needed = confirms_needed(State),
-        unreachable = length(Pids) - length(Running)
-    },
+    Timer = erlang:send_after(State#state.push_timeout_ms, self(), {confirm_timeout, Id}),
+    Read = #read{from = Froms, time = now_us(), version = Live, needed = length(Pids), timer = Timer},
     Confirming = State#state{
-        requests = Requests,
         reads = Reads#{Id => Read},
         next_read = Id + 1,
         read_round = shared_round(Id, State)
     },
-    read_progress(Id, noproc, Confirming).
+    case lists:member(undefined, Pids) of
+        true ->
+            fail({shutdown, {log, read_version, noproc}}, Confirming);
+        false ->
+            Requests = send_confirms(Pids, State#state.epoch, Id, State#state.requests),
+            read_progress(Id, Confirming#state{requests = Requests})
+    end.
 
 %% With the planted defect `confirm => false', the Proxy asks no LogServer
 %% and needs no confirmation.
@@ -1244,33 +1224,24 @@ send_confirms([Pid | Rest], Epoch, Id, Requests) ->
     Sent = gen_server:send_request(Pid, {confirm, Epoch}, {confirm, Id}, Requests),
     send_confirms(Rest, Epoch, Id, Sent).
 
-confirms_needed(#state{confirm = true, replication = Replication}) ->
-    Replication;
-confirms_needed(#state{confirm = false}) ->
-    0.
-
 %% The confirmation that later requests for a read version wait for.
 shared_round(Id, #state{read_version_share = true}) ->
     Id;
 shared_round(_Id, #state{read_version_share = false}) ->
     undefined.
 
-%% Answers the request for a read version `Id' when the Sequencer and
-%% enough LogServers have answered. Stops the Proxy when more than m - k
-%% LogServers of the epoch do not run: the epoch cannot be confirmed, and
-%% cannot commit. `Reason' is the reason of the last LogServer that the
-%% Proxy did not reach.
-read_progress(Id, Reason, State = #state{logs = Logs, replication = Replication}) ->
-    case State#state.reads of
-        #{Id := #read{unreachable = Unreachable}} when Unreachable > length(Logs) - Replication ->
-            fail({shutdown, {log, read_version, Reason}}, State);
-        #{Id := Read = #read{version = Version, needed = 0}} when Version =/= undefined ->
+%% Answers the request for a read version `Id' when every LogServer has
+%% confirmed the epoch.
+read_progress(Id, State = #state{reads = Reads}) ->
+    case Reads of
+        #{Id := Read = #read{needed = 0}} ->
             answer_read(Id, Read, State);
-        _ ->
+        _Waiting ->
             {noreply, State}
     end.
 
-answer_read(Id, #read{from = Froms, time = Time, version = Version}, State) ->
+answer_read(Id, #read{from = Froms, time = Time, version = Version, timer = Timer}, State) ->
+    _ = erlang:cancel_timer(Timer),
     lists:foreach(fun(From) -> gen_server:reply(From, {ok, Version}) end, Froms),
     Sums = #{read_rounds => 1, read_versions => length(Froms), read_us => now_us() - Time},
     Answered = State#state{reads = maps:remove(Id, State#state.reads)},
@@ -1321,16 +1292,6 @@ written_keys([Mutation | Rest], Keys) ->
 %% progress.
 is_idle(#state{batch_idle = Idle, commits = Commits, batch_depth = Depth}) ->
     Idle andalso map_size(Commits) < Depth.
-
-%% The LogServers that replicate a record receive the body. The other
-%% LogServers receive an empty body.
-body_for_log(Body, Log, Replicas) ->
-    case lists:member(Log, Replicas) of
-        true ->
-            {body, Body};
-        false ->
-            empty
-    end.
 
 %% Answers the client of a transaction. The transaction of the process
 %% itself has no client.

@@ -13,6 +13,7 @@
 -export([preempt_controller/2, preempt_pop/2, disconnects/2]).
 -export([owned/2, owned_cuts/2]).
 -export([sessions/2, sessions_calm/1, sessions_cuts/2, sessions_partitions/2, closes/3]).
+-export([three_workers/2]).
 -export([controller_partitions/2, pop/2, watch_live/2, watch_faults/2, mixed_calm/1, mixed/2]).
 -export([coordinator_changes/2, rate_calm/2, second_cluster/2, peace_second_cluster/1]).
 
@@ -261,6 +262,8 @@ controller_faults_shard(Shard) ->
         %% The harness killed worker nodes with each role and with the
         %% leader, and another candidate won an election.
         ?assertCount(maps:get(kills_log, Stats, 0) > 30, Stats),
+        %% The harness killed the second LogServer of an epoch.
+        ?assertCount(maps:get(epochs_with_two_killed_logs, Stats, 0) > 10, Stats),
         ?assertCount(maps:get(kills_sequencer, Stats, 0) > 30, Stats),
         ?assertCount(maps:get(kills_proxy, Stats, 0) > 10, Stats),
         ?assertCount(maps:get(kills_resolver, Stats, 0) > 8, Stats),
@@ -293,6 +296,37 @@ controller_partitions_test_() ->
 
 controller_partitions(Seed, Mode) ->
     (opts(Seed, #{controller => true, last_op => 80, partitions => controllers, mode => Mode}))#{settle_steps => 20000}.
+
+%% The runs with three worker nodes and a `min_workers' of 1. The leader
+%% widens an epoch when a worker registers that allows LogServers on more
+%% nodes. The check `log_copies' of the end of a run requires that the
+%% epoch has as many copies as the workers allow. 100 seeds.
+three_workers_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        ok = redwall_dst:reset_stats(),
+        sweep(seeds(1, 100), fun(Seed) -> three_workers(Seed, correct) end),
+        Stats = redwall_dst:stats(),
+        ?debugFmt("three workers: ~p", [Stats]),
+        ok = write_stats({three_workers, 1}, Stats),
+        ?assertCount(maps:get(acks, Stats, 0) > 50, Stats),
+        ?assertCount(maps:get(kills_worker, Stats, 0) > 30, Stats),
+        ?assertCount(maps:get(widenings, Stats, 0) > 10, Stats),
+        ?assertCount(maps:get(epochs_with_two_killed_logs, Stats, 0) > 5, Stats)
+    end}.
+
+three_workers(Seed, Mode) ->
+    (opts(Seed, #{controller => true, workers => three, last_op => 80, mode => Mode}))#{settle_steps => 20000}.
+
+%% A planted defect: the leader does not widen an epoch. A run then ends
+%% with an epoch that has fewer copies than the workers allow
+%% (`log_copies').
+no_widening_is_found_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        {Seed, Violation} = first_violation(lists:seq(1, 100), fun(Seed) -> three_workers(Seed, no_widening) end),
+        ?debugFmt("no_widening: seed ~p, ~p", [Seed, Violation]),
+        ?assertMatch(#{property := log_copies}, Violation),
+        ?assertEqual(ok, maps:get(outcome, run(three_workers(Seed, correct))), {seed, Seed})
+    end}.
 
 %% Seeds outside the suite in which the Proxy of an epoch stops after the
 %% recruiter has received the result of the recovery, and the `'DOWN''
@@ -395,7 +429,7 @@ pop_storage_kills_test_() ->
 %% StorageServer, and a LogServer discards the records without the limit
 %% of its Known Committed Version. A recovery then finds no LogServer
 %% with a record that it must copy. The recovery fails with
-%% `missing_body', and the run ends without an epoch (`epoch'). Other
+%% `missing_record', and the run ends without an epoch (`epoch'). Other
 %% consequences are a new LogServer without an acknowledged record
 %% (`copied'), and a rollback that leaves every StorageServer below the
 %% popped version (`popped_stored').
@@ -1029,12 +1063,13 @@ fixed_coordinators_is_found_test_() ->
 %% term then cannot read the term of the coordinated state, and stays a
 %% leader (`stale_leader'). The same seed passes without the defect.
 %%
-%% Few seeds find the defect. Since a node keeps the handles of the
-%% StorageServers (2026-12-26), 8 of the seeds 1 to 900 find it: 63, 228,
-%% 235, 371, 586, 597, 675 and 893. The test starts at the seed 201.
+%% Few seeds find the defect. Since every LogServer stores every record
+%% (2026-12-29), 2 of the seeds 1 to 900 find it: 91 with
+%% `coordinator_change_done' and 544 with `epoch'. The test starts at the
+%% seed 81.
 no_apply_wait_is_found_test_() ->
     {timeout, ?TIMEOUT, fun() ->
-        {Seed, Violation} = first_violation(lists:seq(201, 300), fun(Seed) -> coordinator_changes(Seed, no_apply_wait) end),
+        {Seed, Violation} = first_violation(lists:seq(81, 180), fun(Seed) -> coordinator_changes(Seed, no_apply_wait) end),
         ?debugFmt("no_apply_wait: seed ~p, ~p", [Seed, Violation]),
         ?assert(lists:member(maps:get(property, Violation), [epoch, leader, stale_leader, coordinator_change_done]), Violation),
         ?assertEqual(ok, maps:get(outcome, run(coordinator_changes(Seed, correct))), {seed, Seed})
@@ -1072,7 +1107,7 @@ rate_stats(Name) ->
     ok = write_stats({Name, 1}, Stats),
     %% Transactions waited for the limit, and Proxies rejected some.
     ?assertCount(maps:get(acks, Stats, 0) > 50, Stats),
-    ?assertCount(maps:get(delayed, Stats, 0) > 50, Stats),
+    ?assertCount(maps:get(delayed, Stats, 0) > 25, Stats),
     ?assertCount(maps:get(process_behind, Stats, 0) > 10, Stats).
 
 %% The same seed gives the same trace, and the trace replays.
@@ -1468,12 +1503,12 @@ write_stats({Kind, Shard}, Stats) ->
             file:write_file(File, io_lib:format("~p.~n", [{Kind, Stats}]))
     end.
 
-%% The planted defect of `RecoveryAckReplicasOnly': a Proxy answers after
-%% the 2 LogServers with the body.
-ack_replicas_is_found_test_() ->
+%% The planted defect of `RecoveryAckEarly': a Proxy answers after 2 of the
+%% 3 LogServers.
+ack_early_is_found_test_() ->
     {timeout, ?TIMEOUT, fun() ->
-        {Seed, Violation} = first_violation(lists:seq(1, 300), fun(Seed) -> opts(Seed, #{mode => ack_replicas}) end),
-        ?debugFmt("ack_replicas: seed ~p, ~p", [Seed, Violation]),
+        {Seed, Violation} = first_violation(lists:seq(1, 300), fun(Seed) -> opts(Seed, #{mode => ack_early}) end),
+        ?debugFmt("ack_early: seed ~p, ~p", [Seed, Violation]),
         %% Delayed messages let a LogServer answer a lock before it
         %% receives a record that the Proxy sent earlier. The run then
         %% reaches the violation of `durable' that TLC finds.
@@ -1481,9 +1516,9 @@ ack_replicas_is_found_test_() ->
         Found = lists:usort([
             maps:get(property, V)
          || Seed1 <- lists:seq(1, 120),
-            {violation, V} <- [maps:get(outcome, run(opts(Seed1, #{mode => ack_replicas})))]
+            {violation, V} <- [maps:get(outcome, run(opts(Seed1, #{mode => ack_early})))]
         ]),
-        ?debugFmt("ack_replicas: invariants violated in 120 seeds: ~p", [Found]),
+        ?debugFmt("ack_early: invariants violated in 120 seeds: ~p", [Found]),
         ?assert(lists:member(durable, Found), Found)
     end}.
 

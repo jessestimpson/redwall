@@ -10,8 +10,8 @@ LSN of a recovery transaction is the Recovery Version.
 
 **Requests to the LogServers.** The StorageServer has one request at each
 LogServer of one epoch. A LogServer answers when it has a new record, or when
-a Sequencer locks it. The StorageServer applies a record when it has received
-the body from one of the k LogServers that have it. Every 5 s, the
+a Sequencer locks it. The StorageServer applies the first copy of a record that
+it receives, and ignores the copies of the other LogServers. Every 5 s, the
 StorageServer sends each request again, because a message can be lost. The
 StorageServer reads the log systems of all epochs from the coordinated state,
 at its start and when a LogServer answers that it is stopped.

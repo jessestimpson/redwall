@@ -134,7 +134,7 @@ rate_faults_test_() ->
 %%
 %% Porcupine rejected no history in 300 seeds with the planted defect
 %% `no_rollback', and no history in 120 seeds with `no_copy' and with
-%% `ack_replicas'. The invariants of the simulation find these three
+%% `ack_early'. The invariants of the simulation find these three
 %% defects. See "Limitations" in `dst/porcupine/main.go'.
 
 %% The Resolver does not check the read keys of a transaction.

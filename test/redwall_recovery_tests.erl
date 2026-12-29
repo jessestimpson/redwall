@@ -8,8 +8,9 @@ recovery_test_() ->
     {foreach, fun setup/0, fun cleanup/1, [
         fun(Servers) -> {timeout, 30, fun() -> first_recovery(Servers) end} end,
         fun(Servers) -> {timeout, 30, fun() -> second_recovery(Servers) end} end,
-        fun(Servers) -> {timeout, 30, fun() -> one_log_down(Servers) end} end,
-        fun(Servers) -> {timeout, 30, fun() -> two_logs_down(Servers) end} end,
+        fun(Servers) -> {timeout, 30, fun() -> one_log_left(Servers) end} end,
+        fun(Servers) -> {timeout, 30, fun() -> no_log_left(Servers) end} end,
+        fun(Servers) -> {timeout, 30, fun() -> partial_replication(Servers) end} end,
         fun(Servers) -> {timeout, 30, fun() -> two_recoveries_at_once(Servers) end} end,
         fun(Servers) -> {timeout, 30, fun() -> sequencer(Servers) end} end
     ]}.
@@ -28,31 +29,17 @@ cleanup({local, CState}) ->
 options(Servers) ->
     %% `versions_per_second => 0' makes each commit version the previous
     %% one plus 1.
-    #{coordinators => Servers, logs => 3, replication => 2, lock_timeout_ms => 200, versions_per_second => 0}.
+    #{coordinators => Servers, logs => 3, lock_timeout_ms => 200, versions_per_second => 0}.
 
-%% Pushes the record `LSN' of epoch `Epoch' to `Logs'. The LogServers in
-%% `Replicas' receive the body.
-push(Epoch, Logs, Replicas, Prev, LSN, KCV) ->
-    [
-        {ok, LSN} = redwall_log:push(
-            redwall_log:ref(Log),
-            Epoch,
-            Prev,
-            LSN,
-            KCV,
-            case lists:member(Log, Replicas) of
-                true -> {body, {Epoch, LSN}};
-                false -> empty
-            end
-        )
-     || Log <- Logs
-    ],
+%% Pushes the record `LSN' of epoch `Epoch' to `Logs'.
+push(Epoch, Logs, Prev, LSN, KCV) ->
+    [{ok, LSN} = redwall_log:push(redwall_log:ref(Log), Epoch, Prev, LSN, KCV, {Epoch, LSN}) || Log <- Logs],
     ok.
 
 first_recovery(Servers) ->
     {ok, Result} = redwall_recovery:recover(options(Servers)),
     #{epoch := 1, log_system := LogSystem, recovery_version := 0, previous_epoch_end_version := 0} = Result,
-    #{epoch := 1, logs := Logs, replication := 2} = LogSystem,
+    #{epoch := 1, logs := Logs} = LogSystem,
     ?assertEqual(3, length(Logs)),
     [?assertMatch(#{epoch := 1, dv := 0, kcv := 0, stopped_by := undefined}, redwall_log:info(redwall_log:ref(L))) || L <- Logs],
     ?assertMatch({ok, #{count := 1, current := LogSystem, old := []}}, redwall_cstate:read(Servers)).
@@ -62,62 +49,70 @@ first_recovery(Servers) ->
 %% the LSNs up to 3, and copies the LSNs 2 and 3.
 second_recovery(Servers) ->
     {ok, #{log_system := Old = #{logs := [L1, L2, L3]}}} = redwall_recovery:recover(options(Servers)),
-    ok = push(1, [L1, L2, L3], [L1, L2], 0, 1, 0),
-    ok = push(1, [L1, L2, L3], [L2, L3], 1, 2, 1),
-    ok = push(1, [L1, L2, L3], [L1, L3], 2, 3, 1),
-    ok = push(1, [L1, L2], [L1, L2], 3, 4, 1),
+    ok = push(1, [L1, L2, L3], 0, 1, 0),
+    ok = push(1, [L1, L2, L3], 1, 2, 1),
+    ok = push(1, [L1, L2, L3], 2, 3, 1),
+    ok = push(1, [L1, L2], 3, 4, 1),
     {ok, Result} = redwall_recovery:recover(options(Servers)),
     #{epoch := 2, log_system := New, recovery_version := 3, previous_epoch_end_version := 1} = Result,
     #{epoch := 2, logs := NewLogs} = New,
     [
         begin
             ?assertMatch(#{epoch := 2, dv := 3, kcv := 1, stopped_by := undefined}, redwall_log:info(redwall_log:ref(L))),
-            ?assertEqual({ok, [{2, 0, {body, {1, 2}}}, {3, 2, {body, {1, 3}}}]}, redwall_log:peek(redwall_log:ref(L), 0, infinity))
+            ?assertEqual({ok, [{2, 0, {1, 2}}, {3, 2, {1, 3}}]}, redwall_log:peek(redwall_log:ref(L), 0, infinity))
         end
      || L <- NewLogs
     ],
     [?assertMatch(#{stopped_by := 2}, redwall_log:info(redwall_log:ref(L))) || L <- [L1, L2, L3]],
-    ?assertEqual({error, stopped}, redwall_log:push(redwall_log:ref(L3), 1, 3, 4, 1, empty)),
+    ?assertEqual({error, stopped}, redwall_log:push(redwall_log:ref(L3), 1, 3, 4, 1, x)),
     ?assertEqual(
         {ok, #{count => 2, owner => maps:get(owner, element(2, redwall_cstate:read(Servers))), current => New, old => [Old#{end_version => 3}], controller => {0, undefined}, storages => #{}, generation => 0, coordinators => {0, []}}},
         redwall_cstate:read(Servers)
     ),
     %% The new epoch accepts the LSN after the Recovery Version.
-    ok = push(2, NewLogs, tl(NewLogs), 3, 4, 1).
+    ok = push(2, NewLogs, 3, 4, 1).
 
-%% With 3 LogServers and a replication degree of 2, the recovery needs 2
-%% answers. The LogServer that is down has the body of LSN 1. The other
-%% LogServer with the body answers.
-one_log_down(Servers) ->
-    {ok, #{log_system := #{logs := [L1, L2, L3]}}} = redwall_recovery:recover(options(Servers)),
-    ok = push(1, [L1, L2, L3], [L1, L2], 0, 1, 0),
-    ok = push(1, [L1, L2, L3], [L1, L3], 1, 2, 1),
-    ok = redwall_log:stop(redwall_log:ref(L1)),
-    {ok, Result} = redwall_recovery:recover(options(Servers)),
-    #{epoch := 2, log_system := #{logs := [N1 | _]}, recovery_version := 2, previous_epoch_end_version := 1} = Result,
-    ?assertEqual({ok, [{2, 0, {body, {1, 2}}}]}, redwall_log:peek(redwall_log:ref(N1), 0, infinity)).
-
-%% One answer is not enough. With the option
-%% `reset_after_log_loss => false', the recovery fails. The failed
-%% recovery has raised the recovery count and has stopped the LogServer
-%% that answered. Without the option, the recovery resets the database,
-%% because the LogServers keep their records in memory.
-two_logs_down(Servers) ->
-    {ok, #{log_system := Old = #{logs := [L1, L2, L3], durability := memory}}} = redwall_recovery:recover(options(Servers)),
+%% One LogServer of the 3 runs. The recovery keeps every record.
+one_log_left(Servers) ->
+    {ok, #{log_system := #{logs := Logs = [L1, L2, _L3]}}} = redwall_recovery:recover(options(Servers)),
+    ok = push(1, Logs, 0, 1, 0),
+    ok = push(1, Logs, 1, 2, 1),
     ok = redwall_log:stop(redwall_log:ref(L1)),
     ok = redwall_log:stop(redwall_log:ref(L2)),
-    ?assertEqual({error, {too_few_replies, 1, 2}}, redwall_recovery:recover((options(Servers))#{reset_after_log_loss => false})),
-    ?assertMatch(#{stopped_by := 2}, redwall_log:info(redwall_log:ref(L3))),
+    {ok, Result} = redwall_recovery:recover(options(Servers)),
+    #{epoch := 2, log_system := #{logs := [N1 | _]}, recovery_version := 2, previous_epoch_end_version := 1} = Result,
+    ?assertEqual({ok, [{2, 0, {1, 2}}]}, redwall_log:peek(redwall_log:ref(N1), 0, infinity)).
+
+%% No LogServer runs. With the option `reset_after_log_loss => false', the
+%% recovery fails. The failed recovery has raised the recovery count.
+%% Without the option, the recovery resets the database, because the
+%% LogServers keep their records in memory.
+no_log_left(Servers) ->
+    {ok, #{log_system := Old = #{logs := Logs, durability := memory}}} = redwall_recovery:recover(options(Servers)),
+    [ok = redwall_log:stop(redwall_log:ref(L)) || L <- Logs],
+    ?assertEqual({error, no_replies}, redwall_recovery:recover((options(Servers))#{reset_after_log_loss => false})),
     ?assertMatch({ok, #{count := 2, generation := 0, current := Old, old := []}}, redwall_cstate:read(Servers)),
     ?assertMatch({ok, #{reset := true, epoch := 3, recovery_version := 0}}, redwall_recovery:recover(options(Servers))),
     ?assertMatch({ok, #{generation := 1, current := #{epoch := 3}, old := []}}, redwall_cstate:read(Servers)).
+
+%% An earlier version of redwall started the epoch 1, and sent the body of
+%% a record to 2 of the 3 LogServers. The recovery fails while a LogServer
+%% of the epoch runs, and resets the database after the loss of all of
+%% them.
+partial_replication(Servers) ->
+    Logs = [{N, element(2, redwall_log:start(#{epoch => 1}))} || N <- [1, 2, 3]],
+    {ok, 1, _} = redwall_cstate:lock(Servers, 0, earlier),
+    ok = redwall_cstate:write(Servers, 1, earlier, #{epoch => 1, logs => Logs, replication => 2, durability => memory}, undefined),
+    ?assertEqual({error, {partial_replication, 1}}, redwall_recovery:recover(options(Servers))),
+    [ok = redwall_log:stop(redwall_log:ref(L)) || L <- Logs],
+    ?assertMatch({ok, #{reset := true}}, redwall_recovery:recover(options(Servers))).
 
 %% Sequencer A locks the coordinated state and the old LogServers. Before
 %% A writes the coordinated state, Sequencer B performs a whole recovery.
 %% A does not write, and stops the LogServers that it recruited.
 two_recoveries_at_once(Servers) ->
     {ok, #{log_system := #{logs := OldLogs}}} = redwall_recovery:recover(options(Servers)),
-    ok = push(1, OldLogs, tl(OldLogs), 0, 1, 0),
+    ok = push(1, OldLogs, 0, 1, 0),
     Self = self(),
     Recruit = fun(LogOptions) ->
         {ok, Log} = redwall_log:start(LogOptions),
@@ -158,10 +153,7 @@ sequencer(Servers) ->
     %% The recovery transaction of epoch 1 has the LSN 1.
     {ok, #{epoch := 1, log_system := #{logs := Logs}, recovery_transaction_version := 1}} = redwall_epoch:recovered(P1),
     [?assertMatch(#{dv := 1, kcv := 0}, redwall_log:info(redwall_log:ref(L))) || L <- Logs],
-    ?assertEqual(
-        2,
-        length([L || L <- Logs, {ok, [{1, 0, {body, recovery_transaction}}]} =:= redwall_log:peek(redwall_log:ref(L), 0, infinity)])
-    ),
+    [?assertEqual({ok, [{1, 0, recovery_transaction}]}, redwall_log:peek(redwall_log:ref(L), 0, infinity)) || L <- Logs],
     ?assertEqual({ok, 1}, redwall_epoch:read_version(P1)),
     ?assertEqual({ok, 2}, redwall_epoch:commit(P1, a)),
     ?assertEqual({ok, 3}, redwall_epoch:commit(P1, b)),
@@ -172,7 +164,7 @@ sequencer(Servers) ->
     ?assertEqual({ok, 1003}, redwall_epoch:read_version(P2)),
     ?assertEqual({ok, 1004}, redwall_epoch:commit(P2, c)),
     %% The LogServers of the ended epoch store no record.
-    ?assertEqual({error, stopped}, redwall_log:push(redwall_log:ref(hd(Logs)), 1, 3, 4, 0, empty)),
+    ?assertEqual({error, stopped}, redwall_log:push(redwall_log:ref(hd(Logs)), 1, 3, 4, 0, x)),
     %% A process whose recovery fails stops.
     process_flag(trap_exit, true),
     {ok, P3} = redwall_epoch:start_link((options(Servers))#{recruit => fun(_) -> {error, none} end}),
@@ -214,7 +206,7 @@ write_without_answer_test_() ->
     {timeout, 30, fun() ->
         {ok, CState} = redwall_cstate_local:start(#{}),
         Stub = spawn(fun() -> forward(CState) end),
-        Options = #{logs => 3, replication => 2, lock_timeout_ms => 200, cstate_timeout_ms => 100},
+        Options = #{logs => 3, lock_timeout_ms => 200, cstate_timeout_ms => 100},
         try
             ?assertMatch({error, {write_unknown, {timeout, _}}}, redwall_recovery:recover(Options#{coordinators => {local, Stub}})),
             {ok, #{count := 1, current := #{epoch := 1, logs := Logs}}} = redwall_cstate:read({local, CState}),

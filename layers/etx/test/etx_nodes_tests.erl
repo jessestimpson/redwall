@@ -61,20 +61,21 @@ three_nodes() ->
          || Worker <- Workers
         ],
         ?assertEqual([{counter, 90}], peer:call(P2, etx, lookup, [T, counter])),
-        %% The cluster is healthy: one node can stop, and each node is
-        %% safe to stop.
+        %% The cluster is healthy when the epoch has a LogServer on each of
+        %% the 3 nodes. The first epoch can start with 2 nodes. One node can
+        %% then stop, and each node is safe to stop.
         Nodes = lists:sort([Node || {_Peer, Node} <- Peers]),
         Healthy = await_status(P1, fun(#{healthy := H}) -> H end),
         ?assertMatch(
             #{
-                epoch := 1,
                 generation := 0,
                 problems := [],
+                logs := #{total := 3, up := 3},
                 coordinators := #{total := 3, up := 3, majority := 2},
                 storages := #{total := 3, up := 3, current := 3},
                 workers := #{registered := 3, min := 2},
                 fault_tolerance := #{
-                    max_node_failures_without_losing_data := 1,
+                    max_node_failures_without_losing_data := 2,
                     max_node_failures_without_losing_availability := 1,
                     safe_to_stop := Nodes
                 }
@@ -83,7 +84,7 @@ three_nodes() ->
         ),
         ?assertEqual(Nodes, lists:sort(maps:keys(maps:get(nodes, Healthy)))),
         %% One node stops. The two other nodes have a majority of the
-        %% coordinators, and each record of the log is on 2 LogServers.
+        %% coordinators, and each record of the log is on 3 LogServers.
         %% The cluster starts a new epoch, and a function waits for it.
         ok = peer:stop(P3),
         ?assertEqual(pang, net_adm:ping(N3)),
@@ -91,7 +92,7 @@ three_nodes() ->
         %% With two of three nodes, the cluster has a new epoch and is not
         %% healthy. No further node can stop: the two coordinators that
         %% run are the majority.
-        Degraded = await_status(P2, fun(#{epoch := Epoch}) -> Epoch =:= 2 end),
+        Degraded = await_status(P2, fun(#{epoch := Epoch}) -> is_integer(Epoch) andalso Epoch > maps:get(epoch, Healthy) end),
         ?assertMatch(
             #{
                 healthy := false,

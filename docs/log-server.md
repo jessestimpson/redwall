@@ -4,8 +4,7 @@ A LogServer stores the log records of one epoch (paper, section 2.4.3).
 
 **Storage of a record.** A Proxy sends every record to every LogServer of the
 epoch. A record carries its LSN, the previous LSN and the Known Committed
-Version (KCV) of the Proxy. The LogServers that replicate the record receive
-the body. The other LogServers receive an empty body. A LogServer stores a
+Version (KCV) of the Proxy, and the body. A LogServer stores a
 record only when the previous LSN of the record is the Durable Version (DV) of
 the LogServer. A record that arrives early waits.
 
@@ -75,7 +74,7 @@ The ClusterController sends no pop in these cases:
 
 | Case | Reason |
 |---|---|
-| The list has fewer StorageServers than `pop_storages` (default: `replication`, which is 2 by default) | A discarded record is on the StorageServers only. With the default, it is on as many StorageServers as a record has LogServers with its body |
+| The list has fewer StorageServers than `pop_storages` (default: 2) | A discarded record is on the StorageServers only. With the default, it is on at least 2 StorageServers |
 | A StorageServer of the list does not answer | The StorageServer can need the records when it answers again. A StorageServer of a node that does not start again stays in the list until `redwall_cstate:forget_storage/3` removes the node |
 | A StorageServer of the list copies from another StorageServer | The StorageServer has no stored version before the end of the copy |
 | A StorageServer answers with another generation of the coordinated state than the ClusterController has read | The versions start again after a reset of the database |

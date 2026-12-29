@@ -72,7 +72,7 @@ basics() ->
         #{
             healthy := true,
             coordinators := #{total := 1, up := 1, majority := 1},
-            logs := #{total := 3, up := 3, replication := 2},
+            logs := #{total := 3, up := 3},
             storages := #{total := 1, current := 1},
             fault_tolerance := #{
                 max_node_failures_without_losing_data := 0,

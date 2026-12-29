@@ -51,7 +51,6 @@ recover(Tab, N, CState, Mode) ->
     Options = (maps:merge(proxy_options(N, Mode), rate_options(Tab, Mode)))#{
         coordinators => coordinators(CState),
         logs => 3,
-        replication => 2,
         lock_timeout_ms => 200,
         recruit => Recruit
     },
@@ -111,9 +110,14 @@ with_candidate(Options, true, Tab, Node, Mode) ->
     Options#{
         candidate => #{
             logs => 3,
-            replication => 2,
-            %% Each LogServer of an epoch is on a node of its own.
-            min_workers => 3,
+            %% Each LogServer of an epoch is on a node of its own, unless
+            %% the run has the config `workers => three'.
+            min_workers => ets:lookup_element(Tab, min_workers, 2, 3),
+            widen_ms =>
+                case Mode of
+                    no_widening -> infinity;
+                    _ -> 300
+                end,
             proxy => #{lock_timeout_ms => 200},
             poll_ms => 200,
             retry_ms => 50,
@@ -781,6 +785,9 @@ event(Tab, _Node, {recovery_failed, Reason}) ->
     ets:insert(Tab, {{recovery_failed, {controller, Count}}, {controller, Short}});
 event(Tab, _Node, {superseded, Epoch, _Count}) ->
     ets:insert(Tab, {{superseded, Epoch}, true});
+event(Tab, _Node, {widening, _Copies, _Allowed}) ->
+    Count = ets:update_counter(Tab, events, 1, {events, 0}),
+    ets:insert(Tab, {{widening, Count}, true});
 event(Tab, _Node, {role_failed, Role, _Pid}) ->
     Count = ets:update_counter(Tab, events, 1, {events, 0}),
     ets:insert(Tab, {{role_failed, Count}, Role});
@@ -816,7 +823,7 @@ proxy_options(Count, Mode) ->
     Options = #{
         ack =>
             case Mode of
-                ack_replicas -> replicas;
+                ack_early -> early;
                 _ -> all
             end,
         report => Mode =/= no_report,

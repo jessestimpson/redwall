@@ -146,7 +146,7 @@ remember(Tab, Logs) ->
                 true ->
                     true = ets:insert(Tab, [
                         {{session_trace_pending, LSN}, Epoch, Txns}
-                     || {LSN, {_Prev, {body, {batch, Entries}}}} <- gb_trees:to_list(Records),
+                     || {LSN, {_Prev, {batch, Entries}}} <- gb_trees:to_list(Records),
                         LSN > Seen,
                         LSN > Done,
                         not ets:member(Tab, {session_trace_pending, LSN}),

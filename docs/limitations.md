@@ -12,6 +12,17 @@ stops. A LogServer keeps the records in memory with every storage engine,
 and loses the records when it stops. A cluster with the engine `ets`
 therefore starts without data after the stop of every node.
 
+**Loss of every LogServer of an epoch.** Every LogServer of an epoch has every
+record. If all of them stop before a recovery has ended the epoch, the
+recovery resets the database and every key is lost. An epoch has as many
+LogServers on different nodes as the workers allow, up to `logs` (default 3).
+
+**Upgrade from a version with a replication degree.** An earlier version of
+redwall stored each record on some of the LogServers of an epoch. This version
+does not recover such an epoch while a LogServer of the epoch runs. An upgrade
+needs the stop of every node, and the data is lost. See "Epochs of an earlier
+version" in [recovery.md](recovery.md).
+
 **Start of a StorageServer.** A new StorageServer copies the data from
 another StorageServer. Without another StorageServer with data, it reads
 every record again from the LogServers. This is possible only while the
@@ -315,9 +326,8 @@ more gaps.
 
 ### Simulation
 
-**Faults.** The simulation kills at most 1 LogServer of each epoch, so a
-LogServer with each body runs. A new StorageServer starts without data
-after a kill. The simulation loses messages only with a kill, a cut or a
+**Faults.** The simulation keeps at least one LogServer of each epoch running.
+A new StorageServer starts without data after a kill. The simulation loses messages only with a kill, a cut or a
 disconnect of two nodes. No check covers a message that is lost while the
 connection stays.
 
@@ -356,10 +366,9 @@ ClusterController. The model of the Resolver has a key range as a set of
 keys, without the bounds. The model of the watch has one key, one watch and
 one StorageServer.
 
-The models are checked with 3 LogServers, a replication degree of 2, at
-most 3 epochs and 7 versions, and for the Resolver 2 keys and 3
-transactions. The Recovery configs with 3 epochs take about 4 hours. They
-are not run for every change. See "When to run TLC" in
+The models are checked with 3 LogServers, at most 3 epochs and 7 versions,
+and for the Resolver 2 keys and 3 transactions. The model of the recovery does
+not have the copy of records to the new LogServers. See "Limitations" in
 [formal/README.md](../formal/README.md).
 
 The model of the sessions, `formal/Session.tla`, has small bounds. Trace

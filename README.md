@@ -236,7 +236,7 @@ the complete interface.
 
 | Feature | Description |
 |---|---|
-| Fault tolerance | With the defaults, each log record is on 2 of 3 LogServers on different nodes. The cluster starts a new epoch after the failure of a role. A new StorageServer copies the data from another StorageServer |
+| Fault tolerance | Each log record is on every LogServer of the epoch: on 3 nodes with the defaults. The cluster keeps the log while one of these LogServers runs. The cluster starts a new epoch after the failure of a role. A new StorageServer copies the data from another StorageServer |
 | [Sessions](docs/cluster.md#sessions) | A worker holds a session with the ClusterController (`redwall_session`). A node that stops can end its session at once with `redwall_session:close/2`. FoundationDB has no such feature |
 | [Owned keys](docs/cluster.md#owned-keys) | A session can own keys of the application. The ClusterController clears the owned keys after the end of the session. (This feature was created with process registries in mind) |
 | [Storage engine](docs/storage-server.md#the-storage-engine) | A cluster is configured with a storage engine, as a cluster of FoundationDB is. The engine `ets` keeps the data in ETS tables in memory. A module with the behaviour `redwall_storage_engine` is another engine |
@@ -284,15 +284,14 @@ Each module also has its design in its module documentation.
 
 | Level | What it checks | Command |
 |---|---|---|
-| Unit tests | Each module, and clusters on one node, on two Erlang nodes and on four Erlang nodes. 164 tests | `make test` |
+| Unit tests | Each module, and clusters on one node, on two Erlang nodes and on four Erlang nodes. 171 tests | `make test` |
 | Mutations | The 7 unit tests with random inputs that VERIFIED.md names can fail. Each of 9 changes of the source makes one of these tests fail | `make mutations` |
-| Unit tests of `redwall_peace`, `redwall_ra` and `redwall_postgres` | The coordinated state in a peace cluster, on one node and on two Erlang nodes. The coordinated state in a ra cluster, on one node and on three Erlang nodes. The coordinated state in PostgreSQL, on one node and on three Erlang nodes, and with a failover of PostgreSQL. | `make coordinators` |
+| Unit tests of `redwall_peace`, `redwall_ra` and `redwall_postgres` | The coordinated state in a peace cluster, on one node, on two Erlang nodes and on three Erlang nodes. The coordinated state in a ra cluster, on one node and on three Erlang nodes. The coordinated state in PostgreSQL, on one node and on three Erlang nodes, and with a failover of PostgreSQL. | `make coordinators` |
 | Unit tests of `redwall_erlfdb` | The coordinated state in FoundationDB, on one node and on three Erlang nodes. | `make coordinators-erlfdb` |
 | Simulation | The whole system under the scheduler and the simulated network of [eta](https://github.com/jessestimpson/eta), with kills, partitions, disconnects and delayed messages, with planted defects. | `make dst` |
 | Strict serializability | The client histories of simulation runs, with [Porcupine](https://github.com/anishathalye/porcupine), a checker that shares no code with Redwall. Includes planted defects. | `make porcupine` |
 | Trace validation | Simulation runs are verified to be behaviours of the TLA+ model of the logging protocol, the recovery, the read versions and the StorageServer, and sessions, all checked with TLC. Includes planted defects | `make trace` |
 | Model checking | TLA+ models with TLC: the logging protocol, the recovery, the read versions and the StorageServer; the Resolver; the watch; the sessions; and the owned keys of a session. Includes planted bugs. | `make tlc` |
-| Model checking | The recovery with 3 epochs | `make tlc-long` |
 
 The simulation checks a set of invariants after every step, for example: no
 acknowledged transaction is lost by a recovery, no two acknowledged
@@ -364,8 +363,7 @@ in memory, and a message between two nodes has no network delay.
 | `make porcupine` | Check the client histories of simulation runs with Porcupine |
 | `make trace` | Validate simulation runs against `formal/Recovery.tla` and `formal/Session.tla` with TLC |
 | `make bench` | Run the benchmark |
-| `make tlc` | Run the quick TLC configs |
-| `make tlc-long` | Run the 2 TLC configs with three epochs |
+| `make tlc` | Run the TLC configs |
 
 ### Build Requirements
 
@@ -375,7 +373,7 @@ in memory, and a message between two nodes has no network delay.
 | Go | `make porcupine` | |
 | The programs of a PostgreSQL server | `make coordinators` | The tests start a server of their own. `PG_BIN` names the directory of the programs if the tests do not find it |
 | The client and the server of FoundationDB | `make coordinators-erlfdb` | The tests start a server of their own. `FDBSERVER` and `FDBCLI` name the programs if the tests do not find them |
-| Java | `make trace`, `make tlc` and `make tlc-long` | |
+| Java | `make trace` and `make tlc` | |
 - Java 11 or later for the TLC targets. The TLC jar is in `formal/vendor`.
 
 ### Source layout

@@ -48,23 +48,23 @@ Switch(s) ==
     /\ ssVersion' = saved[s].v
     /\ ssApplied' = saved[s].a
     /\ ssRolled' = saved[s].r
-    /\ UNCHANGED <<logVars, csVars, seqVars, readVars, pkcv, acked, lost>>
+    /\ UNCHANGED <<logVars, csVars, seqVars, readVars, pkcv, acked>>
 
 Step(t) ==
     CASE t.act = "LockCState"  -> LockCState(t.e)
       [] t.act = "LockLog"     -> LockLog(t.e, t.l)
       [] t.act = "Recruit"     -> Recruit(t.e)
       [] t.act = "WriteCState" -> WriteCState(t.e)
-      [] t.act = "RecoveryTxn" -> RecoveryTxn(t.e, t.r)
+      [] t.act = "RecoveryTxn" -> RecoveryTxn(t.e)
       [] t.act = "Accept"      -> Accept(t.e)
-      [] t.act = "Assign"      -> Assign(t.e, t.r)
+      [] t.act = "Assign"      -> Assign(t.e)
       [] t.act = "Persist"     -> Persist(t.e, t.l, t.v)
       [] t.act = "Ack"         -> Ack(t.e, t.v)
       [] t.act = "ReadStart"   -> ReadStart(t.q, t.e)
       [] t.act = "ReadConfirm" -> ReadConfirm(t.q, t.l)
       [] t.act = "ReadSeq"     -> ReadSeq(t.q)
       [] t.act = "ReadDone"    -> ReadDone(t.q)
-      [] t.act = "SSApply"     -> SSApply(t.l, t.v)
+      [] t.act = "SSApply"     -> SSApply(t.v)
       [] t.act = "SSFollow"    -> SSFollow
       [] OTHER                 -> FALSE
 
@@ -82,7 +82,6 @@ Holds(c) ==
       [] c[1] = "pkcv"    -> pkcv'[c[2]] = c[5]
       [] c[1] = "dv"      -> dv'[c[2]][c[3]] = c[5]
       [] c[1] = "kcv"     -> kcv'[c[2]][c[3]] = c[5]
-      [] c[1] = "data"    -> (c[4] \in data'[c[2]][c[3]]) = c[5]
       [] c[1] = "rSeq"    -> rSeq'[c[2]] = c[5]
       [] c[1] = "rVer"    -> rVer'[c[2]] = c[5]
       [] c[1] = "ssEpoch" -> ssEpoch' = c[5]

@@ -117,12 +117,11 @@
 %% The LogServers of one epoch. `logs' holds one entry `{Id, Pid}' for
 %% each LogServer: the identifier (`redwall_log:id()') and the process
 %% that the recovery started. A process that reads the coordinated state
-%% has the process of each LogServer. `logs' and `replication' are not
-%% interpreted by this module.
+%% has the process of each LogServer. This module does not interpret
+%% `logs'.
 -type log_system() :: #{
     epoch := epoch(),
     logs := [term()],
-    replication := pos_integer(),
     %% Where the LogServers of the epoch keep their records
     %% (`redwall_log:durability/0'). A log system without the key has
     %% LogServers that keep their records in memory.
@@ -132,7 +131,6 @@
 -type old_log_system() :: #{
     epoch := epoch(),
     logs := [term()],
-    replication := pos_integer(),
     end_version := version()
 }.
 

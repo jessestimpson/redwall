@@ -17,8 +17,9 @@
 %%   Resolver and of the Proxy. This is the work of a ClusterController. In these runs the harness does
 %%   this work at times that the seed selects, so two recoveries overlap
 %%   more often than with a ClusterController.</li>
-%% <li>A recovery recruits 3 LogServers with a replication degree of
-%%   2.</li>
+%% <li>A recovery recruits 3 LogServers. The harness kills up to 2 of
+%%   them. The statistic `epochs_with_two_killed_logs' has the number of
+%%   the epochs with 2 killed LogServers.</li>
 %% <li>A run has 1, 2 or 3 StorageServers. Each one sends each request
 %%   to a LogServer again every 1 s of the virtual clock.</li>
 %% <li>The run has the simulated network of eta. The coordinated state,
@@ -136,8 +137,9 @@
 %% <li>`kill_log', `kill_sequencer', `kill_proxy' and `kill_resolver' kill
 %%   the worker node of one role of that kind that runs. The kill stops
 %%   every role on the node, and the candidate if the node has one.</li>
-%% <li>The harness kills a worker node only if no epoch then has 2 killed
-%%   LogServers.</li>
+%% <li>The harness kills a worker node only if the number of killed
+%%   LogServers of each epoch is then below the number of LogServers of
+%%   the epoch.</li>
 %% <li>The ClusterController recruits again after the failure of a role,
 %%   and a candidate wins an election after the failure of the
 %%   leader.</li>
@@ -162,9 +164,21 @@
 %%   state, and the process of the epoch runs.</li>
 %% <li>`worker_db_info' - each worker that runs has the information of
 %%   the leader about the database.</li>
+%% <li>`log_copies' - the number of nodes with a LogServer of the current
+%%   epoch is 3, or the number of the workers that run if it is
+%%   lower.</li>
 %% <li>`late_commit' and `watch_fires' - in a run with the config
 %%   `late_watches'. See "Runs with late watches".</li>
 %% </ul>
+%%
+%% == Runs with three worker nodes ==
+%%
+%% With the config `workers => three', the first `recover' operation starts
+%% 3 worker nodes of the class `unset', each with a candidate, and a
+%% ClusterController recruits with 1 worker. An epoch can have its
+%% LogServers on fewer nodes than the workers allow. The ClusterController
+%% widens the epoch after 300 ms (see "Widening" in `redwall_cluster_controller').
+%% The statistic `widenings' has the number of these recoveries.
 %%
 %% == Runs with the pop ==
 %%
@@ -544,8 +558,7 @@
 %% <li>`unique_versions' - no LSN is acknowledged in two epochs, and no
 %%   pair of an LSN and an index in a batch is acknowledged to two
 %%   clients. This is `UniqueVersions' of the model.</li>
-%% <li>`no_loss' - no recovery ends with `missing_body'. This is `NoLoss'
-%%   of the model.</li>
+%% <li>`no_loss' - no recovery ends with `missing_record'.</li>
 %% <li>`body_available' - the body of every acknowledged record is on a
 %%   LogServer of its epoch that runs, or the record is at or below the
 %%   popped version of such a LogServer.</li>
@@ -803,9 +816,8 @@
 %% The config key `mode' selects a defect:
 %%
 %% <ul>
-%% <li>`ack_replicas' - a Proxy answers a client after the 2 LogServers
-%%   with the body have answered. See `RecoveryAckReplicasOnly' in
-%%   `formal/README.md'.</li>
+%% <li>`ack_early' - a Proxy answers a client after 2 of the 3 LogServers
+%%   have answered. See `RecoveryAckEarly' in `formal/README.md'.</li>
 %% <li>`no_cas' - the coordinated state accepts a write from a Sequencer
 %%   whose epoch is not the recovery count. See `RecoveryNoCas'.</li>
 %% <li>`no_copy' - a recovery copies no record to the new LogServers.</li>
@@ -904,6 +916,8 @@
 %%   compare the owner of a key with its session. The audit does not check
 %%   `owned_rows'.</li>
 %% <li>`owned_no_cleanup' - a leader performs no cleanup.</li>
+%% <li>`no_widening' - a ClusterController does not widen an epoch. See
+%%   "Runs with three worker nodes".</li>
 %% </ul>
 %%
 %% == Limitations ==
@@ -1206,6 +1220,10 @@ init(Seed, Config) ->
         end,
     ok = eta_net:place(clients, []),
     true = ets:insert(Tab, {{node, clients}, true}),
+    %% The worker nodes. See "Runs with three worker nodes".
+    WorkerNodes = maps:get(workers, Config, eight),
+    true = WorkerNodes =:= eight orelse maps:get(controller, Config, false),
+    _ = WorkerNodes =:= three andalso ets:insert(Tab, {min_workers, 1}),
     %% The second cluster of a run with two clusters. See "Runs with two
     %% clusters".
     Second = maps:get(second_cluster, Config, false),
@@ -1242,6 +1260,7 @@ init(Seed, Config) ->
         seed => Seed,
         %% Whether ClusterControllers recruit the Sequencers of the run.
         controller => maps:get(controller, Config, false),
+        workers => WorkerNodes,
         %% Whether the workload cuts connections. With `controllers', it
         %% cuts connections between nodes with a ClusterController
         %% process only.
@@ -1667,6 +1686,14 @@ execute(recover, N, S00 = #{tab := Tab, cstate := CState, mode := Mode, window :
     case Controller of
         false ->
             spawn_op(redwall_dst_client:sequencer_node(N), fun() -> redwall_dst_client:recover(Tab, N, CState, Mode) end, S);
+        true when N =:= 1, map_get(workers, S) =:= three ->
+            %% 3 worker nodes, each with a candidate for the
+            %% ClusterController.
+            lists:foldl(
+                fun(K, Acc) -> spawn_op(redwall_dst_client:worker_node(K), fun() -> redwall_dst_client:worker(Tab, CState, Mode, unset, true) end, Acc) end,
+                S,
+                lists:seq(1, 3)
+            );
         true when N =:= 1 ->
             %% 4 worker nodes of the class `stateless', of which 3 have a
             %% candidate for the ClusterController, and 4 worker nodes of
@@ -1822,16 +1849,16 @@ execute({Kill, R}, _N, S = #{tab := Tab, controller := true}) when Kill =:= kill
 execute({kill_log, R}, _N, S = #{tab := Tab, cstate := CState}) ->
     case current(CState) of
         #{epoch := Epoch, logs := Logs} ->
-            case ets:member(Tab, {killed_log, Epoch}) of
-                true ->
-                    S;
+            case may_kill_logs(Tab, CState, Epoch, 1) of
                 false ->
+                    S;
+                true ->
                     {Id, _Pid} = pick(R, Logs),
                     case lists:keymember(Id, 1, log_pids(Tab)) of
                         false ->
                             S;
                         true ->
-                            true = ets:insert(Tab, {{killed_log, Epoch}, true}),
+                            ok = killed_logs(Tab, Epoch, 1),
                             kill(redwall_dst_client:log_node(Id), kills_log, S)
                     end
             end;
@@ -2122,7 +2149,7 @@ remember_watch_records(Tab, Logs) ->
                 false ->
                     true = ets:insert(Tab, [
                         {{watch_record, Key, LSN, Epoch}, After}
-                     || {LSN, {_Prev, {body, {batch, Entries}}}} <- gb_trees:to_list(Records),
+                     || {LSN, {_Prev, {batch, Entries}}} <- gb_trees:to_list(Records),
                         LSN > Seen,
                         Key <- Keys,
                         {changed, After} <- [value_after(Key, Entries)]
@@ -2469,10 +2496,21 @@ controller_final(#{tab := Tab, cstate := CState}) ->
                         [] -> ok;
                         Nodes -> violation(worker_db_info, #{nodes => Nodes, workers => length(Workers)})
                     end
-                end
+                end,
+                fun() -> log_copies(Tab, current(CState), length(Workers)) end
             ]);
         _ ->
             violation(leader, #{term => Term, leaders => [T || {T, _, _} <- Leaders]})
+    end.
+
+%% The number of nodes with a LogServer of the current epoch is 3, or the
+%% number of the workers that run if it is lower.
+log_copies(Tab, #{epoch := Epoch, logs := Logs}, WorkerCount) ->
+    Nodes = lists:usort([Node || {_Id, Pid} <- Logs, [Node] <- ets:match(Tab, {{at, Pid}, '$1', log})]),
+    Copies = length(Nodes),
+    case min(3, WorkerCount) of
+        Allowed when Copies >= Allowed -> ok;
+        Allowed -> violation(log_copies, #{epoch => Epoch, copies => Copies, allowed => Allowed})
     end.
 
 %% The checks of the second cluster at the end of a run with two
@@ -2785,6 +2823,7 @@ record_stats(Tab) ->
     bump(runs_with_two_leaders, length(ets:lookup(Tab, two_leaders))),
     bump(leaders, length(ets:match(Tab, {{leader, '_'}, '_'}))),
     bump(role_failures, length(ets:match(Tab, {{role_failed, '_'}, '_'}))),
+    bump(widenings, length(ets:match(Tab, {{widening, '_'}, '_'}))),
     bump(superseded, length(ets:match(Tab, {{superseded, '_'}, '_'}))),
     bump(acks, length(ets:match(Tab, {{ack, '_'}, '_', '_'}))),
     %% The changes and the replacements of the coordinators that ended.
@@ -2935,7 +2974,7 @@ record_watch_stats(Tab, CState) ->
 %% ---------------------------------------------------------------------------
 
 no_loss(Tab) ->
-    case [Reason || [Reason = {missing_body, _}] <- ets:match(Tab, {{recovery_failed, '_'}, '$1'})] of
+    case [Reason || [Reason = {missing_record, _}] <- ets:match(Tab, {{recovery_failed, '_'}, '$1'})] of
         [] -> ok;
         [Reason | _] -> violation(no_loss, #{reason => Reason})
     end.
@@ -3059,7 +3098,7 @@ expendable(Tab, Storage) ->
 %% The record `LSN' has a body with an entry of the client `C'.
 has_body(LSN, C, Records) ->
     case gb_trees:lookup(LSN, Records) of
-        {value, {_Prev, {body, {batch, Entries}}}} -> 
+        {value, {_Prev, {batch, Entries}}} ->
             lists:any(
                 fun
                     (Entry) when is_list(Entry) -> lists:any(fun(Mutation) -> match_client(Mutation, C) end, Entry);
@@ -3174,7 +3213,7 @@ remember_written(Tab, Logs) ->
                 true ->
                     true = ets:insert(Tab, [
                         {{written, C}, LSN}
-                     || {LSN, {_Prev, {body, {batch, Entries}}}} <- gb_trees:to_list(Records),
+                     || {LSN, {_Prev, {batch, Entries}}} <- gb_trees:to_list(Records),
                         LSN > Seen,
                         Entry <- Entries,
                         is_list(Entry),
@@ -3192,7 +3231,7 @@ written(Logs) ->
     maps:from_list([
         {C, LSN}
      || {_Id, #{records := Records}} <- Logs,
-        {LSN, {_Prev, {body, {batch, Entries}}}} <- gb_trees:to_list(Records),
+        {LSN, {_Prev, {batch, Entries}}} <- gb_trees:to_list(Records),
         Entry <- Entries,
         is_list(Entry),
         {set, _Key, {client, C}} <- Entry
@@ -3628,19 +3667,35 @@ records(#{records := Table}) ->
         error:badarg -> []
     end.
 
-%% Kills a worker node, if the kill leaves every epoch with at most one
-%% killed LogServer. An epoch keeps a record on 2 of its 3 LogServers, so
-%% a second kill can remove an acknowledged record.
-kill_worker(Node, Role, S = #{tab := Tab}) ->
+%% Whether the kill of `Count' LogServers of the epoch leaves the epoch with
+%% a LogServer that the harness has not killed. The harness kills at most 1
+%% LogServer of an epoch that is not in the coordinated state.
+may_kill_logs(Tab, CState, Epoch, Count) ->
+    #{current := Current, old := Old} = maps:merge(#{current => undefined, old => []}, cstate(CState)),
+    Limit =
+        case [length(Logs) || #{epoch := E, logs := Logs} <- [Current | Old], E =:= Epoch] of
+            [LogCount] -> LogCount;
+            [] -> 2
+        end,
+    ets:lookup_element(Tab, {killed_logs, Epoch}, 2, 0) + Count < Limit.
+
+killed_logs(Tab, Epoch, Count) ->
+    Killed = ets:update_counter(Tab, {killed_logs, Epoch}, Count, {{killed_logs, Epoch}, 0}),
+    _ = Killed >= 2 andalso bump(epochs_with_two_killed_logs),
+    ok.
+
+%% Kills a worker node, if each record of every epoch then has a LogServer
+%% that runs. See `may_kill_logs/4'.
+kill_worker(Node, Role, S = #{tab := Tab, cstate := CState}) ->
     %% In a run with two clusters, the node also has roles of the second
     %% cluster. The rule holds for the epochs of both clusters.
-    Tables = [Tab | [TabB || {second_cluster, TabB, _LocalB} <- ets:lookup(Tab, second_cluster)]],
-    Epochs = [{T, log_epochs(T, Node)} || T <- Tables],
-    case lists:any(fun({T, Es}) -> lists:any(fun(Epoch) -> ets:member(T, {killed_log, Epoch}) end, Es) end, Epochs) of
-        true ->
-            S;
+    Tables = [{Tab, CState} | [{TabB, {local, LocalB}} || {second_cluster, TabB, LocalB} <- ets:lookup(Tab, second_cluster)]],
+    Logs = [{T, C, Epoch, Count} || {T, C} <- Tables, {Epoch, Count} <- log_epochs(T, Node)],
+    case lists:all(fun({T, C, Epoch, Count}) -> may_kill_logs(T, C, Epoch, Count) end, Logs) of
         false ->
-            _ = [ets:insert(T, [{{killed_log, Epoch}, true} || Epoch <- Es]) || {T, Es} <- Epochs],
+            S;
+        true ->
+            lists:foreach(fun({T, _C, Epoch, Count}) -> ok = killed_logs(T, Epoch, Count) end, Logs),
             Candidate =
                 case ets:lookup(Tab, {controller, Node}) of
                     [{_, Controller}] -> is_process_alive(Controller);
@@ -3653,9 +3708,11 @@ kill_worker(Node, Role, S = #{tab := Tab}) ->
             kill(Node, list_to_atom("kills_" ++ atom_to_list(Role)), S)
     end.
 
-%% The epochs with a LogServer on the node `Node'.
+%% The epochs with LogServers on the node `Node', and the number of these
+%% LogServers.
 log_epochs(Tab, Node) ->
-    lists:usort([Epoch || [{Epoch, _Index}, Pid] <- ets:match(Tab, {{log, '$1'}, '$2'}), [] =/= ets:match(Tab, {{at, Pid}, Node, log})]).
+    Epochs = [Epoch || [{Epoch, _Index}, Pid] <- ets:match(Tab, {{log, '$1'}, '$2'}), [] =/= ets:match(Tab, {{at, Pid}, Node, log})],
+    [{Epoch, length([E || E <- Epochs, E =:= Epoch])} || Epoch <- lists:usort(Epochs)].
 
 %% Kills every process on a simulated node, between steps.
 kill(Node, Stat, S) ->

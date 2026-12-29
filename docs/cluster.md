@@ -39,8 +39,8 @@ Recruitment:
    that worker.
 3. With several workers, each LogServer of an epoch is on a worker of
    its own: an epoch has `logs` LogServers, or one for each worker if
-   the leader has fewer workers, and `replication` is at most the number
-   of LogServers. Before 2026-11-23 the leader used a worker for two
+   the leader has fewer workers. Every LogServer stores every record of
+   the epoch. Before 2026-11-23 the leader used a worker for two
    LogServers when it had fewer workers than `logs`, and the stop of one
    node could then end every LogServer with a record. With one worker,
    every LogServer is on that worker. The leader prefers the class `log`
@@ -52,6 +52,43 @@ Recruitment:
 5. The leader sends the epoch and the process of the epoch to every
    worker. `redwall_worker:db_info/1` returns them on each node with a
    worker.
+
+### Widening of an epoch
+
+The LogServers of an epoch do not change. A worker that registers after the
+recruitment has no LogServer until the next epoch.
+
+The leader recruits a new epoch when the registered workers allow LogServers on
+more nodes than the epoch has. The number of nodes that the workers allow is
+the lower one of `logs` (default 3) and the number of registered workers. The
+leader waits for `widen_ms` (default 1,000 ms) after the registration of a
+worker, so several workers that register in that time cause one recovery.
+Commits wait during that recovery. With `widen_ms => infinity`, the leader does
+not widen an epoch.
+
+| `logs` | Workers at the recruitment | Workers that register later | New epoch |
+|---|---|---|---|
+| 3 | 1 | 1 | Yes, with 2 LogServers |
+| 3 | 2 | 1 | Yes, with 3 LogServers |
+| 3 | 3 | 1 | No. The epoch has LogServers on 3 nodes |
+
+### Copies of the log
+
+Every LogServer of an epoch stores every record of the epoch. An epoch with 3
+LogServers on 3 nodes keeps its data after the loss of 2 of the LogServers. A
+cluster of 3 nodes therefore keeps its data after the stop of 2 nodes, if the
+third node keeps running with a LogServer of the epoch and a StorageServer that
+is current.
+
+The cluster has no epoch while a majority of the coordinators does not run. A
+node that starts again without data gives the coordinators a majority, and the
+recovery reads the records from the LogServer that kept running.
+
+An epoch commits, and gives read versions, only while every one of its
+LogServers answers. The stop of one LogServer ends the epoch. Commits and read
+versions wait until the next epoch has recovered.
+
+### Failure of a role
 
 The leader monitors the process of the epoch and the LogServers. When
 one of them stops, or the connection to its node ends, or the
@@ -813,21 +850,25 @@ The options of `status/1`:
 | `generation` | The number of resets of the database after the loss of LogServers |
 | `storage_engine` | The storage engine of the StorageServers that answer: `ets`, `undefined` if none answers, or `{differ, Names}` |
 | `storage_durability` | `memory` if a StorageServer that stops loses its data, which holds for the engine `ets`. `disk` otherwise |
-| `healthy` | The cluster has an epoch that the ClusterController has given to the workers, and every coordinator, every LogServer of the epoch and every StorageServer runs and is current |
+| `healthy` | The cluster has an epoch that the ClusterController has given to the workers, and every coordinator, every LogServer of the epoch and every StorageServer runs and is current. The epoch has LogServers on as many nodes as the registered workers allow |
 | `fault_tolerance` | `max_node_failures_without_losing_data` and `max_node_failures_without_losing_availability`: the numbers of nodes that can stop at the same time. `safe_to_stop`: the nodes whose stop alone leaves the cluster available |
 | `nodes` | The coordinator, the worker, the LogServers of the epoch and the StorageServer of each node |
 | `coordinators`, `logs`, `workers`, `storages` | The numbers of processes that run |
 | `problems` | The reasons for which the cluster is not healthy |
 
 **Loss of data.** The cluster keeps its data after the stop of a set of nodes
-if fewer than `replication` LogServers of the current epoch are stopped, and a
-current StorageServer is on another node.
+if at least one LogServer of the current epoch and a current StorageServer are
+on other nodes.
 
 **Availability.** The cluster stays available if it also keeps a majority of
 the coordinators and `min_workers` registered workers. With a
 `redwall_cstate_local` process, or a backend without the callback
 `coordinator_list/1`, the status has no coordinators, and only `min_workers`
 applies.
+
+**Copies of the records.** The problem `{copies, Copies, Allowed}` means that
+the registered workers allow LogServers on more nodes than the epoch has. The
+problem ends after the [widening of the epoch](#widening-of-an-epoch).
 
 **Restart of the nodes.** An operator who restarts the nodes one after another
 stops a node only if it is in `safe_to_stop`, and waits for `healthy` before

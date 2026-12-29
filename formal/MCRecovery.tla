@@ -18,9 +18,13 @@ NeverThirdEpoch ==
 NeverDiscard ==
     ~(\E e \in csEnded, l \in Logs : dv[e][l] > csEnd[e])
 
-\* A recovery copies a record from the old epoch to the new epoch.
-NeverCopy ==
-    ~(\E e \in Epochs, l \in Logs : phase[e] = "accepting" /\ \E v \in data[e][l] : v <= rv[e])
+\* A recovery with the answer of one LogServer keeps a record above the
+\* previous epoch's end version, and the new epoch accepts commits.
+NeverKeep ==
+    ~(\E e \in Epochs :
+        /\ phase[e] = "accepting"
+        /\ Cardinality(replied[e]) = 1
+        /\ \E v \in sent[old[e]] : v > pev[e] /\ v <= rv[e])
 
 \* The StorageServer removes a record.
 NeverRollback == ~ssRolled

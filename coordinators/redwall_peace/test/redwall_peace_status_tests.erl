@@ -34,7 +34,7 @@ one_node() ->
             storage_engine := undefined,
             storage_durability := undefined,
             coordinators := #{total := 3, up := 0, majority := 2},
-            logs := #{total := 0, up := 0, replication := 0},
+            logs := #{total := 0, up := 0},
             storages := #{total := 0, up := 0, current := 0},
             fault_tolerance := #{max_node_failures_without_losing_data := 0, max_node_failures_without_losing_availability := 0, safe_to_stop := []}
         },
@@ -70,7 +70,7 @@ one_node() ->
                 storage_engine := ets,
                 storage_durability := memory,
                 coordinators := #{total := 3, up := 3, majority := 2},
-                logs := #{total := 3, up := 3, replication := 2},
+                logs := #{total := 3, up := 3},
                 workers := #{registered := 1, min := 1},
                 storages := #{total := 1, up := 1, current := 1},
                 fault_tolerance := #{max_node_failures_without_losing_data := 0, max_node_failures_without_losing_availability := 0, safe_to_stop := []}
@@ -178,16 +178,10 @@ two_nodes() ->
         ),
         ?assertEqual(lists:sort([First, Second]), lists:sort(maps:keys(maps:get(nodes, Status)))),
         ?assertMatch(#{First := #{coordinator := up, worker := true, logs := 1}, Second := #{coordinator := none, worker := true, logs := 1}}, maps:get(nodes, Status)),
-        #{logs := #{replication := Replication}, fault_tolerance := Tolerance} = Status,
-        %% One node can stop without a loss of data if each record is on
-        %% the 2 LogServers. The StorageServer of the other node is
-        %% current.
-        Data =
-            case Replication of
-                2 -> 1;
-                1 -> 0
-            end,
-        ?assertEqual(Data, maps:get(max_node_failures_without_losing_data, Tolerance)),
+        #{fault_tolerance := Tolerance} = Status,
+        %% One node can stop without a loss of data: the other node has a
+        %% LogServer with every record and a current StorageServer.
+        ?assertEqual(1, maps:get(max_node_failures_without_losing_data, Tolerance)),
         %% With `min_workers' of 2, the stop of either node leaves 1
         %% worker, so no node can stop.
         ?assertEqual(0, maps:get(max_node_failures_without_losing_availability, Tolerance)),
@@ -196,7 +190,7 @@ two_nodes() ->
         %% lost. The first node has every coordinator, so it cannot stop.
         #{fault_tolerance := Relaxed} = redwall_status:status(Options#{min_workers => 1}),
         ?assertEqual(0, maps:get(max_node_failures_without_losing_availability, Relaxed)),
-        ?assertEqual([Second || Data =:= 1], maps:get(safe_to_stop, Relaxed)),
+        ?assertEqual([Second], maps:get(safe_to_stop, Relaxed)),
         %% The StorageServer of the second node stops. The stop of the
         %% first node then loses data.
         ok = peer:call(Peer, redwall_storage, stop, [Storage2]),

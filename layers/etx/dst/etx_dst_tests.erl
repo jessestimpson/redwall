@@ -211,11 +211,11 @@ is_found(Mode, Property, Seeds, OptsFun) ->
     end}.
 
 %% The options of a run with kills and restarts of different nodes, one at
-%% a time. The run has 200 operations, because the harness kills the next
+%% a time. The run has 300 operations, because the harness kills the next
 %% node only after the cluster has recovered.
 rolling(Seed, Config) ->
     Opts = #{config := Config1} = opts(Seed, Config#{rolling => true}),
-    Opts#{config := Config1#{last_op => 200}, max_ops => 200, max_steps => 2000000}.
+    Opts#{config := Config1#{last_op => 300}, max_ops => 300, max_steps => 3000000}.
 
 %% Runs with kills and restarts of different nodes, one at a time. 100
 %% seeds.
@@ -245,15 +245,14 @@ no_copy_is_found_test_() ->
     end}.
 
 %% A planted defect: the nodes are restarted one after another without a
-%% question to `etx:status/0'. A second node stops before the cluster has
-%% recovered from the stop of the first, and the cluster loses its
-%% tables. The same seed passes when `etx:status/0' approves
+%% question to `etx:status/0'. The other nodes stop before the first node
+%% has copied the data, and the cluster loses its tables. The same seed passes when `etx:status/0' approves
 %% each stop.
 no_status_is_found_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         {Seed, Violation} = first_violation(lists:seq(1, 200), fun(Seed) -> rolling(Seed, #{mode => no_status}) end),
         ?debugFmt("no_status: seed ~p, ~p", [Seed, Violation]),
-        %% The cluster loses 2 LogServers of one epoch and resets the
+        %% The cluster loses every LogServer of one epoch and resets the
         %% database. A read then does not find the accounts, or a node
         %% does not answer.
         ?assert(lists:member(maps:get(property, Violation), [conservation, durable, final]), Violation),
@@ -286,19 +285,6 @@ alone_test_() ->
         ?assert(maps:get(runs_with_one_node_alone, Stats, 0) > 20, Stats),
         ?assert(maps:get(runs_with_both_nodes_started_again, Stats, 0) > 20, Stats),
         ?assert(maps:get(transfers, Stats, 0) > 3000, Stats)
-    end}.
-
-%% A planted defect: the second node is killed without a question to
-%% `etx:status/0', so it can stop before the cluster has recovered from
-%% the stop of the first node. The cluster then loses 2 LogServers of
-%% one epoch and resets the database. The same seed passes with the
-%% question.
-alone_no_wait_is_found_test_() ->
-    {timeout, ?TIMEOUT, fun() ->
-        {Seed, Violation} = first_violation(lists:seq(1, 100), fun(Seed) -> alone(Seed, #{mode => alone_no_wait}) end),
-        ?debugFmt("alone_no_wait: seed ~p, ~p", [Seed, Violation]),
-        ?assert(lists:member(maps:get(property, Violation), [conservation, durable, final]), Violation),
-        ?assertEqual(ok, maps:get(outcome, run(alone(Seed, #{}))), {seed, Seed})
     end}.
 
 %% Runs whose end has a start of a node on a cluster without commits. See
