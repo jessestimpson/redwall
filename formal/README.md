@@ -56,7 +56,8 @@ StorageServer that takes no further step.
    Recovery Version (RV) as the lowest version of the answers.
 4. `Join(n, s)`: a StorageServer joins epoch `n`. A StorageServer above the RV
    removes the records above the RV. A StorageServer below the RV receives the
-   missing records from a member that answered the lock (`CopyRecords`). A join
+   missing records from a member that answered the lock (`CopyRecords`). The
+   StorageServer then has the data of the old epoch up to the RV. A join
    can arrive after step 5. The StorageServer is then not a member.
 5. `WriteCState(n)`: the Sequencer writes the new log system, if the
    recovery count is still `n`. The epoch needs at least one member.
@@ -223,10 +224,10 @@ Trace validation checks that a run of the code is a behaviour of
 
 | Runs | Seeds | Actions of the model | Confirmations | StorageServers | `Persist` | `Follow` | `Tail` | `Copy` |
 |---|---|---|---|---|---|---|---|---|
-| No faults | 40 | 32,730 | 2,833 | 160 | 6,908 | 218 | 2,269 | 19 |
-| Faults | 100 | 37,381 | 3,131 | 547 | 5,752 | 1,036 | 2,475 | 155 |
-| ClusterControllers and faults | 40 | 12,882 | 1,066 | 215 | 1,848 | 356 | 776 | 41 |
-| A peace cluster and faults | 40 | 13,719 | 1,137 | 212 | 2,189 | 346 | 832 | 61 |
+| No faults | 40 | 33,431 | 2,855 | 160 | 7,788 | 45 | 1,109 | 2 |
+| Faults | 100 | 36,495 | 2,781 | 554 | 6,478 | 735 | 1,929 | 46 |
+| ClusterControllers and faults | 40 | 14,342 | 1,061 | 224 | 2,340 | 353 | 406 | 33 |
+| A peace cluster and faults | 40 | 14,590 | 1,185 | 204 | 2,471 | 259 | 635 | 27 |
 
 A run has 3 to 5 StorageServers, and more after a kill. `Stores` of
 `TraceRecovery.tla` has every StorageServer of the run. TLC checks the
@@ -237,12 +238,12 @@ invariants `Durable`, `UniqueVersions`, `KcvSound`, `ReadVersionOrder`,
 
 | Planted defect | First seed that TLC rejects | Rejected action |
 |---|---|---|
-| `ack_early` | 1 | `Ack`: not every member of the epoch has persisted the LSN |
-| `no_cas` | 1 | A write of the coordinated state that lowers the recovery count |
+| `ack_early` | 2 | `Ack`: not every member of the epoch has persisted the LSN |
+| `no_cas` | 2 | A write of the coordinated state that lowers the recovery count |
 | `no_report` | 1 | `Ack`: the read version of the code is not the read version of the model |
-| `no_push_order`, in the runs of `disconnects_test_` | 46 | A StorageServer whose log has a record and does not have the previous record |
+| `no_push_order`, in the runs of `disconnects_test_` | 6 | A StorageServer whose log has a record and does not have the previous record |
 | `no_confirm` | 1 | `ReadDone`: a member has not confirmed the epoch |
-| `no_rollback` | 4 | `Persist`: the StorageServer has a record that the StorageServer of the model has removed |
+| `no_rollback` | 7 | `Persist`: the StorageServer has a record that the StorageServer of the model has removed |
 
 Because trace validation checks the code against the model, the TLC configs
 do not need a new run when only the code changes.
@@ -296,14 +297,14 @@ model to the time of the virtual clock.
 
 | Runs | Seeds | Actions of the model | `Receive` | `JobCommit` |
 |---|---|---|---|---|
-| No faults | 30 | 28,457 | 4,410 | 60 |
-| Cuts of a worker node | 100 | 298,931 | 29,640 | 321 |
-| Every fault | 100 | 110,727 | 8,687 | 348 |
-| Partitions between ClusterController nodes | 50 | 58,902 | 4,523 | 180 |
-| Cuts of a worker node, and calls of `redwall_session:close/2` | 50 | 141,961 | 12,080 | 247 |
-| Every fault, and calls of `redwall_session:close/2` | 50 | 54,047 | 3,521 | 166 |
+| No faults | 30 | 33,862 | 5,252 | 60 |
+| Cuts of a worker node | 100 | 336,701 | 33,210 | 307 |
+| Every fault | 100 | 119,611 | 10,434 | 365 |
+| Partitions between ClusterController nodes | 50 | 63,353 | 5,523 | 201 |
+| Cuts of a worker node, and calls of `redwall_session:close/2` | 50 | 155,598 | 13,381 | 247 |
+| Every fault, and calls of `redwall_session:close/2` | 50 | 59,110 | 3,782 | 190 |
 
-The last two rows have 240 `Close` actions and 222 `ReceiveClosed` actions.
+The last two rows have 268 `Close` actions and 252 `ReceiveClosed` actions.
 
 The runs also have 5 planted defects, which TLC must reject. The
 seeds are the results of 2026-12-29:
@@ -311,10 +312,10 @@ seeds are the results of 2026-12-29:
 | Planted defect | First seed that TLC rejects | Rejected action |
 |---|---|---|
 | `session_long_lease` | 1 | `Receive`: the end of the lease of the code is not the start time of the read plus `Timeout` |
-| `session_no_fence` | 17 | `JobCommit` of a leader, after the database has a higher term |
+| `session_no_fence` | 8 | `JobCommit` of a leader, after the database has a higher term |
 | `session_close_held` | 2 | `Close`: the lease of the code does not end |
-| `session_close_answer` | 13 | `Receive`: the worker of the code has the lease of an answer after its request for the end |
-| `session_close_early` | 2 | `ReceiveClosed`: the leader of the model has not answered the request |
+| `session_close_answer` | 18 | `Receive`: the worker of the code has the lease of an answer after its request for the end |
+| `session_close_early` | 1 | `ReceiveClosed`: the leader of the model has not answered the request |
 
 An invariant of the simulation is also violated in 4 of the 5 rejected runs. The
 run of `session_long_lease` at seed 1 violates none.
@@ -342,6 +343,7 @@ Limitations:
 | Recovery | `UniqueVersions` | An LSN is acknowledged in one epoch only |
 | Recovery | `KcvSound` | A StorageServer has no record at or below its Known Committed Version that a recovery discarded, and no recovery in progress discards one |
 | Recovery | `BelowNextEpoch` | No member persists a record of a client at or above the first LSN of the next epoch |
+| Recovery | `MembersCanJoin` | A member that answered the lock of a recovery has joined the new epoch or can join it |
 | Recovery | `ReadVersionOrder` | A read version is at or above every LSN that was acknowledged, in any epoch, before the client asked |
 | Recovery | `StorageSafe` | When a StorageServer has the version of a read version, it has no record of a client at or below that version that a recovery discarded |
 | Recovery | `StorageComplete` | At that time the StorageServer has every acknowledged record at or below that version |
@@ -360,8 +362,9 @@ Limitations:
 
 ## Configs and results
 
-All Recovery configs have 3 StorageServers, except `RecoveryNoCas` and
-`RecoveryReads` with 2. They have a `Gap` of 2, and `AckMissing = 0` and
+All Recovery configs have 3 StorageServers, except `RecoveryNoCas`,
+`RecoveryReads` and `RecoveryFourEpochs` with 2. They have a `Gap` of 2, except
+`RecoveryFourEpochs` with 1, and `AckMissing = 0` and
 `ConfirmMissing = 0` unless the config plants a bug. All Resolver configs have
 2 keys, 3 transactions, a window of 3 versions and a `MaxStep` of 2. All Watch
 configs have 2 values. All Session configs have a `Timeout` of 1. The results
@@ -372,8 +375,9 @@ processors.
 
 | Config | Bounds | Invariants | Distinct states | Time |
 |---|---|---|---|---|
-| `RecoverySafe` | 3 StorageServers, 3 epochs, 4 versions | `Durable`, `UniqueVersions`, `KcvSound`, `BelowNextEpoch`, `StorageSafe`, `StorageComplete` | 40,934,130 | 10 min 6 s |
-| `RecoveryReads` | 2 StorageServers, 3 epochs, 4 versions, 1 request | `ReadVersionOrder` | 4,474,504 | 37 s |
+| `RecoverySafe` | 3 StorageServers, 3 epochs, 4 versions | `Durable`, `UniqueVersions`, `KcvSound`, `BelowNextEpoch`, `StorageSafe`, `StorageComplete` | 33,754,769 | 7 min 40 s |
+| `RecoveryReads` | 2 StorageServers, 3 epochs, 4 versions, 1 request | `ReadVersionOrder` | 3,996,118 | 32 s |
+| `RecoveryFourEpochs` | 2 StorageServers, 4 epochs, 3 versions, `Gap` 1 | As `RecoverySafe`, and `MembersCanJoin` | 2,074,045 | 18 s |
 | `ResolverSafe` | 3 epochs, 15 versions, `Gap` 3 | `NoConflict`, `BlindWritesCommit` | 4,445,361 | 14 s |
 | `ResolverSmallestGap` | 2 epochs, 10 versions, `Gap` 2 | As `ResolverSafe` | 970,557 | 3 s |
 | `WatchSafe` | 6 LSNs, 2 recoveries | `ReadySound`, and the temporal property `Fires` | 1,591,146 | 26 s |
@@ -615,6 +619,17 @@ of 3, and `SessionShortGrace` fails with a `Grace` of 2. In the model,
 defaults of redwall, a `timeout_ms` of 5000 and a `grace_ms` of 10000,
 this is a difference of at most 2500 ms between the clocks of two nodes
 during a run.
+
+### A finding of the simulation
+
+The simulation found a cluster without an epoch on 2026-12-29. An epoch ended
+before its first record, and the recovery of the next epoch stopped after the
+joins. The StorageServers then refused every later join, because they did not
+record the epoch that the joins had recovered. The state needs 4 epochs, so
+`RecoverySafe` with 3 epochs did not contain it. `RecoveryFourEpochs` and the
+invariant `MembersCanJoin` were added with the correction. TLC finds a violation
+of `MembersCanJoin` in the model without the correction after 31,365 distinct
+states.
 
 ### A finding of the model
 

@@ -40,8 +40,8 @@ of eta. The harness is [dst/redwall_dst.erl](../dst/redwall_dst.erl).
 The simulated system has one process for the coordinated state
 ([redwall_cstate_local](../src/redwall_cstate_local.erl)), or a peace
 cluster of 3 servers in the tests with the name `peace_`. A run has 3, 4 or 5
-StorageServers, or 4 with ClusterControllers. A recovery selects up to 3 of them
-as the members of the new epoch, and the other StorageServers are followers. The
+StorageServers, or 4 with ClusterControllers. Each StorageServer that can join a
+new epoch is a member of it, and the other StorageServers are followers. The
 StorageServers of the places 2 and 4 remove each record at or below their Known
 Committed Version from the log. A follower that is behind the log of a member
 copies the data of the member.
@@ -182,62 +182,69 @@ The harness checks these invariants after every step:
 
 ### Results of the simulation
 
-Results of `make dst` on 2026-12-29. The 117 tests pass in 852 s, with 8 tests at
+Results of `make dst` on 2026-12-29. The 111 tests pass in 818 s, with 8 tests at
 the same time. "Simulation runs" in [VERIFIED.md](../VERIFIED.md) lists the number
 of runs of each kind. No run without a planted defect violated an invariant.
 
 | Runs | Seeds | Acknowledged transactions | Recoveries: complete and failed | Kills of a StorageServer or of its node | Copies from a member |
 |---|---|---|---|---|---|
-| Without faults | 200 | 7,557 | 1,413 and 49 | 0 | 99 |
-| Kills, cuts, disconnects and delayed messages | 500 | 2,832 | 3,988 and 1,252 | 764 | 750 |
-| Disconnects only, 160 operations | 100 | 2,625 | 819 and 603 | 0 | 220 |
-| ClusterControllers, without faults | 50 | 1,599 | 285 and 2 | 0 | 20 |
-| ClusterControllers and faults | 200 | 842 | 1,364 and 198 | 280 | 234 |
-| ClusterControllers, and cuts between their nodes | 100 | 412 | 682 and 122 | 141 | 123 |
-| Kills of StorageServers only | 60 | 1,540 | 486 and 7 | 262 | 176 |
-| Mixed keys, without faults | 40 | 1,584 | 261 and 9 | 0 | 19 |
-| Mixed keys and faults | 70 | 376 | 536 and 195 | 109 | 109 |
-| Mixed keys, ClusterControllers and faults | 40 | 146 | 276 and 44 | 54 | 50 |
-| Mixed keys and kills of StorageServers | 30 | 846 | 245 and 2 | 132 | 67 |
-| Mixed keys, a peace cluster and faults | 30 | 184 | 202 and 84 | 54 | 54 |
-| Watches, without faults | 60 | 1,781 | 418 and 16 | 0 | 33 |
-| Watches and faults | 150 | 637 | 1,195 and 367 | 237 | 219 |
-| Watches with clears, without faults | 50 | 1,502 | 349 and 15 | 0 | 24 |
-| Watches with clears, and faults | 140 | 613 | 1,099 and 344 | 216 | 193 |
-| Late watches, ClusterControllers and faults | 50 | 166 | 376 and 31 | 68 | 82 |
+| Without faults | 200 | 7,547 | 1,402 and 44 | 0 | 11 |
+| Kills, cuts, disconnects and delayed messages | 500 | 2,815 | 3,781 and 1,390 | 754 | 244 |
+| Disconnects only, 160 operations | 100 | 2,550 | 769 and 602 | 0 | 13 |
+| ClusterControllers, without faults | 50 | 1,579 | 345 and 2 | 0 | 0 |
+| ClusterControllers and faults | 200 | 824 | 1,339 and 358 | 283 | 100 |
+| ClusterControllers, and cuts between their nodes | 100 | 421 | 656 and 177 | 139 | 44 |
+| Kills of StorageServers only | 60 | 1,513 | 525 and 92 | 254 | 138 |
+| Mixed keys, without faults | 40 | 1,473 | 276 and 14 | 0 | 0 |
+| Mixed keys and faults | 70 | 392 | 536 and 182 | 110 | 16 |
+| Mixed keys, ClusterControllers and faults | 40 | 176 | 266 and 51 | 59 | 30 |
+| Mixed keys and kills of StorageServers | 30 | 774 | 286 and 24 | 127 | 39 |
+| Mixed keys, a peace cluster and faults | 30 | 170 | 200 and 88 | 38 | 21 |
+| Watches, without faults | 60 | 1,820 | 414 and 19 | 0 | 0 |
+| Watches and faults | 150 | 630 | 1,108 and 422 | 206 | 76 |
+| Watches with clears, without faults | 50 | 1,450 | 340 and 17 | 0 | 0 |
+| Watches with clears, and faults | 140 | 585 | 1,060 and 402 | 194 | 75 |
+| Late watches, ClusterControllers and faults | 50 | 141 | 357 and 121 | 83 | 31 |
 
-The watch clients of these runs committed 4,657 watches, and 3,266 futures became ready. All 200 late
-watches became ready.
+The watch clients of these runs committed 4,624 watches, and 3,228 futures
+became ready. All 200 late watches became ready.
 
 Each planted defect is found by an invariant or by a check at the end of a run,
 and the same seed passes without the defect:
 
 | Planted defect | Change | First seed | Violated invariant |
 |---|---|---|---|
-| `ack_early` | The Proxy answers a client when all members except one have stored the record | 1 | `stored_by_members` |
-| `no_copy` | A recovery copies no record | 3 | `chain` |
-| `no_copy_rows` | A StorageServer stores no row of a copy | 7 | `read_value` |
-| `no_push_order` | A member stores a record whose previous record has not arrived | 46 | `replicas_agree` |
-| `no_rollback` | A StorageServer keeps the writes above the end version of an epoch | 4 | `storage_rollback` |
-| `no_widening` | A ClusterController does not widen an epoch | 4 | `member_copies` |
-| `no_cas` | The coordinated state accepts a write from a Sequencer with a lower recovery count | 4 | `durable` |
+| `ack_early` | The Proxy answers a client when all members except one have stored the record | 2 | `stored_by_members` |
+| `no_copy` | A recovery copies no record | 3 | `replicas_agree` |
+| `no_copy_rows` | A StorageServer stores no row of a copy | 3 | `read_value` |
+| `no_push_order` | A member stores a record whose previous record has not arrived | 6 | `replicas_agree` |
+| `no_rollback` | A StorageServer keeps the writes above the end version of an epoch | 7 | `storage_rollback` |
+| `no_widening` | A ClusterController does not widen an epoch | 1 | `member_copies` |
+| `no_cas` | The coordinated state accepts a write from a Sequencer with a lower recovery count | 294 | `durable` |
 | `no_elect_cas` | The coordinated state accepts a candidate with any term | 2 | `one_leader` |
-| `no_monitor_roles` | A ClusterController does not recruit after the failure of a role | 15 | `epoch` |
+| `no_monitor_roles` | A ClusterController does not recruit after the failure of a role | 16 | `epoch` |
 | `no_step_down` | A ClusterController stays the leader after the election of another one | 3 | `stale_leader` |
 | `no_report` | The process of an epoch does not raise its read version after a commit | 1 | `read_version_order` |
-| `no_confirm` | A Proxy gives a read version without the confirmation that its epoch is live | 12 | `read_version_order` |
+| `no_confirm` | A Proxy gives a read version without the confirmation that its epoch is live | 4 | `read_version_order` |
 | `no_check` | The Resolver admits every transaction | 1 | `no_conflict` |
 | `no_range_check` | The Resolver does not check the read ranges | 1 | `no_conflict` |
 | `no_batch_check` | The Resolver does not check a transaction against the earlier transactions of its batch | 1 | `no_conflict` |
-| `no_write_range` | The Resolver does not record the write ranges | 4 | `no_conflict` |
-| `no_gap` | The first commit version of an epoch is the Recovery Version plus 1 | 3 | `no_conflict` |
+| `no_write_range` | The Resolver does not record the write ranges | 42 | `no_conflict` |
+| `no_gap` | The first commit version of an epoch is the Recovery Version plus 1 | 2 | `no_conflict` |
 | `no_equal_keys` | The Resolver compares keys with `=:=`. Runs with mixed keys | 4 | `no_conflict` |
-| `no_window_check` | A StorageServer answers a read below its oldest version | 3 | `own_writes` |
-| `no_wait` | A StorageServer answers a read at a version that it has not applied | 10 | `read_value` |
+| `no_window_check` | A StorageServer answers a read below its oldest version | 1 | `own_writes` |
+| `no_wait` | A StorageServer answers a read at a version that it has not applied | 1 | `own_writes` |
 | `no_clear` | A StorageServer does not apply a clear | 1 | `read_value` |
 | `one_no_clear` | The second StorageServer of a run does not apply a clear | 1 | `replicas_agree` |
 | `watch_no_trigger` | A StorageServer does not answer a watch when the value changes | 1 | `watch_fires` |
 | `watch_no_verify` | A client makes the future of a watch ready without a comparison of the value | 1 | `watch_change` |
+
+The defect `no_cas` is rare in these runs. Two recoveries at the same time write
+two log systems only if each one has a member that the other one does not have.
+Each StorageServer that can join is a member, so this needs a StorageServer that
+is not yet a member. Of the seeds 1 to 1,000, only seed 294 finds the defect. With
+a peace cluster, none of the seeds 1 to 1,300 finds it, and that test was removed.
+The config `RecoveryNoCas` and the trace validation also find the defect.
 
 The mixed keys found one defect in a function that only the harness and
 the unit tests call. `redwall_storage_ets:versions/1` lost the older
@@ -288,8 +295,8 @@ point:
 
 | Runs | Seeds | Preemption points | Yields | Transactions with direct reads | Checks of the tables: performed and skipped |
 |---|---|---|---|---|---|
-| ClusterControllers and faults | 80 | 135,522 | 40,593 | 628 | 9,247 and 17,601 |
-| Kills of StorageServers | 80 | 368,629 | 110,647 | 1,433 | 11,283 and 70,207 |
+| ClusterControllers and faults | 80 | 127,355 | 38,155 | 557 | 11,220 and 18,992 |
+| Kills of StorageServers | 80 | 363,742 | 109,223 | 1,358 | 14,636 and 77,233 |
 
 A third test runs 3 seeds 3 times each and replays the trace of each.
 
@@ -300,7 +307,7 @@ writes does not find the older version.
 
 | Runs with the planted defect | Result |
 |---|---|
-| Kills of StorageServers, with `preempt => 0.3` | Found at seed 5, by `select_agrees` |
+| Kills of StorageServers, with `preempt => 0.3` | Found at seed 5, by `read_value` |
 | The same seed without the option | No violation |
 | Seeds 1 to 60 without the option | No violation |
 | ClusterControllers and faults, with `preempt => 0.3`, seeds 1 to 300 (run on 2026-11-27, before the step of a scan was a preemption point) | No violation |
@@ -312,7 +319,7 @@ not find the rows.
 
 | Runs with the planted defect | Result |
 |---|---|
-| Kills of StorageServers, with `preempt => 0.3` | Found at seed 19, by `read_value` |
+| Kills of StorageServers, with `preempt => 0.3` | Found at seed 88, by `read_value` |
 | The same seed without the option | No violation |
 | Seeds 1 to 60 without the option | No violation |
 
@@ -345,7 +352,7 @@ majority quorums. Each server is a coordinator with the configuration of
 its data in the write-ahead log of peace, on the simulated disk of eta.
 [dst/redwall_dst_machine.erl](../dst/redwall_dst_machine.erl) is the machine
 of the servers. It records the decided state for the invariants, and plants
-the defects `no_cas` and `no_elect_cas`.
+the defect `no_elect_cas`.
 
 **Kills.** The harness kills the node of a coordinator, and in 1 kill
 operation of 4 the node of every coordinator. A kill is also a crash of the
@@ -366,13 +373,12 @@ Results of `make dst` on 2026-12-29:
 
 | Test | Runs | Result |
 |---|---|---|
-| peace cluster, no faults | 50 seeds in 1 test, 80 operations each | No violation. 2,085 acknowledged transactions, 370 recoveries, 6 failed recoveries |
-| peace cluster, kills, partitions, disconnects and delayed messages | 200 seeds in 2 tests | No violation. 1,037 acknowledged transactions, 1,369 recoveries, 632 failed recoveries, 197 kills of a coordinator, of which 38 times every coordinator |
-| peace cluster, ClusterControllers, kills of worker nodes, partitions | 100 seeds in 1 test | No violation, and each run ends with a leader and an epoch. 435 acknowledged transactions, 526 recoveries, 243 failed recoveries, 143 elections, 99 kills of a coordinator, of which 17 times every coordinator |
-| peace cluster, ClusterControllers, cuts between ClusterController nodes | 100 seeds in 1 test | No violation, and each run ends with a leader and an epoch. 415 acknowledged transactions, 545 recoveries, 217 failed recoveries, 195 elections, 95 kills of a coordinator, of which 17 times every coordinator |
-| Planted defect `no_cas` in the machine of the peace cluster | Seeds from 371 | Found at seed 379, `storage_rollback`. The same seed passes without the defect. A search of the seeds 1 to 1,300 found the defect at the seeds 379, 651, 706 and 777 only |
+| peace cluster, no faults | 50 seeds in 1 test, 80 operations each | No violation. 2,012 acknowledged transactions, 379 recoveries, 5 failed recoveries |
+| peace cluster, kills, partitions, disconnects and delayed messages | 200 seeds in 2 tests | No violation. 1,013 acknowledged transactions, 1,349 recoveries, 635 failed recoveries, 166 kills of a coordinator, of which 26 times every coordinator |
+| peace cluster, ClusterControllers, kills of worker nodes, partitions | 100 seeds in 1 test | No violation, and each run ends with a leader and an epoch. 361 acknowledged transactions, 527 recoveries, 324 failed recoveries, 149 elections, 101 kills of a coordinator, of which 17 times every coordinator |
+| peace cluster, ClusterControllers, cuts between ClusterController nodes | 100 seeds in 1 test | No violation, and each run ends with a leader and an epoch. 351 acknowledged transactions, 538 recoveries, 283 failed recoveries, 193 elections, 95 kills of a coordinator, of which 15 times every coordinator |
 | Planted defect `no_elect_cas` in the machine of the peace cluster | Seeds from 1 | Found at seed 1, `one_leader` |
-| Planted defect: a coordinator never syncs its files | Seeds from 1, runs with ClusterControllers | Found at seed 6, `epoch`: the run ends without an epoch. The same seed passes without the defect |
+| Planted defect: a coordinator never syncs its files | Seeds from 1, runs with ClusterControllers | Found at seed 3, `epoch`: the run ends without an epoch. The same seed passes without the defect |
 
 The failed recoveries of the runs with a peace cluster were examined on
 2026-11-23, in 100 seeds with faults, before the coordinators had a
@@ -409,8 +415,8 @@ it was, so that defect costs the availability of the coordinated state, and
 replace a coordinator. See [Runs with changes of the
 coordinators](#runs-with-changes-of-the-coordinators).
 
-**Throughput.** A run with a peace cluster and faults acknowledges 4.3
-transactions on average, against 5.0 without the cluster.
+**Throughput.** A run with a peace cluster and faults acknowledges 5.1
+transactions on average, against 5.6 without the cluster.
 
 **Functions outside the simulation.** The application start (`redwall_sup`)
 and `redwall:open/0` are not in the simulation. Example-based tests on one
@@ -475,19 +481,19 @@ replacement. Seed 11 found it on 2026-12-18. After the forced election
 of `form/1` on 2026-12-19, seed 67 finds it with `stale_leader`: at the
 end of the run, the three coordinators run and each is a follower, and
 the ClusterController of term 1 cannot read term 2 of the coordinated
-state. Since the process of an epoch has a sampler (2026-12-22), no seed
-from 1 to 267 finds the defect. Seed 268 finds it with `epoch`: the run
-ends without an epoch. The same seed passes without the defect.
+state. On 2026-12-29, seed 33 finds it
+with `epoch`: the run ends without an epoch. The same seed passes without the
+defect.
 
 Results of `make dst` on 2026-12-29:
 
 | Test | Runs | Result |
 |---|---|---|
-| `peace_coordinator_changes_test_` | 100 seeds, 80 operations each | No violation, and each run ends with a leader and an epoch. 399 acknowledged transactions, 61 changes and 86 replacements of a coordinator, 4 changes that waited for the worker nodes, 97 kills of a coordinator, of which 14 times every coordinator, 217 kills of a worker node, 48 partitions, 457 recoveries, 149 elections |
-| `peace_second_cluster_test_` | 50 seeds, with a second cluster | No violation. 191 acknowledged transactions of the first cluster, 34 changes and 47 replacements of a coordinator, 5 changes that waited for the worker nodes, 46 kills of a coordinator |
-| Planted defect `no_list_write`: a change does not write the list to the coordinated state | Seeds from 1 | Found at seed 1, `coordinator_list` |
+| `peace_coordinator_changes_test_` | 100 seeds, 80 operations each | No violation, and each run ends with a leader and an epoch. 343 acknowledged transactions, 72 changes and 80 replacements of a coordinator, 1 change that waited for the worker nodes, 98 kills of a coordinator, of which 13 times every coordinator, 233 kills of a worker node, 62 partitions, 494 recoveries, 161 elections |
+| `peace_second_cluster_test_` | 50 seeds, with a second cluster | No violation. 171 acknowledged transactions of the first cluster, 42 changes and 43 replacements of a coordinator, 4 changes that waited for the worker nodes, 41 kills of a coordinator |
+| Planted defect `no_list_write`: a change does not write the list to the coordinated state | Seeds from 1 | Found at seed 4, `coordinator_list` |
 | Planted defect `fixed_coordinators`: the workers keep the first list of the coordinators | Seeds from 1 | Found at seed 1, `coordinators_learned` |
-| Planted defect `no_apply_wait`: a replacement does not wait for the application of the configuration | Seeds from 1 | Found at seed 21, `epoch`. Seed 21 passes without the defect |
+| Planted defect `no_apply_wait`: a replacement does not wait for the application of the configuration | Seeds from 1 | Found at seed 33, `epoch`. Seed 33 passes without the defect |
 
 
 ### Runs with two clusters
@@ -532,9 +538,9 @@ Results of `make dst` on 2026-12-29:
 
 | Test | Runs | Result |
 |---|---|---|
-| `second_cluster_test_` | 100 seeds, 80 operations each | No violation, and each run ends with a leader and an epoch of the first cluster and a final transaction of the second cluster. 333 acknowledged transactions of the first cluster, 542 acknowledged increments of the second cluster, 0 failed final transactions, 259 kills of a worker node, 113 kills of a ClusterController, 53 partitions |
-| `peace_second_cluster_test_` | 50 seeds, with a peace cluster and changes of the coordinators of the first cluster | No violation. 280 acknowledged increments of the second cluster, 112 kills of a worker node |
-| Planted defect `wrong_cluster`: the clients of the second cluster open the Proxy and the StorageServers of the first cluster | Seeds from 1 | Found at seed 3, `read_value` |
+| `second_cluster_test_` | 100 seeds, 80 operations each | No violation, and each run ends with a leader and an epoch of the first cluster and a final transaction of the second cluster. 280 acknowledged transactions of the first cluster, 523 acknowledged increments of the second cluster, 0 failed final transactions, 255 kills of a worker node, 127 kills of a ClusterController, 65 partitions |
+| `peace_second_cluster_test_` | 50 seeds, with a peace cluster and changes of the coordinators of the first cluster | No violation. 252 acknowledged increments of the second cluster, 110 kills of a worker node |
+| Planted defect `wrong_cluster`: the clients of the second cluster open the Proxy and the StorageServers of the first cluster | Seeds from 1 | Found at seed 2, `isolation` |
 
 
 ### Runs with sessions
@@ -573,14 +579,14 @@ Results of `make dst` on 2026-12-29:
 
 | Test | Runs | Result |
 |---|---|---|
-| `sessions_calm_test_` | 30 seeds, no faults | No violation. 240 sessions opened, 0 ended. 154 audits. The mean length of a run is 867 ms |
-| `sessions_cuts_1_test_`, `sessions_cuts_2_test_` | 100 seeds, cuts of a worker node only | No violation. 674 cuts. 853 sessions opened, and the leaders reported the end of 53. 397 audits. The mean length of a run is 2,031 ms |
-| `sessions_faults_1_test_`, `sessions_faults_2_test_` | 100 seeds, every fault | No violation. 286 kills of a worker node, 45 partitions, 217 disconnects, 244 cuts. 879 sessions opened, 98 reported ends, 310 audits. The mean length of a run is 836 ms |
-| `sessions_partitions_test_` | 50 seeds, kills, and partitions between ClusterController nodes | No violation. 19 runs with two leaders at the same time. 440 sessions opened, 52 reported ends, 151 audits |
+| `sessions_calm_test_` | 30 seeds, no faults | No violation. 240 sessions opened, 0 ended. 143 audits. The mean length of a run is 1,061 ms |
+| `sessions_cuts_1_test_`, `sessions_cuts_2_test_` | 100 seeds, cuts of a worker node only | No violation. 671 cuts. 846 sessions opened, and the leaders reported the end of 54. 417 audits. The mean length of a run is 2,327 ms |
+| `sessions_faults_1_test_`, `sessions_faults_2_test_` | 100 seeds, every fault | No violation. 253 kills of a worker node, 55 partitions, 210 disconnects, 233 cuts. 889 sessions opened, 108 reported ends, 310 audits. The mean length of a run is 919 ms |
+| `sessions_partitions_test_` | 50 seeds, kills, and partitions between ClusterController nodes | No violation. 22 runs with two leaders at the same time. 460 sessions opened, 68 reported ends, 152 audits |
 | `sessions_determinism_test_` | 16 seeds, 3 runs each, of which 4 with owned keys and 4 with ends of sessions | Pass |
-| Planted defect `session_long_lease`: the lease of a worker lasts 3000 ms | Seeds from 1, cuts only | Found at seed 5, `session_lease` |
-| Planted defect `session_no_fence`: the transaction of a ClusterController does not compare the terms, and a leader does not step down | Seeds from 1, partitions between ClusterController nodes | Found at seed 17, `session_lease` |
-| Planted defect `session_no_end`: a leader ends no session | Seeds from 1, every fault | Found at seed 2, `session_final` |
+| Planted defect `session_long_lease`: the lease of a worker lasts 3000 ms | Seeds from 1, cuts only | Found at seed 2, `session_lease` |
+| Planted defect `session_no_fence`: the transaction of a ClusterController does not compare the terms, and a leader does not step down | Seeds from 1, partitions between ClusterController nodes | Found at seed 8, `session_lease` |
+| Planted defect `session_no_end`: a leader ends no session | Seeds from 1, every fault | Found at seed 1, `session_final` |
 
 In each of the 3 tests, the run of the same seed without the defect
 passes.
@@ -619,12 +625,12 @@ Results of `make dst` on 2026-12-29:
 
 | Test | Runs | Result |
 |---|---|---|
-| `closes_calm_test_` | 30 seeds, no faults | No violation. Each of the 98 calls returned `ok`, and 98 of them returned within 500 ms, which is the `grace_ms`. 84 checks in a transaction. 230 sessions opened, 73 reported ends |
-| `closes_cuts_1_test_`, `closes_cuts_2_test_` | 100 seeds, cuts of a worker node only | No violation. 305 calls returned `ok`, 281 of them within 500 ms. 288 checks in a transaction. 830 sessions opened, 288 reported ends |
-| `closes_faults_1_test_`, `closes_faults_2_test_` | 100 seeds, every fault | No violation. 246 calls returned `ok`, 226 of them within 500 ms. No call had another result. 40 checks in a transaction. 698 sessions opened, 118 reported ends, 263 kills of a worker node |
+| `closes_calm_test_` | 30 seeds, no faults | No violation. Each of the 83 calls returned `ok`, and 83 of them returned within 500 ms, which is the `grace_ms`. 70 checks in a transaction. 233 sessions opened, 64 reported ends |
+| `closes_cuts_1_test_`, `closes_cuts_2_test_` | 100 seeds, cuts of a worker node only | No violation. 315 calls returned `ok`, 269 of them within 500 ms. 295 checks in a transaction. 822 sessions opened, 290 reported ends |
+| `closes_faults_1_test_`, `closes_faults_2_test_` | 100 seeds, every fault | No violation. 283 calls returned `ok`, 251 of them within 500 ms. No call had another result. 84 checks in a transaction. 732 sessions opened, 175 reported ends, 257 kills of a worker node |
 | Planted defect `session_close_held`: a worker that ends its session keeps its lease | Seeds from 1, cuts only | Found at seed 2, `session_lease` |
-| Planted defect `session_close_answer`: a worker that ends its session accepts an answer with a session | Seeds from 1, cuts only | Found at seed 13, `session_lease` |
-| Planted defect `session_close_early`: a leader answers the request at the start of its transaction | Seeds from 1, cuts only | Found at seed 2, `session_closed` |
+| Planted defect `session_close_answer`: a worker that ends its session accepts an answer with a session | Seeds from 1, cuts only | Found at seed 18, `session_lease` |
+| Planted defect `session_close_early`: a leader answers the request at the start of its transaction | Seeds from 1, cuts only | Found at seed 1, `session_closed` |
 
 A call can take longer than the `grace_ms` in a run without faults. A recovery
 at the start of the run can lose the result of the transaction of the leader,
@@ -668,14 +674,14 @@ Results of `make dst` on 2026-12-29:
 
 | Test | Runs | Result |
 |---|---|---|
-| `owned_cuts_1_test_`, `owned_cuts_2_test_` | 100 seeds, cuts of a worker node and kills of a leader during a cleanup | No violation. 22 kills of a leader. 2,361 acknowledged transactions with owned keys, 6 owned keys taken from a session that was not open, 52 transactions that the Resolver rejected, 22 with the error `session_ended`. 156 transactions of the cleanup, 117 ownership rows cleared, 6 sessions with a cleanup by two leaders, 608 audits |
-| `owned_faults_1_test_`, `owned_faults_2_test_` | 50 seeds, every fault | No violation. 270 kills of a worker node. 163 acknowledged transactions with owned keys, 204 transactions of the cleanup, 74 ownership rows cleared, 240 audits. No owned key taken from an ended session, and no cleanup by two leaders |
-| Planted defect `owned_no_end_record`: the end of a session writes no end record | Seeds from 1, cuts and kills of a leader | Found at seed 3, `owned_abandoned` |
-| Planted defect `owned_no_check`: a client does not read the key of the session | Seeds from 1, cuts and kills of a leader | Found at seed 2, `owned_abandoned` |
+| `owned_cuts_1_test_`, `owned_cuts_2_test_` | 100 seeds, cuts of a worker node and kills of a leader during a cleanup | No violation. 39 kills of a leader. 2,174 acknowledged transactions with owned keys, 15 owned keys taken from a session that was not open, 59 transactions that the Resolver rejected, 33 with the error `session_ended`. 172 transactions of the cleanup, 97 ownership rows cleared, 8 sessions with a cleanup by two leaders, 564 audits |
+| `owned_faults_1_test_`, `owned_faults_2_test_` | 50 seeds, every fault | No violation. 295 kills of a worker node. 121 acknowledged transactions with owned keys, 250 transactions of the cleanup, 60 ownership rows cleared, 223 audits. No owned key taken from an ended session, and no cleanup by two leaders |
+| Planted defect `owned_no_end_record`: the end of a session writes no end record | Seeds from 1, cuts and kills of a leader | Found at seed 8, `owned_abandoned` |
+| Planted defect `owned_no_check`: a client does not read the key of the session | Seeds from 1, cuts and kills of a leader | Found at seed 20, `owned_abandoned` |
 | Planted defect `owned_keep_row`: a client keeps the ownership row of the earlier owner | Seeds from 1, cuts and kills of a leader | Found at seed 1, `owned_rows` |
-| Planted defect `owned_clear_record`: each transaction of the cleanup clears the end record | Seeds from 1, cuts and kills of a leader | Found at seed 46, `owned_abandoned` |
-| Planted defect `owned_clear_foreign`: `owned_keep_row`, and the cleanup does not compare the owner of a key | Seeds from 1, cuts and kills of a leader | Found at seed 3, `owned_kept` |
-| Planted defect `owned_no_cleanup`: a leader performs no cleanup | Seeds from 1, cuts and kills of a leader | Found at seed 3, `owned_final` |
+| Planted defect `owned_clear_record`: each transaction of the cleanup clears the end record | Seeds from 1, cuts and kills of a leader | Found at seed 11, `owned_abandoned` |
+| Planted defect `owned_clear_foreign`: `owned_keep_row`, and the cleanup does not compare the owner of a key | Seeds from 1, cuts and kills of a leader | Found at seed 9, `owned_kept` |
+| Planted defect `owned_no_cleanup`: a leader performs no cleanup | Seeds from 1, cuts and kills of a leader | Found at seed 8, `owned_final` |
 
 Limits of these runs:
 
@@ -685,55 +691,31 @@ Limits of these runs:
   end records or the cleanup.
 - No run has a batch of more than 2 owned keys.
 
-### Runs with a limit of the commit rate
-
-The config `rate => true` makes the lag of the StorageServers limit the
-commits. See [commit-rate.md](commit-rate.md). A run has 160 operations,
-and 7 operations in 10 are transactions that write 1 or 2 keys without a
-read.
-
-| Setting | Value |
-|---|---|
-| Storage engine | `redwall_dst_slow_engine`, which waits for 40 ms before it writes a record |
-| Target and spring of the lag | 60 ms and 30 ms |
-| Time between two samples | 20 ms |
-| Lowest rate | 10 mutations per second |
-| Highest wait of a transaction | 300 ms |
-
-The runs have two checks in addition to the invariants of every run:
-
-| Check | Content |
-|---|---|
-| `rejected_not_in_log` | No StorageServer that runs has a write of a rejected transaction |
-| `commit_answered` | In a run without faults, a Proxy that runs answers each commit within 5,000 ms |
-
-Results of `make dst` on 2026-12-29:
-
-| Test | Runs | Result |
-|---|---|---|
-| `rate_calm_test_` | 60 seeds without faults | No violation. 4,235 acknowledged transactions, 243 delayed transactions and 948 transactions with `process_behind` |
-| `rate_faults_test_` | 100 seeds with faults | No violation. 1,190 acknowledged transactions, 78 delayed transactions and 727 transactions with `process_behind` |
-| Planted defect `rate_commit`: the Proxy commits a transaction that it rejects | Seeds from 1 | Found at seed 2, `rejected_not_in_log` |
-| Planted defect `rate_lose`: the Proxy loses a waiting transaction | Seeds from 1 | Found at seed 17, `commit_answered` |
-
-The number of delayed transactions is a lower bound. The harness reads the
-number at each check, and does not count the delays between the last check
-and a kill of the process.
-
 ### Copies of the log and widening
 
-Every member of an epoch stores every record. The harness kills up to 2 of 3
-members of an epoch. The config `three_workers` has 3 worker nodes and a
-`min_workers` of 1. Results of a run of `make dst` on 2026-12-29:
+Every member of an epoch stores every record. The harness kills a member only
+while another member of the epoch runs. The config `three_workers` has 3 worker
+nodes and a `min_workers` of 1. Results of a run of `make dst` on 2026-12-29:
 
 | Runs | Seeds | Result |
 |---|---|---|
-| 3 worker nodes, a `min_workers` of 1 and faults (`three_workers_test_`) | 100 | No violation, and each run ends with members on as many nodes as the workers allow. 34 widenings, 12 epochs with 2 killed members |
-| Planted defect `no_widening`: a ClusterController does not widen an epoch | From 1, 3 worker nodes | Found at seed 4, `member_copies` |
+| 3 worker nodes, a `min_workers` of 1 and faults (`three_workers_test_`) | 100 | No violation, and in the last epoch of each run every StorageServer that runs is a member. 47 widenings, 19 epochs with 2 killed members |
+| Planted defect `no_widening`: a ClusterController does not widen an epoch | From 1, 3 worker nodes | Found at seed 1, `member_copies` |
 
 An epoch of `Recovery.tla` can have 1, 2 or 3 members. The model and the
 simulation both cover a recovery from an epoch with 1 or 2 members to an epoch
-with 3 members.
+with more members.
+
+The runs with sessions found a defect on 2026-12-29, at seed 2 of
+`closes_faults_1_test_`. The epoch 8 ended before its first record, and each
+StorageServer then joined the epoch 9 or 10. The Sequencer stopped before it
+wrote the coordinated state. The StorageServers still had the epoch 7 as their
+last known epoch, so they refused every later join with the previous epoch 8,
+and the cluster had no epoch until the end of the run. A StorageServer now
+takes the previous epoch of the join as its epoch. The test
+`join_after_stopped_recovery` repeats the case, and the invariant
+`MembersCanJoin` of `Recovery.tla` covers it. See "A finding of the simulation"
+in [formal/README.md](../formal/README.md).
 
 ### Runs with a read version batcher
 
@@ -752,10 +734,10 @@ Results of `make dst` on 2026-12-29:
 
 | Test | Runs | Result |
 |---|---|---|
-| `batcher_calm_test_` | 60 seeds without faults | No violation. 1,253 acknowledged transactions, 235 recoveries, and 8,753 read versions in 7,971 requests to a Proxy |
-| `batcher_faults_test_` | 100 seeds with faults | No violation. 965 acknowledged transactions, 1,043 recoveries, 308 kills of a read version batcher, and 6,589 read versions in 6,360 requests to a Proxy |
+| `batcher_calm_test_` | 60 seeds without faults | No violation. 1,160 acknowledged transactions, 248 recoveries, and 8,714 read versions in 7,947 requests to a Proxy |
+| `batcher_faults_test_` | 100 seeds with faults | No violation. 858 acknowledged transactions, 1,015 recoveries, 300 kills of a read version batcher, and 6,161 read versions in 5,927 requests to a Proxy |
 | `batcher_determinism_test_` | 6 seeds with faults, 3 runs each | Pass |
-| Planted defect `late_read_version`: the answer to a request also goes to the clients that asked after the process sent the request | Seeds from 1, runs without faults | Found at seed 15, `read_version_order`. The same seed passes without the defect |
+| Planted defect `late_read_version`: the answer to a request also goes to the clients that asked after the process sent the request | Seeds from 1, runs without faults | Found at seed 10, `read_version_order`. The same seed passes without the defect |
 
 The numbers of read versions and requests are lower bounds. The harness reads
 them after each step, and not at a kill of the process.
@@ -928,38 +910,32 @@ One operation of the model is one transaction. The state is the value of
 each of the 4 keys. A transaction of the client `C` sets a key to the
 value `{client, C}`, so each value is written at most once.
 
-Results of 2026-12-29. The 18 tests pass in 61 s with 8 nodes. If Porcupine
+Results of 2026-12-29. The 17 tests pass in 59 s with 8 nodes. If Porcupine
 has no verdict for a history after 60 seconds, the test repeats the check
 with a limit of 1,200 seconds.
 
 | Runs | Seeds | Operations | Verdict |
 |---|---|---|---|
-| No faults | 40 | 2,716 | ok |
-| Faults | 100 | 2,588 | ok |
-| ClusterControllers and faults | 40 | 852 | ok |
-| Kills of StorageServers | 30 | 1,589 | ok |
-| Mixed keys and faults | 40 | 966 | ok |
-| A peace cluster and faults | 40 | 1,037 | ok |
-| Watches and faults | 40 | 643 | ok |
-| Mixed keys and kills of StorageServers | 30 | 1,650 | ok |
-| A limit of the commit rate and faults, with 80 operations in each run | 40 | 699 | ok |
-
-On 2026-12-22, the Proxy rejected 112 transactions with `process_behind` in
-the runs with a limit of the commit rate. A run with 160 operations has more
-transactions at the same time, and Porcupine had no verdict for one
-history after 60 seconds.
+| No faults | 40 | 2,739 | ok |
+| Faults | 100 | 2,416 | ok |
+| ClusterControllers and faults | 40 | 880 | ok |
+| Kills of StorageServers | 30 | 1,458 | ok |
+| Mixed keys and faults | 40 | 968 | ok |
+| A peace cluster and faults | 40 | 1,057 | ok |
+| Watches and faults | 40 | 652 | ok |
+| Mixed keys and kills of StorageServers | 30 | 1,565 | ok |
 
 | Planted defect | First seed that Porcupine rejects | Invariants of the simulation at that seed |
 |---|---|---|
 | `no_check` | 1 | violation |
 | `no_range_check` | 1 | violation |
-| `no_batch_check` | 1 | violation |
-| `no_write_range` | 37 | ok |
-| `no_equal_keys`, with mixed keys | 7 | ok |
-| `no_confirm` | 36 | violation |
+| `no_batch_check` | 2 | violation |
+| `no_write_range` | 42 | violation |
+| `no_equal_keys`, with mixed keys | 4 | violation |
+| `no_confirm` | 8 | violation |
 | `no_report` | 1 | violation |
 | `no_clear` | 1 | violation |
-| `no_copy_rows` | 7 | violation |
+| `no_copy_rows` | 3 | violation |
 
 The harness copies the history before eta releases the processes of the
 run. A run with a history continues after a violation of an invariant, so
@@ -1069,9 +1045,9 @@ VERIFIED.md before the convention excluded example-based tests.
 | The recovery | `K9` | The recovery handles the first epoch, a second epoch, one member left, no member left, and two recoveries at the same time. The recovery refuses an epoch of an earlier version of redwall, whose members were LogServers. | `test/redwall_recovery_tests.erl`: one Erlang node, with a `redwall_cstate_local` process as the coordinated state. |
 | Sessions | `S6` | `redwall_session:options/1` gives the defaults and rejects a `grace_ms` at or below the `timeout_ms`. On one Erlang node: a worker receives a session, `set_owned/4` raises `session_ended` for a session that is not open, the session of a stopped worker ends after `grace_ms`, the cleanup clears its owned keys and keeps the other keys, a new leader keeps the open sessions, a subscriber receives `lost`, `held` and `ended`, and a transaction of a lower term returns `superseded`. The functions of the owned keys, a cleanup by the leader with a batch of 2, a key that `redwall:set/3` has replaced, and each transaction of a cleanup with a key that another session has taken. `redwall_session:close/2` ends the session before `grace_ms`, returns `{error, timeout}` while the leader does not answer, clears the owned key of the session, and gives the worker no new session. | The 6 tests of `test/redwall_session_tests.erl`. |
 | The application and two nodes | `U1` | On one Erlang node, the application starts without a cluster, and `redwall:open/0` raises `no_cluster`. `redwall:start_cluster/2` starts a cluster, a second call returns `{error, {already_started, Pid}}`, and `redwall:open/0` returns a database of that cluster. The database writes and reads before and after the stop of the process of an epoch. `redwall:stop_cluster/1` stops the worker, the candidate and the StorageServer of the cluster, and a second call returns `{error, not_found}`. The cluster starts again after the stop, and the stop of the application stops it. A coordinator that `start_cluster/2` starts keeps the coordinated state over a stop of the cluster and a stop of the application. On two Erlang nodes, a database with the Proxy of one node and the StorageServers of both nodes writes and reads on both nodes, and the worker of each node receives the same information about the database from the ClusterController. | `application_test_` in `test/redwall_cluster_controller_tests.erl` and `application_test_` in `coordinators/redwall_peace/test/redwall_peace_tests.erl` on one node. `two_nodes_test_` and `controller_test_` in `test/redwall_nodes_tests.erl` on two nodes: these tests start the application without a cluster and start the roles with their own functions. No test cuts the connection between the two nodes. |
-| One member of an epoch | `U2` | A member keeps the order of the LSNs, the Known Committed Version, repeated records and the lock. A StorageServer above and below the Recovery Version joins an epoch. A StorageServer whose join arrives late is a follower. A follower copies the data of a member after the removal of records from the log. | `member`, `joins`, `late_join`, `one_member`, `copy`, `copy_again` and `log_size` in `test/redwall_storage_tests.erl`: one Erlang node. |
+| One member of an epoch | `U2` | A member keeps the order of the LSNs, the Known Committed Version, repeated records and the lock. A StorageServer above and below the Recovery Version joins an epoch. A StorageServer whose join arrives late is a follower. A StorageServer joins after two recoveries that stopped before the write of the coordinated state. A follower copies the data of a member after the removal of records from the log. A member limits its records while a follower is behind. | `member`, `joins`, `join_after_stopped_recovery`, `late_join`, `one_member`, `copy`, `copy_again`, `follower_behind` and `log_size` in `test/redwall_storage_tests.erl`: one Erlang node. |
 | The Proxy | `U3` | The Proxy handles commits in sequence, 50 commits at the same time, a recovery after commits, a member down and the Sequencer down. With a member that runs and does not answer, the Proxy answers `{error, commit_unknown_result}` and stops with `{shutdown, {member, LSN, push_timeout}}`. | `log_silent` in `test/redwall_epoch_tests.erl`: one Erlang node, a suspended member, `push_timeout_ms` of 100. The test fails when the Proxy has no time limit for a record. `read_version_with_log_down` and `read_version_with_log_suspended` in the same file: the process of the epoch stops when a member does not confirm a read version. |
-| The status | `U4` | `redwall_status:status/1` reports the epoch, the ClusterController, the storage engine, the counts of coordinators, members, workers and StorageServers, and these problems: no coordinated state, a coordinator down, no epoch, no ClusterController, too few workers, a StorageServer down, a member down and a StorageServer that limits the commits. With 2 nodes, the fault tolerance in nodes follows from the members, the StorageServers and `min_workers`. With a `redwall_cstate_local` process as the coordinated state, the majority of the coordinators is 0. A healthy cluster of 3 nodes with that process on a fourth node and a `min_workers` of 2 has each of the 3 nodes in `safe_to_stop`. After the stop of the node of the ClusterController, the other 2 nodes start the next epoch, and `safe_to_stop` is empty. With `redwall_ra` and a coordinator on each of 3 nodes, the majority is 2 and one node can stop. After the stop of one node, the status has 2 coordinators up, the problem `coordinator_down` and an empty `safe_to_stop`. Without the option `min_workers`, the value is the `min_workers` of the candidate in the configuration of the cluster, or 1. | Two tests in `coordinators/redwall_peace/test/redwall_peace_status_tests.erl`: one Erlang node, and two Erlang nodes on one computer. `backend_nodes_test_` in `test/redwall_status_tests.erl`: four Erlang nodes on one computer. The cluster runs on 3 of the nodes, and the fourth node has only the `redwall_cstate_local` process. `nodes_test_` in `coordinators/redwall_ra/test/redwall_ra_tests.erl`: three Erlang nodes on one computer. `status_min_workers_test_` in `test/redwall_cluster_controller_tests.erl`: one Erlang node, a candidate with `min_workers` of 3 and a candidate without it. The test fails when the status does not read the configuration. No test has the problems `epoch_not_recruited`, `storage_copying` or `storage_behind`, and no test has a cluster of more than 3 nodes.  The test `engine` of `test/redwall_storage_tests.erl` has the problem `storage_engines_differ`. |
+| The status | `U4` | `redwall_status:status/1` reports the epoch, the ClusterController, the storage engine, the counts of coordinators, members, workers and StorageServers, and these problems: no coordinated state, a coordinator down, no epoch, no ClusterController, too few workers, a StorageServer down and a member down. With 2 nodes, the fault tolerance in nodes follows from the members, the StorageServers and `min_workers`. With a `redwall_cstate_local` process as the coordinated state, the majority of the coordinators is 0. A healthy cluster of 3 nodes with that process on a fourth node and a `min_workers` of 2 has each of the 3 nodes in `safe_to_stop`. After the stop of the node of the ClusterController, the other 2 nodes start the next epoch, and `safe_to_stop` is empty. With `redwall_ra` and a coordinator on each of 3 nodes, the majority is 2 and one node can stop. After the stop of one node, the status has 2 coordinators up, the problem `coordinator_down` and an empty `safe_to_stop`. Without the option `min_workers`, the value is the `min_workers` of the candidate in the configuration of the cluster, or 1. | Two tests in `coordinators/redwall_peace/test/redwall_peace_status_tests.erl`: one Erlang node, and two Erlang nodes on one computer. `backend_nodes_test_` in `test/redwall_status_tests.erl`: four Erlang nodes on one computer. The cluster runs on 3 of the nodes, and the fourth node has only the `redwall_cstate_local` process. `nodes_test_` in `coordinators/redwall_ra/test/redwall_ra_tests.erl`: three Erlang nodes on one computer. `status_min_workers_test_` in `test/redwall_cluster_controller_tests.erl`: one Erlang node, a candidate with `min_workers` of 3 and a candidate without it. The test fails when the status does not read the configuration. No test has the problems `epoch_not_recruited`, `storage_copying` or `storage_behind`, and no test has a cluster of more than 3 nodes.  The test `engine` of `test/redwall_storage_tests.erl` has the problem `storage_engines_differ`. |
 | Widening of an epoch | None | A ClusterController with 1 worker recruits one epoch with 3 members after 2 more StorageServers register. The epoch keeps the records, and the status has the problem `copies` before it. A worker that stops within `widen_ms` and `widen_ms => infinity` cause no recovery. | The tests `widening_` in `test/redwall_cluster_controller_tests.erl`: one Erlang node with workers of the test. |
 | The stop of 2 of 3 nodes | None | The first epoch has 2 members, and the ClusterController widens it to 3 members. Two nodes stop one directly after the other. One of them starts again without data, and the other one does not. The cluster has the value of an earlier transaction, commits a new one, and has a `generation` of 0. | `second_stop_before_recovery_test_` in `coordinators/redwall_peace/test/redwall_peace_nodes_tests.erl`: three Erlang nodes on one computer, with a peace cluster. |
 | A second application of a value of the coordinated state | `U5` | The second application of a value of the coordinated state gives the same reply. It does not change the state for the values `lock`, `write`, `elect`, `storage`, `forget_storage` and `coordinators`. For the value `reset`, it raises the generation again and changes nothing else. | `values_are_idempotent_test`, `elect_is_compare_and_set_test`, `coordinators_is_compare_and_set_test` and `second_application_test` in `test/redwall_cstate_tests.erl`, on the function `redwall_cstate:transition/2`. |
@@ -1109,11 +1085,11 @@ these rules:
   the versions below it, and a reset changes its count before the data
   is removed. No defect was planted for these two.
 
-**The effect of the limit of the commit rate.** `Q1` and `Q2` are about the
-result of a commit. No check supports a bound of the lag or a lowest
-throughput. Unit tests check the rules of `redwall_rate` for named cases, and
-no invariant checks the measured lag. A benchmark on 2026-12-22 has the lag
-and the throughput for two loads ([commit-rate.md](commit-rate.md)).
+**A StorageServer that catches up under load.** No check supports the statement
+that a follower catches up at every load, or a bound of the time. The unit test
+`follower_behind` checks the rule for named cases. A measurement on 2026-12-29
+has the time for four loads. See "Followers that are behind" in
+[storage-server.md](storage-server.md#followers-that-are-behind).
 
 **A yield at a call that is not a preemption point.** Only the calls of `ets`
 in `redwall_storage_ets` and of `atomics` in `redwall_storage` are preemption
@@ -1173,8 +1149,8 @@ run.
 
 **The removal of records from the log, in a model.** `SIM` covers it.
 
-**More than 3 epochs in a model, or more than 3 members** in a model or in
-the simulation.
+**More than 4 epochs in a model, more than 3 members** in a model, or more
+than 5 members in the simulation.
 
 ### Loss of data and failures
 

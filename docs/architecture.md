@@ -17,9 +17,11 @@ redwall keeps this design.
 
 ## No LogServer
 
-redwall has no LogServer. An epoch has up to 3 members. A member is a
-StorageServer that stores each record before the Proxy acknowledges the
-commit. The other StorageServers are followers, and read the records from a
+redwall has no LogServer. The members of an epoch are StorageServers. A member
+stores each record before the Proxy acknowledges the commit. Every
+StorageServer that can join the epoch at its start is a member. A StorageServer
+that starts later is a follower. It reads the records from a member until it
+has caught up, and the ClusterController then starts a new epoch with it as a
 member.
 
 **Reason.** In FoundationDB, a LogServer writes a record to a log on a disk,
@@ -34,8 +36,14 @@ and then applies the writes to its store. The latency of a commit does not
 have the time of the writes to the store, if the member is idle.
 
 **Effect on a failure.** The kill of a member removes a copy of the log and a
-copy of the data at the same time. An epoch with 3 members on 3 nodes keeps
-its data after the stop of 2 nodes.
+copy of the data at the same time. An epoch keeps its data while one of its
+members runs.
+
+**Effect on a commit.** A commit waits for every StorageServer that is a
+member. The slowest member therefore limits the commits, and no member is
+behind an acknowledged commit. redwall therefore has no Ratekeeper, which is
+the role of FoundationDB that limits the transactions when a StorageServer is
+behind.
 
 This part is not in the paper.
 
@@ -110,6 +118,7 @@ redwall that is not in the paper.
 | Resolvers | One Resolver handles every key | Several Resolvers divide the key space |
 | Commit versions | Rise with the elapsed time only | Stay near the time of the wall clock |
 | Batch of commits | The time is fixed, and the batch has no limit in bytes | The time changes with the load |
+| Limit of the commit rate (*) | None. A commit waits for every member, and a member limits its records while a follower is behind | The Ratekeeper limits the transactions from the lag of the StorageServers |
 | Confirmation of the epoch | For each request of a read version | Once for a batch of requests |
 | Proxy, when a member or a LogServer answers that it is stopped | The Proxy stops | The proxy does not answer the request, and stops when it learns of the recovery |
 

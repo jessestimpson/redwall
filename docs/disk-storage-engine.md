@@ -446,8 +446,9 @@ If the rate is too high for Erlang, the first alternative is tiered
 compaction, which rewrites less and gives a read more files. The second
 alternative is a separate file for large values.
 
-The rate limit of the commits needs the bytes of the window and the bytes that
-wait for compaction as inputs. See [commit-rate.md](commit-rate.md).
+A StorageServer that is a member delays its answer to a record when the bytes
+of the window or the bytes that wait for compaction are above a limit. A commit
+waits for every member, so this delay limits the commits of the cluster.
 
 ### Start and copy
 
@@ -472,7 +473,7 @@ rule, removes the data, and the StorageServer copies from a member.
 
 | Memory | Limit |
 |---|---|
-| MVCC window | Bytes. The limit reduces the commit rate |
+| MVCC window | Bytes. The limit delays the commits |
 | Block cache | Bytes. Bloom filters and indexes are in the cache |
 | Log of a StorageServer | Bytes. Older records are read from segment files |
 | Range read | Bytes for each answer |

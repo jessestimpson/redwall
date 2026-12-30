@@ -604,8 +604,6 @@ commit_answered(_Table, _Id, {reply, {error, not_committed}}) ->
     error({redwall_error, ?NOT_COMMITTED});
 commit_answered(_Table, _Id, {reply, {error, transaction_too_old}}) ->
     error({redwall_error, ?TRANSACTION_TOO_OLD});
-commit_answered(_Table, _Id, {reply, {error, process_behind}}) ->
-    error({redwall_error, ?PROCESS_BEHIND});
 commit_answered(Table, Id, _UnknownResult) ->
     {done, commit_without_answer(Table, Id)}.
 

@@ -67,8 +67,11 @@
 %% has the records of every epoch in one log, so a follower sends its requests
 %% to a member of the current epoch only. It needs no process of an ended
 %% epoch. The follower has one request in progress. It uses the next member of
-%% the list after an error, and at every tenth interval, because a request or
-%% an answer can be lost.
+%% the list after an error. It also does so at a tenth interval without an
+%% answer since the tenth interval before, because a request or an answer can
+%% be lost. A member that sends records to a follower that is behind limits
+%% the records that it accepts. See "Followers that are behind" in
+%% {@link redwall_storage_log}.
 %%
 %% == Reads ==
 %%
@@ -244,7 +247,7 @@
 %%   copy. The member keeps its oldest version and the floor of its log at or
 %%   below the version of the copy while the copy is in progress.</li>
 %% <li>The follower removes its own data, and reads the keys of the member in
-%%   pages of 1,000 keys at the version of the copy (`copy_page'). A
+%%   pages of 1 MB at the version of the copy (`copy_page'). A
 %%   temporary process of the member reads each page, so the member accepts
 %%   records in that time.</li>
 %% <li>The follower then has the version of the copy as its version and as
@@ -389,6 +392,8 @@
         epoch,
         joined,
         promised,
+        behind,
+        pushes,
         log,
         floor,
         rollbacks,
@@ -403,7 +408,7 @@
 ).
 
 -export([start/1, start_link/1, stop/1]).
--export([read/3, read/4, read_with_version/4, info/1, stored/2]).
+-export([read/3, read/4, read_with_version/4, info/1]).
 -export([read_range/4, read_range/5, read_range_with_version/5]).
 -export([handle/1, kept_handle/1, forget_handle/1, read_direct/3, request/3, versions/1]).
 -export([select/4, select_rows/2, scan/4, watch_value/5, watch_request/4]).
@@ -516,11 +521,11 @@
 -define(PUBLISHED_OLDEST, 2).
 -define(PUBLISHED_RESETS, 3).
 
-%% The number of keys of a page of a copy, the time limit for the answer of
+%% The number of bytes of a page of a copy, the time limit for the answer of
 %% a member to the start of a copy, the time before a new start of a copy,
 %% and the time after which a member ends a copy without a page, in
 %% milliseconds.
--define(COPY_PAGE, 1000).
+-define(COPY_PAGE, 1000000).
 -define(COPY_START_TIMEOUT_MS, 1000).
 -define(COPY_RETRY_MS, 200).
 -define(COPY_PIN_MS, 30000).
@@ -851,15 +856,6 @@ direct_result(Result, false, false) ->
 info(Storage) ->
     gen_server:call(Storage, info).
 
-%% @doc Returns the version of the StorageServer, and its Known Committed
-%% Version in the key `stored'. The process of an epoch measures the lag of
-%% the StorageServer with it. The result is `{error, not_ready}' if the
-%% StorageServer copies the data of a member or has no epoch.
--spec stored(gen_server:server_ref(), timeout()) ->
-    {ok, #{stored := version(), version := version()}} | {error, not_ready}.
-stored(Storage, Timeout) ->
-    gen_server:call(Storage, stored, Timeout).
-
 %% @doc Returns every version of every key, from the result of `info/1'
 %% or of `handle/1': a map from the key to the list of `{Version, Change}'
 %% with the highest version first. `Change' is `{set, Value}' or `clear'.
@@ -1032,8 +1028,6 @@ handle_call(copy_start, _From, State) ->
     offer_copy(State);
 handle_call({copy_page, Ref, Next, Limit}, From, State) ->
     read_page_for_copy(Ref, Next, Limit, From, State);
-handle_call(stored, _From, State) ->
-    {reply, stored_version(State), State};
 handle_call(info, _From, State) ->
     {reply, info_of(State), State};
 handle_call(stop, _From, State) ->
@@ -1089,11 +1083,6 @@ read_page_for_copy(Ref, Next, Limit, From, State = #state{pins = Pins}) ->
             {reply, {error, expired}, State}
     end.
 
-stored_version(#state{copy = Copy, epoch = Epoch}) when Copy =/= undefined; Epoch =:= undefined ->
-    {error, not_ready};
-stored_version(#state{version = Version, kcv = KCV}) ->
-    {ok, #{stored => min(Version, KCV), version => Version}}.
-
 info_of(State = #state{engine = Engine}) ->
     #{
         version => State#state.version,
@@ -1132,6 +1121,8 @@ handle_info({'DOWN', Reader, process, _Pid, Reason}, State = #state{reader = Rea
     {noreply, cstate_read(Reason, State#state{reader = undefined})};
 handle_info({unpin, Ref}, State) ->
     {noreply, redwall_storage_log:trim(advance_oldest(unpin(Ref, State)))};
+handle_info({timeout, Timer, {behind, Follower}}, State) ->
+    {noreply, redwall_storage_log:follower_expired(Follower, Timer, State)};
 handle_info({watch_timeout, Key, Ref}, State) ->
     {noreply, redwall_storage_watches:time_out(Key, Ref, State)};
 handle_info(poll, State) ->
@@ -1157,13 +1148,17 @@ handle_info(Message, State = #state{requests = Requests}) ->
 %% registered.
 %%
 %% At every tenth interval, the StorageServer reads the coordinated state: a
-%% member that is cut off receives no lock. A follower sends its request again
-%% to another member.
+%% member that is cut off receives no lock. A follower without an answer since
+%% the last tenth interval sends its request again to another member. A
+%% follower that copies, or that receives answers, continues with its member,
+%% because only that member keeps the records for the follower.
 poll(State0 = #state{poll_ms = PollMs, ticks = Ticks}) ->
     _ = erlang:send_after(PollMs, self(), poll),
     ok = register_with_worker(State0),
     State = schedule_refresh(State0#state{ticks = Ticks + 1}),
     case (Ticks + 1) rem ?RESEND_TICKS =:= 0 of
+        true when State#state.copy =/= undefined; State#state.answered ->
+            start_reader(tail(State#state{answered = false}));
         true ->
             Resent = State#state{asked = undefined, source = State#state.source + 1},
             start_reader(tail(Resent));
@@ -1192,9 +1187,9 @@ member_at(Source, Members) ->
 %% The answer of a member to the last request. An answer without a record does
 %% not change the Known Committed Version.
 tail_answered({reply, {ok, [], IsLast, _KCV}}, State) ->
-    tail(caught_up(IsLast, State));
+    tail(caught_up(IsLast, State#state{answered = true}));
 tail_answered({reply, {ok, Records, IsLast, KCV}}, State = #state{kcv = Known}) ->
-    Followed = follow_records(Records, State#state{kcv = max(KCV, Known)}),
+    Followed = follow_records(Records, State#state{kcv = max(KCV, Known), answered = true}),
     tail(caught_up(IsLast, applied(Followed)));
 tail_answered({reply, {removed, _Floor}}, State) ->
     #state{system = #{members := Members}, source = Source, behind_log = Count} = State,

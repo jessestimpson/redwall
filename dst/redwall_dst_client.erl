@@ -29,15 +29,9 @@ recover(Tab, N, CState, Mode) ->
     %% of the run has succeeded. A later recovery can fail because the
     %% cluster has no leader.
     _ = ets:member(Tab, cluster_ready) orelse await_cluster(Tab, CState, 200),
-    %% The candidates are the StorageServers that run. The number of the
-    %% operation selects the first one, so the recoveries of a run have
-    %% different members.
-    Running = await_storages(Tab, 200),
-    {Front, Back} = lists:split(N rem max(1, length(Running)), Running),
-    Options = (maps:merge(proxy_options(N, Mode), rate_options(Tab, Mode)))#{
+    Options = (proxy_options(N, Mode))#{
         coordinators => coordinators(CState),
-        members => 3,
-        candidates => Back ++ Front,
+        candidates => candidates(N, await_storages(Tab, 200)),
         lock_timeout_ms => 200
     },
     %% The process starts on the node of this process.
@@ -53,6 +47,16 @@ recover(Tab, N, CState, Mode) ->
             %% The process was killed, or did not answer in time.
             true = ets:insert(Tab, {{recovery_failed, N}, {exit, reason(Reason)}})
     end.
+
+%% The candidates of the recovery `N': every StorageServer that runs in 1
+%% recovery of 3, and 2 of them in the others. A ClusterController also has
+%% only the StorageServers that have registered. Two recoveries can therefore
+%% have different members.
+candidates(N, Running) when N rem 3 =:= 0 ->
+    Running;
+candidates(N, Running) ->
+    {Front, Back} = lists:split(2 * N rem max(1, length(Running)), Running),
+    lists:sublist(Back ++ Front, 2).
 
 %% Waits until the Proxy of an epoch runs, and returns the Proxy and its epoch.
 await_proxy(Tab) ->
@@ -117,8 +121,7 @@ with_candidate(Options, false, _Tab, _Node, _Mode) ->
 with_candidate(Options, true, Tab, Node, Mode) ->
     Options#{
         candidate => #{
-            members => 3,
-            %% An epoch has 3 members, unless the run has the config
+            %% The first epoch has 3 members, unless the run has the config
             %% `workers => three'.
             min_workers => ets:lookup_element(Tab, min_workers, 2, 3),
             widen_ms =>
@@ -727,7 +730,7 @@ isolated(TabB, C, Key, Found) ->
 %% node.
 start_role(Tab, Node, Mode, proxy, Options0) ->
     Count = ets:update_counter(Tab, roles, 1, {roles, 0}),
-    case redwall_epoch:start(maps:merge(maps:merge(Options0, proxy_options(Count, Mode)), rate_options(Tab, Mode))) of
+    case redwall_epoch:start(maps:merge(Options0, proxy_options(Count, Mode))) of
         {ok, Pid} ->
             %% The row `{proxy, _}' of the process of an epoch has the
             %% epoch, so the function `event/3' inserts it after the
@@ -814,31 +817,6 @@ proxy_options(Count, Mode) ->
         %% Recovery Version plus 1, inside the MVCC window.
         no_gap -> Options#{epoch_gap => 1};
         _ -> Options
-    end.
-
-%% The options of the process of an epoch in a run with a limit of the
-%% commit rate. A run has a few mutations per second of the virtual clock,
-%% so the times and the lowest rate are below the defaults. See "Runs with
-%% a limit of the commit rate" in `redwall_dst'.
-rate_options(Tab, Mode) ->
-    case ets:member(Tab, rate) of
-        false ->
-            #{};
-        true ->
-            #{
-                storages => fun() -> storages(Tab) end,
-                rate_sample_ms => 20,
-                rate_target_ms => 60,
-                rate_spring_ms => 30,
-                rate_lowest => 10,
-                rate_max_wait_ms => 300,
-                rate_defect =>
-                    case Mode of
-                        rate_commit -> commit;
-                        rate_lose -> lose;
-                        _ -> none
-                    end
-            }
     end.
 
 %% Records the node of the caller in the table of the run. The workload
@@ -988,7 +966,7 @@ version_batcher(Tab, Options) ->
 
 %% Runs a transaction that reads nothing and writes 1 or 2 keys, through the
 %% Proxy `Proxy' of the epoch `Epoch'. The Resolver admits it, and no
-%% StorageServer delays the client. A run with a limit of the commit rate has
+%% StorageServer delays the client. A run with `faults => disconnects' has
 %% this operation.
 write(Tab, C, {Proxy, Epoch}, R) ->
     ?ETA_LABEL({client, C}),
@@ -1007,7 +985,7 @@ write(Tab, C, {Proxy, Epoch}, R) ->
         {{history, C}, #{start => Start, read_end => ReadEnd, reads => [], writes => canon(Writes), clears => [], outcome => unknown}}
     ]),
     Txn = #{read_version => 0, reader_epoch => Epoch, reads => [], writes => canon(Writes), clears => [], cleared => [], ranges => [], start => Start},
-    commit(Tab, C, Tx, {Proxy, Epoch}, Txn, fun() -> ok end).
+    commit(Tab, C, Tx, Epoch, Txn, fun() -> ok end).
 
 %% Creates one watch, and waits for its future. `C' is the number of the
 %% client, and `R' selects the key and the kind of the transaction. See
@@ -1708,13 +1686,12 @@ commit(Tab, C, Tx, #{read_version := ReadVersion, reader_epoch := ReaderEpoch, s
         ranges => Ranges,
         start => Start
     },
-    commit(Tab, C, Tx, {Proxy, Epoch}, Txn, fun() -> count_forms(Tab, write, Writes, Space) end).
+    commit(Tab, C, Tx, Epoch, Txn, fun() -> count_forms(Tab, write, Writes, Space) end).
 
 %% Commits the transaction, and records the outcome. With an
 %% acknowledgement, the function records the row `Txn' with the index of
 %% the transaction in its batch and the stamp of the end.
-commit(Tab, C, Tx, {Proxy, Epoch}, Txn, Acknowledged) ->
-    Sent = erlang:monotonic_time(millisecond),
+commit(Tab, C, Tx, Epoch, Txn, Acknowledged) ->
     try redwall:wait(redwall:commit(Tx)) of
         ok ->
             LSN = redwall:get_committed_version(Tx),
@@ -1728,14 +1705,7 @@ commit(Tab, C, Tx, {Proxy, Epoch}, Txn, Acknowledged) ->
         %% The error codes of FoundationDB. See `redwall'.
         error:{redwall_error, 1021} ->
             true = ets:insert(Tab, {{unknown, C}, Epoch}),
-            ok = unanswered(Tab, C, Proxy, erlang:monotonic_time(millisecond) - Sent),
             after_error(Tab, Tx, 1021);
-        error:{redwall_error, 1037} ->
-            %% The Proxy rejected the commit, because too many
-            %% transactions wait for the limit of the commit rate.
-            ok = history(Tab, C, #{outcome => not_committed}),
-            true = ets:insert(Tab, {{rejected, C}, process_behind}),
-            after_error(Tab, Tx, 1037);
         error:{redwall_error, 1020} ->
             ok = history(Tab, C, #{outcome => not_committed}),
             true = ets:insert(Tab, {{rejected, C}, not_committed}),
@@ -1745,15 +1715,6 @@ commit(Tab, C, Tx, {Proxy, Epoch}, Txn, Acknowledged) ->
             true = ets:insert(Tab, {{rejected, C}, transaction_too_old}),
             after_error(Tab, Tx, 1007)
     end.
-
-%% In a run without faults, a Proxy that runs answers each commit before
-%% the time limit of the client, 5,000 ms. See `commit_answered' in
-%% `redwall_dst'.
-unanswered(Tab, C, Proxy, WaitedMs) ->
-    _ =
-        ets:lookup(Tab, rate) =:= [{rate, calm}] andalso WaitedMs >= 5000 andalso is_process_alive(Proxy) andalso
-            ets:insert(Tab, {{commit_unanswered, C}, #{client => C, waited_ms => WaitedMs}}),
-    ok.
 
 %% Adds `Fields' to the row of the client `C' for the external checker.
 %% See `redwall_dst_history'.

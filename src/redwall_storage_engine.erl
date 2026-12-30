@@ -50,7 +50,8 @@
 %%   needs.</li>
 %% <li>`page/4' and `load/2' are the two sides of a copy from another
 %%   StorageServer: the rows of a page at a version, and the rows that a
-%%   new StorageServer stores.</li>
+%%   new StorageServer stores. A page ends when the size of its rows
+%%   reaches `Limit' bytes.</li>
 %% <li>`clear/1' removes every key.</li>
 %% <li>`durability/0' states whether the data of the engine is there
 %%   after the stop of the StorageServer: `memory' or `disk'.</li>

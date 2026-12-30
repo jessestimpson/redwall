@@ -134,8 +134,8 @@ reset_event() ->
     end).
 
 %% The leader waits for `min_workers' workers with a StorageServer. The members
-%% are the StorageServers of the workers of the class `storage', and the
-%% process of the epoch is on the worker of the class `stateless'.
+%% are the StorageServers of all workers, and the process of the epoch is on
+%% the worker of the class `stateless'.
 placement_test_() ->
     {timeout, 60, fun() ->
         with_controller(#{min_workers => 5}, fun(Controller, CState) ->
@@ -143,11 +143,10 @@ placement_test_() ->
             [W1, W2, W3, S1] = [fake(Controller, Node, Class) || {Node, Class} <- [{w1, storage}, {w2, storage}, {w3, storage}, {s1, stateless}]],
             ok = await_workers(Controller, 4),
             ?assertEqual(none, peek(recruiting)),
-            _U1 = fake(Controller, u1, unset),
+            U1 = fake(Controller, u1, unset),
             {recruiting, 1, #{candidates := Candidates, proxy := S1}} = next(recruiting),
-            Storages = lists:sort([storage(W) || W <- [W1, W2, W3]]),
-            ?assertEqual(5, length(Candidates)),
-            ?assertEqual(Storages, lists:sort(lists:sublist(Candidates, 3))),
+            Storages = lists:sort([storage(W) || W <- [W1, W2, W3, S1, U1]]),
+            ?assertEqual(Storages, lists:sort(Candidates)),
             {recovered, #{epoch := 1, proxy := Proxy}} = next(recovered),
             ?assertEqual({S1, proxy}, started(Proxy)),
             ?assertEqual(Storages, lists:sort(member_pids({local, CState}))),
@@ -176,11 +175,10 @@ placement_test_() ->
             {role_failed, member, Lost} = next(role_failed),
             timer:sleep(100),
             ?assertEqual(none, peek(recruiting)),
-            _W4 = fake(Controller, w4, storage),
+            W4 = fake(Controller, w4, storage),
             {recovered, #{epoch := 3}} = next(recovered),
-            Members = member_pids({local, CState}),
-            ?assertEqual(3, length(Members)),
-            ?assertEqual([], [storage(W2), storage(W3)] -- Members)
+            Later = lists:sort([storage(W) || W <- [W2, W3, W4, S1, U1]]),
+            ?assertEqual(Later, lists:sort(member_pids({local, CState})))
         end)
     end}.
 
@@ -189,12 +187,11 @@ placement_test_() ->
 rotation_test_() ->
     {timeout, 60, fun() ->
         with_controller(#{min_workers => 3}, fun(Controller, _CState) ->
-            W1 = fake(Controller, w1, storage),
+            _ = fake(Controller, w1, storage),
             S1 = fake(Controller, s1, stateless),
             S2 = fake(Controller, s2, stateless),
-            {recruiting, 1, Plan1 = #{proxy := First}} = next(recruiting),
+            {recruiting, 1, #{proxy := First}} = next(recruiting),
             ?assert(lists:member(First, [S1, S2])),
-            ?assertEqual(storage(W1), hd(maps:get(candidates, Plan1))),
             {recovered, #{epoch := 1}} = next(recovered),
             ok = redwall_cluster_controller:force_recovery(Controller),
             {recruiting, 2, #{proxy := Second}} = next(recruiting),
@@ -697,15 +694,6 @@ application_test_() ->
             StoragePid = whereis(redwall_cluster:storage(main)),
             ?assert(is_pid(StoragePid)),
             ok = await(fun() -> redwall_worker:storages(Worker) =:= [StoragePid] end, 100),
-            %% The process of the epoch has the list from the worker, and
-            %% measures the lag of the StorageServer.
-            ok = await(
-                fun() ->
-                    [Measuring] = maps:get(proxies, redwall_worker:db_info(Worker)),
-                    maps:keys(maps:get(storages, maps:get(rate, redwall_epoch:info(Measuring)))) =:= [StoragePid]
-                end,
-                100
-            ),
             #{candidate := Leader} = redwall_worker:info(Worker),
             ?assertMatch(#{storages := [StoragePid]}, redwall_cluster_controller:info(Leader)),
             Db = redwall:open(),

@@ -39,11 +39,9 @@ Recruitment:
    first StorageServer has registered, and that StorageServer is the only
    member of the first epoch.
 3. The leader gives the StorageServers of the workers to the recovery as the
-   candidates for the members of the epoch. An epoch has `members` members
-   (default 3), or one for each StorageServer if there are fewer. The leader
-   prefers a worker of the class `storage` for a member. It chooses a worker
-   for the process of the epoch, and prefers the class `stateless`. Each
-   attempt starts at a different worker.
+   candidates for the members of the epoch. Every candidate that can join is a
+   member. The leader chooses a worker for the process of the epoch, and
+   prefers the class `stateless`. Each attempt starts at a different worker.
 4. The leader starts the process of the epoch on its worker. The process
    performs the recovery, which adds the members to the epoch. See
    [recovery.md](recovery.md).
@@ -56,24 +54,20 @@ Recruitment:
 The members of an epoch do not change. A StorageServer that registers after the
 recruitment is a follower until the next epoch.
 
-The leader recruits a new epoch when the epoch has fewer members than `members`
-(default 3) and a follower has caught up with the epoch. The leader waits for
-`widen_ms` (default 1,000 ms) after that, so several followers that catch up in
-that time cause one recovery. Commits wait during that recovery. With
+The leader recruits a new epoch when a follower has caught up with the epoch.
+The follower is then a member. The leader waits for `widen_ms` (default
+1,000 ms) before the recruitment, so several followers that catch up in that
+time cause one recovery. Commits wait during that recovery. With
 `widen_ms => infinity`, the leader does not widen an epoch.
 
-| `members` | StorageServers at the recruitment | StorageServers that register later | New epoch |
-|---|---|---|---|
-| 3 | 1 | 1 | Yes, with 2 members |
-| 3 | 2 | 1 | Yes, with 3 members |
-| 3 | 3 | 1 | No. The epoch has 3 members, and the fourth StorageServer is a follower |
+While a follower catches up, its member limits the commits. See "Followers that
+are behind" in [storage-server.md](storage-server.md#followers-that-are-behind).
 
 ### Copies of the data
 
-Every member of an epoch has every acknowledged record. An epoch with 3 members
-on 3 nodes keeps its data after the loss of 2 of the members. A cluster of 3
-nodes therefore keeps its data after the stop of 2 nodes, if the third node
-keeps running with a member of the epoch.
+Every member of an epoch has every acknowledged record, and an epoch keeps its
+data while one of its members runs. A cluster of 3 nodes with 3 members
+therefore keeps its data after the stop of 2 nodes.
 
 The cluster has no epoch while a majority of the coordinators does not run. A
 node that starts again without data gives the coordinators a majority, and the

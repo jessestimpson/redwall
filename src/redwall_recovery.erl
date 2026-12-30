@@ -22,15 +22,13 @@
 %%   more than `m - k' answers for `m' LogServers and a replication degree of
 %%   `k', which is one answer for `k = m'.</li>
 %% <li>Compute the Recovery Version (RV) as the minimum of the versions.</li>
-%% <li>Select the members of the new epoch. The members that answered the
-%%   lock come first, and the StorageServers of the option `candidates'
-%%   follow. The recovery selects at most `members' of them.</li>
-%% <li>Add each selected StorageServer to the epoch with a join. A
+%% <li>Add each StorageServer to the epoch with a join: the members that
+%%   answered the lock, and the StorageServers of the option `candidates'. A
 %%   StorageServer above the RV removes its writes above the RV. A
 %%   StorageServer below the RV answers with its version. The recovery then
 %%   reads the missing records from a member that answered the lock, and sends
-%%   the join again with these records. If a StorageServer does not join, the
-%%   recovery selects the next one.</li>
+%%   the join again with these records. The StorageServers that join are the
+%%   members of the epoch. Another StorageServer is a follower.</li>
 %% <li>Write the new log system to the coordinated state, with the RV as the
 %%   end version of the previous epoch. The write succeeds only if the
 %%   recovery count is still the epoch of the Sequencer.</li>
@@ -44,7 +42,7 @@
 %% A recovery that fails after step 1 has raised the recovery count. The
 %% next recovery uses a higher epoch. A recovery that fails after step 2 has
 %% locked members of the previous epoch. The previous epoch then acknowledges
-%% no more commits. A recovery that fails after step 5 has removed writes
+%% no more commits. A recovery that fails after step 4 has removed writes
 %% above the RV. No such write is acknowledged. The three effects are safe:
 %% the model allows a Sequencer to stop at any step.
 %%
@@ -116,11 +114,9 @@
 
 -type version() :: redwall_cstate:version().
 
-%% `members' is the highest number of members of the new epoch. `candidates'
-%% has the StorageServers that can be members, in the order of preference.
+%% `candidates' has the StorageServers that can be members.
 -type options() :: #{
     coordinators := redwall_cstate:servers(),
-    members := pos_integer(),
     candidates := [pid()],
     %% The time limit for the answers to the locks, and for the answers to the
     %% joins that the recovery sends at the same time. The default is 1,000.
@@ -183,9 +179,7 @@
 %% <li>`{error, Reason}': an operation on the coordinated state failed.</li>
 %% </ul>
 -spec recover(options()) -> {ok, result()} | {error, term()}.
-recover(Options = #{coordinators := Coordinators, members := Highest}) when
-    is_integer(Highest), Highest >= 1
-->
+recover(Options = #{coordinators := Coordinators}) ->
     Timeout = maps:get(cstate_timeout_ms, Options, ?CSTATE_TIMEOUT_MS),
     Owner = make_ref(),
     maybe
@@ -331,8 +325,9 @@ write_reset(Epoch, Members, #{current := #{epoch := Lost}, generation := Generat
             {error, {reset, Reason}}
     end.
 
-%% Steps 4 and 5. A member that did not answer the lock is not selected.
-join_members(Epoch, Ended, Options = #{members := Highest, candidates := Candidates}) ->
+%% Step 4. The recovery sends no join to a member that did not answer the
+%% lock.
+join_members(Epoch, Ended, Options = #{candidates := Candidates}) ->
     #{locked := Locked, silent := Silent} = Ended,
     Others = lists:filter(
         fun(Pid) -> not lists:member(Pid, Locked) andalso not lists:member(Pid, Silent) end,
@@ -345,29 +340,19 @@ join_members(Epoch, Ended, Options = #{members := Highest, candidates := Candida
         version => maps:get(recovery_version, Ended),
         records => []
     },
-    case join_members(Highest, Locked ++ Others, Join, Ended, Options, []) of
-        [] -> {error, no_members};
-        Members -> {ok, Members}
-    end.
-
-%% Sends a join to as many StorageServers as the epoch still needs. The
-%% StorageServers that do not join are replaced by the next ones.
-join_members(Needed, Storages, _Join, _Ended, _Options, Members) when
-    Needed =:= 0; Storages =:= []
-->
-    Members;
-join_members(Needed, Storages, Join, Ended, Options, Members) ->
-    {Selected, Rest} = lists:split(min(Needed, length(Storages)), Storages),
+    Storages = Locked ++ Others,
     TimeoutMs = maps:get(lock_timeout_ms, Options, ?LOCK_TIMEOUT_MS),
-    Answers = ask(Selected, fun(_Pid) -> {join, Join} end, TimeoutMs),
+    Answers = ask(Storages, fun(_Pid) -> {join, Join} end, TimeoutMs),
     Behind = missing_records([Behind || Behind = {_Pid, {behind, _V}} <- Answers], Ended, Options),
     Completed = ask(
         [Pid || {Pid, _Records} <- Behind],
         fun(Pid) -> {join, Join#{records => proplists:get_value(Pid, Behind)}} end,
         TimeoutMs
     ),
-    Joined = [Pid || Pid <- Selected, lists:member({Pid, ok}, Answers ++ Completed)],
-    join_members(Needed - length(Joined), Rest, Join, Ended, Options, Members ++ Joined).
+    case [Pid || Pid <- Storages, lists:member({Pid, ok}, Answers ++ Completed)] of
+        [] -> {error, no_members};
+        Members -> {ok, Members}
+    end.
 
 %% The records between the version of each StorageServer that is behind and
 %% the Recovery Version. The members that answered the lock have a version at
@@ -392,7 +377,7 @@ read_records([Member | Rest], After, UpTo) ->
         exit:_ -> read_records(Rest, After, UpTo)
     end.
 
-%% Step 6. The coordinated state refuses a write with `badarg' or with its
+%% Step 5. The coordinated state refuses a write with `badarg' or with its
 %% count.
 %%
 %% A write without an answer can have changed the coordinated state. If the

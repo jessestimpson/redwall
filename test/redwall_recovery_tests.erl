@@ -138,7 +138,7 @@ earlier_version(Servers) ->
 %% recovery. A does not write.
 two_recoveries_at_once(Servers) ->
     [M1] = redwall_test_members:start(Servers, 1),
-    Options = (options(Servers))#{candidates => [M1], members => 1},
+    Options = (options(Servers))#{candidates => [M1]},
     {ok, #{log_system := #{members := [M1]}}} = redwall_recovery:recover(Options),
     ok = push(1, [M1], 0, 1, 0),
     Self = self(),
@@ -150,7 +150,7 @@ two_recoveries_at_once(Servers) ->
                 gen_server:reply(From, ok)
         end
     end),
-    ?assertEqual({error, {count, 3}}, redwall_recovery:recover(Options#{candidates => [Candidate], members => 2, lock_timeout_ms => 5000})),
+    ?assertEqual({error, {count, 3}}, redwall_recovery:recover(Options#{candidates => [Candidate], lock_timeout_ms => 5000})),
     {ok, #{epoch := 3, log_system := New, recovery_version := 1}} =
         receive
             {b, B} -> B

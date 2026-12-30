@@ -5,7 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-PASS="RecoverySafe RecoveryReads ResolverSafe ResolverSmallestGap WatchSafe SessionSafe SessionRestart SessionTwoWorkers SessionDrift SessionZombie SessionClose SessionCloseRestart SessionCloseZombie OwnedSafe OwnedBatch OwnedCleanup OwnedNoCompare"
+PASS="RecoverySafe RecoveryReads RecoveryFourEpochs ResolverSafe ResolverSmallestGap WatchSafe SessionSafe SessionRestart SessionTwoWorkers SessionDrift SessionZombie SessionClose SessionCloseRestart SessionCloseZombie OwnedSafe OwnedBatch OwnedCleanup OwnedNoCompare"
 # Planted bugs: each config must produce a counterexample.
 FAIL="RecoveryAckEarly RecoveryNoCas RecoveryNoReport RecoveryFewConfirms RecoveryNoRollback RecoveryNoInFlightLimit RecoveryNoRecordCopy ResolverNoCheck ResolverNoBatchCheck ResolverNoGap WatchNoVerify WatchNoTrigger WatchNoRecheck SessionNoFence SessionAnswerWhileEnding SessionLeaseFromAnswer SessionShortGrace SessionCloseHeld SessionCloseAnswer SessionCloseEarly OwnedNoEndRecord OwnedNoCheck OwnedKeepRow OwnedClearRecord OwnedClearForeign OwnedNoCleanup"
 # Reachability: each config must reach the state that the invariant of the

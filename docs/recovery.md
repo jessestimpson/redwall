@@ -12,22 +12,19 @@ section 2.4.4):
    acknowledged record.
 3. The Sequencer computes the Recovery Version (RV) as the minimum of the
    versions of the members that answered.
-4. The Sequencer selects the members of the new epoch. The members that
-   answered the lock come first, and the other StorageServers of the cluster
-   follow. The recovery selects at most `members` StorageServers (default 3).
-5. The Sequencer adds each selected StorageServer to the new epoch with a
-   join. The join has the RV.
+4. The Sequencer adds the members that answered the lock, and the other
+   StorageServers of the cluster, to the new epoch with a join. The join has
+   the RV. The StorageServers that join are the members of the new epoch.
    - A StorageServer with a version above the RV removes its writes above the
      RV.
    - A StorageServer with a version below the RV answers with its version. The
      Sequencer reads the missing records from a member that answered the lock,
      and sends the join again with these records.
-   - If a StorageServer does not join, the Sequencer selects the next one.
-6. The Sequencer writes the new log system to the coordinated state. The log
+5. The Sequencer writes the new log system to the coordinated state. The log
    system has the processes of the members, and the RV as the end version of
    the previous epoch.
 
-A recovery that fails after step 5 can have removed writes above the RV. No
+A recovery that fails after step 4 can have removed writes above the RV. No
 such write is acknowledged, because an acknowledged record is on every member.
 
 The Sequencer then commits the recovery transaction (paper, section

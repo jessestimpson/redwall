@@ -27,7 +27,7 @@ coordinator.
 
 | Key | Meaning |
 |---|---|
-| `healthy` | `true` if the cluster has an epoch, and every coordinator, every member of the epoch and every StorageServer runs and is current. The epoch has as many members as the cluster allows |
+| `healthy` | `true` if the cluster has an epoch, and every coordinator, every member of the epoch and every StorageServer runs and is current. Every StorageServer is a member of the epoch |
 | `max_node_failures_without_losing_data`, `max_node_failures_without_losing_availability` | The numbers of nodes that can stop at the same time |
 | `safe_to_stop` | The nodes whose stop alone leaves the cluster available |
 | `problems` | The reasons for which the cluster is not healthy, for example `{coordinator_down, Node}` and `{storage_copying, Node}` |

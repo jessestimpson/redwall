@@ -235,11 +235,10 @@ the complete interface.
 
 | Feature | Description |
 |---|---|
-| Fault tolerance | Each acknowledged commit is on every member of the epoch: on 3 StorageServers with the defaults. The cluster keeps its data while one of these members runs. The cluster starts a new epoch after the failure of a role. A new StorageServer copies the data from a member |
+| Fault tolerance | Each acknowledged commit is on every member of the epoch, and every StorageServer that has caught up is a member. The cluster keeps its data while one member runs. The cluster starts a new epoch after the failure of a role. A new StorageServer copies the data from a member |
 | [Sessions](docs/cluster.md#sessions) | A worker holds a session with the ClusterController (`redwall_session`). A node that stops can end its session at once with `redwall_session:close/2`. FoundationDB has no such feature |
 | [Owned keys](docs/cluster.md#owned-keys) | A session can own keys of the application. The ClusterController clears the owned keys after the end of the session. (This feature was created with process registries in mind) |
 | [Storage engine](docs/storage-server.md#the-storage-engine) | A cluster is configured with a storage engine, as a cluster of FoundationDB is. The engine `ets` keeps the data in ETS tables in memory. A module with the behaviour `redwall_storage_engine` is another engine |
-| [Limit of the commit rate](docs/commit-rate.md) | The Proxy delays commits when a StorageServer is behind them |
 | [Status](docs/cluster.md#status) | `redwall_status:status/1` returns the health of a cluster, the number of nodes that can fail, and the nodes that are safe to stop |
 | Several clusters on one node | `redwall:start_cluster/2` and `redwall:stop_cluster/1` start and stop a cluster. Each cluster has its own coordinators, roles, data and storage engine. The application reads no application environment |
 | [Change of the coordinators](docs/cluster.md#change-of-the-coordinators) | `redwall_peace:change/2` changes the coordinators of a running cluster, and `redwall_peace:replace/2` replaces a coordinator that lost its data. Each node learns the new list from the coordinated state |
@@ -261,8 +260,8 @@ The two largest departures from the paper:
 
 - The Sequencer, the Proxy and the Resolver of an epoch are one Erlang
   process. A commit then has one round trip between nodes.
-- Redwall has no LogServer. The Proxy sends each record to up to 3
-  StorageServers, the members of the epoch. See "No LogServer" in
+- Redwall has no LogServer. The Proxy sends each record to every
+  StorageServer. See "No LogServer" in
   [docs/architecture.md](docs/architecture.md).
 
 ## Documentation
@@ -287,7 +286,7 @@ Each module also has its design in its module documentation.
 
 | Level | What it checks | Command |
 |---|---|---|
-| Unit tests | Each module, and clusters on one node, on two Erlang nodes and on four Erlang nodes. 170 tests | `make test` |
+| Unit tests | Each module, and clusters on one node, on two Erlang nodes and on four Erlang nodes. 157 tests | `make test` |
 | Mutations | The 8 unit tests with random inputs that VERIFIED.md names can fail. Each of 10 changes of the source makes one of these tests fail | `make mutations` |
 | Unit tests of `redwall_peace`, `redwall_ra` and `redwall_postgres` | The coordinated state in a peace cluster, on one node, on two Erlang nodes and on three Erlang nodes. The coordinated state in a ra cluster, on one node and on three Erlang nodes. The coordinated state in PostgreSQL, on one node and on three Erlang nodes, and with a failover of PostgreSQL. | `make coordinators` |
 | Unit tests of `redwall_erlfdb` | The coordinated state in FoundationDB, on one node and on three Erlang nodes. | `make coordinators-erlfdb` |
@@ -338,12 +337,12 @@ keeps its data in memory, and a message between two nodes has no network delay.
 
 | Operation | Clients | Operations per second | p50 |
 |---|---|---|---|
-| Transaction with one write | 1 | 11,891 | 85 us |
-| Transaction with one write | 64 | 80,604 | 790 us |
-| Transaction with one read and one write | 64 | 38,174 | 1,675 us |
-| Read of one key by message | 1 | 33,463 | 30 us |
-| 5 async reads by message, as one operation | 1 | 14,023 | 72 us |
-| Read of one key on the node of the StorageServer | 1 | 604,784 | 2 us |
+| Transaction with one write | 1 | 11,761 | 85 us |
+| Transaction with one write | 64 | 83,328 | 766 us |
+| Transaction with one read and one write | 64 | 37,400 | 1,705 us |
+| Read of one key by message | 1 | 33,968 | 30 us |
+| 5 async reads by message, as one operation | 1 | 14,080 | 72 us |
+| Read of one key on the node of the StorageServer | 1 | 584,796 | 2 us |
 
 ## Development
 

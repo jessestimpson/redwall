@@ -16,8 +16,6 @@
 %% <li>Each member of the current epoch: whether its process runs.</li>
 %% <li>The ClusterController: the nodes of the registered workers, and the
 %%   epoch that it has given to the workers.</li>
-%% <li>The process of that epoch: whether the lag of a StorageServer limits
-%%   the commits.</li>
 %% <li>Each StorageServer of the option `storages': its version, and
 %%   whether it copies from another StorageServer.</li>
 %% </ol>
@@ -64,9 +62,7 @@
 %% `healthy' is `true' if the cluster has an epoch that its
 %% ClusterController has given to the workers, every coordinator, every
 %% member of the epoch and every StorageServer runs, every StorageServer is
-%% current, the epoch has the copies that its followers allow, and no StorageServer limits the commits. The
-%% problem `{commit_rate_limited, Node}' has the node of the StorageServer
-%% that gives the rate. See `docs/commit-rate.md'.
+%% current, and the epoch has the copies that its followers allow.
 %%
 %% == Use ==
 %%
@@ -183,8 +179,6 @@
     %% The number of members of the epoch, and the number that the members and
     %% the followers allow, from the ClusterController.
     copies :: {pos_integer() | undefined, non_neg_integer()},
-    %% The node of the StorageServer that limits the commits.
-    limited_by :: node() | undefined,
     min_workers :: pos_integer(),
     storages :: [{node(), storage_info()}]
 }).
@@ -240,7 +234,7 @@ read_cluster(Options) ->
      || {Name, Node} <- Coordinators
     ],
     {Epoch, Members} = read_log_system(CState, Timeout),
-    {Controller, Workers, GivenEpoch, Proxies, Copies} = read_controller(CState),
+    {Controller, Workers, GivenEpoch, Copies} = read_controller(CState),
     Asked = maps:get(storages, Options, recorded_storages(CState)),
     Storages = [{node_of(Storage), read_storage(Storage)} || Storage <- Asked],
     #view{
@@ -253,7 +247,6 @@ read_cluster(Options) ->
         workers = Workers,
         given_epoch = GivenEpoch,
         copies = Copies,
-        limited_by = limited_by(Proxies, Timeout),
         min_workers = min_workers(Options),
         storages = mark_current_storages(Storages)
     }.
@@ -349,36 +342,25 @@ is_running_on(Node, Pid, Timeout) ->
 running(Pid) ->
     is_process_alive(Pid).
 
-%% The node of the StorageServer that limits the commits, or `undefined'.
-limited_by([], _Timeout) ->
-    undefined;
-limited_by([Proxy | _], Timeout) ->
-    try gen_server:call(Proxy, info, Timeout) of
-        #{rate := #{slowest := Storage}} when is_pid(Storage) -> node(Storage);
-        _NoLimit -> undefined
-    catch
-        exit:_ -> undefined
-    end.
-
 %% The node of the ClusterController, the nodes of the registered workers,
-%% the epoch that the ClusterController has given to the workers, the
-%% processes of that epoch, and the copies of its records. A
+%% the epoch that the ClusterController has given to the workers, and the
+%% copies of its records. A
 %% ClusterController of an earlier version does not give the copies.
 read_controller(#{controller := {_Term, Pid}}) when is_pid(Pid) ->
     try redwall_cluster_controller:info(Pid) of
-        #{role := leader, workers := Workers, db_info := #{epoch := GivenEpoch, proxies := Proxies}} = Info ->
+        #{role := leader, workers := Workers, db_info := #{epoch := GivenEpoch}} = Info ->
             Copies = {maps:get(copies, Info, undefined), maps:get(allowed_copies, Info, 0)},
-            {node(Pid), Workers, GivenEpoch, Proxies, Copies};
+            {node(Pid), Workers, GivenEpoch, Copies};
         #{role := leader, workers := Workers} ->
-            {node(Pid), Workers, undefined, [], {undefined, 0}};
+            {node(Pid), Workers, undefined, {undefined, 0}};
         _Candidate ->
-            {undefined, [], undefined, [], {undefined, 0}}
+            {undefined, [], undefined, {undefined, 0}}
     catch
         exit:_ ->
-            {undefined, [], undefined, [], {undefined, 0}}
+            {undefined, [], undefined, {undefined, 0}}
     end;
 read_controller(_NoController) ->
-    {undefined, [], undefined, [], {undefined, 0}}.
+    {undefined, [], undefined, {undefined, 0}}.
 
 %% The StorageServers of the coordinated state, in the order of the nodes.
 recorded_storages(#{storages := Recorded}) ->
@@ -510,8 +492,7 @@ problems(View = #view{cstate = CState, controller = Controller, epoch = Epoch}) 
         ] ++
         [{storage_down, Node} || {Node, down} <- Storages] ++
         [{storage_copying, Node} || {Node, #{copying := true}} <- Storages] ++
-        [{storage_behind, Node} || {Node, #{copying := false, current := false}} <- Storages] ++
-        [{commit_rate_limited, Limiting} || Limiting <- [View#view.limited_by], Limiting =/= undefined].
+        [{storage_behind, Node} || {Node, #{copying := false, current := false}} <- Storages].
 
 %% The processes of one node.
 node_view(Node, View) ->

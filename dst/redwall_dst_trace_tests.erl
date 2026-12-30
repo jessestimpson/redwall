@@ -72,8 +72,10 @@ opts(Seed, Config) -> redwall_dst_tests:opts(Seed, Config).
 calm_1_test_() -> calm_shard(1, 20).
 calm_2_test_() -> calm_shard(21, 40).
 
+%% In a run without faults, almost every StorageServer is a member from its
+%% start, so a copy is rare. The runs with faults assert it.
 calm_shard(From, To) ->
-    {timeout, ?TIMEOUT, fun() -> exercised(sweep("calm", lists:seq(From, To), fun redwall_dst_tests:calm/1)) end}.
+    {timeout, ?TIMEOUT, fun() -> exercised(sweep("calm", lists:seq(From, To), fun redwall_dst_tests:calm/1), ["Copy"]) end}.
 
 %% Kills, partitions, disconnects and delayed messages. 100 seeds in 2 shards.
 faults_1_test_() -> faults_shard(1, 50).
@@ -139,9 +141,12 @@ rejected(Prefix, OptsFun, Mode, Action) ->
     ?assertNotEqual(nomatch, string:find(Output, Action), Output),
     ?assertMatch({accepted, ok, _, _}, check(Prefix ++ "-fixed", OptsFun(Seed, correct))).
 
-%% Asserts that the sweep contains every action of the trace spec. A copy is
-%% rare in a run without faults.
+%% Asserts that the sweep contains every action of the trace spec, except the
+%% actions `Rare'.
 exercised(Counts) ->
+    exercised(Counts, []).
+
+exercised(Counts, Rare) ->
     ?debugFmt("actions: ~0p", [Counts]),
     Actions = [
         "LockCState",
@@ -162,7 +167,7 @@ exercised(Counts) ->
         "Follow",
         "Copy"
     ],
-    ?assertEqual([], [Action || Action <- Actions, maps:get(Action, Counts, 0) < 5], Counts).
+    ?assertEqual([], [Action || Action <- Actions -- Rare, maps:get(Action, Counts, 0) < 5], Counts).
 
 verdict(ok) -> ok;
 verdict(Outcome) -> element(1, Outcome).

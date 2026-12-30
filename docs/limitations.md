@@ -14,8 +14,8 @@ node.
 **Loss of every member of an epoch.** Every member of an epoch has every
 acknowledged record. If all of them stop before a recovery has ended the
 epoch, the recovery resets the database and every key is lost, also the data
-of a StorageServer that is not a member. An epoch has as many members as the
-cluster has nodes with a StorageServer, up to `members` (default 3).
+of a StorageServer that is not a member. The members are the StorageServers
+that could join the epoch at its start.
 
 **Upgrade from a version with LogServers.** An earlier version of redwall
 stored the records on LogServers. This version does not recover such an epoch
@@ -41,7 +41,7 @@ recruits a new epoch.
 
 ## Commits
 
-### Batches and the commit rate
+### Batches and the speed of the commits
 
 A transaction that arrives while an earlier batch is in progress waits in the
 open batch. The wait ends when the earlier batch ends, or after the time of a
@@ -49,10 +49,20 @@ batch, 1 ms by default. A transaction at an idle Proxy does not wait. The time
 of a batch does not change with the load. A batch has no limit in bytes. See
 "Batches" in [transactions.md](transactions.md).
 
-The slowest StorageServer limits the commits of the whole cluster. The
-target of its lag is 200 ms. A StorageServer that copies, or that has not
-reached the target since the start of the epoch, can fall behind without a
-limit. See "Limitations" in [commit-rate.md](commit-rate.md).
+The slowest StorageServer limits the commits of the whole cluster, because
+each commit and each request for a read version waits for every member. In a
+benchmark on 2026-12-29 with 4 StorageServers on one computer, one
+StorageServer that was 3 times slower reduced the commits from about 19,600 to
+11,400 per second.
+
+The Proxy has no limit for the transactions that wait. A transaction waits
+longer when the load rises.
+
+**A StorageServer that catches up reduces the commits.** The member that sends
+the records to it accepts at most half as many bytes as it sends. See
+"Followers that are behind" in
+[storage-server.md](storage-server.md#followers-that-are-behind). The time to
+catch up has no limit: it depends on the size of the data and on the load.
 
 ### Failures during a commit
 
@@ -90,7 +100,12 @@ and the leader recruits again. In 50 simulation runs without faults, 2 of
 270 recoveries failed in this way.
 
 **Time of a recovery.** The recovery waits up to `lock_timeout_ms` (default
-1,000 ms) for a member of the previous epoch that does not answer.
+1,000 ms) for a member of the previous epoch that does not answer, and for a
+candidate that does not answer the join.
+
+**A recovery for each StorageServer.** The start and the stop of each
+StorageServer cause a recovery, and commits wait during a recovery. A cluster
+with more StorageServers has more recoveries.
 
 **Ended epochs.** The ClusterController does not stop the process of an
 ended epoch. The process continues to run until its next commit or its next
@@ -121,7 +136,8 @@ number of records that wait for an earlier record has no limit.
 
 **Follower that is behind.** A follower that needs a record below the start of
 the log of a member removes its data and copies the data of the member. It
-answers no read during the copy.
+answers no read during the copy. A follower that stops while it is behind
+delays the commits by at most 500 ms.
 
 **Memory of a StorageServer.** A StorageServer removes the versions below
 the MVCC window only when it receives a record. After the last commit,

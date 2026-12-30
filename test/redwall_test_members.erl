@@ -18,7 +18,7 @@ members(Servers) ->
 %% The options of the process of an epoch. Each commit version is the previous
 %% one plus 1.
 options(Servers) ->
-    #{coordinators => Servers, members => 3, candidates => members(Servers), lock_timeout_ms => 200, versions_per_second => 0}.
+    #{coordinators => Servers, candidates => members(Servers), lock_timeout_ms => 200, versions_per_second => 0}.
 
 %% Starts `Count' StorageServers. They stop when the coordinated state stops.
 start(Servers = {local, CState}, Count) ->
