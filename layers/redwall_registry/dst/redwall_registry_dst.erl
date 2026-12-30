@@ -48,10 +48,10 @@
 %% A run kills one node only. A StorageServer of redwall keeps its data
 %% in memory, and a cluster that loses every member of an epoch loses the
 %% database. A partition can cause an epoch whose only member is on the node
-%% `victim'. If the harness then kills that node and the node stays stopped,
-%% the cluster does not serve the last reads, and the run violates `final'.
-%% The harness does not exclude such a run. In a search of the seeds 1 to 300
-%% with `restart_at_end => false', seed 140 was the only such run.
+%% `victim'. If that node then stays stopped, the cluster has no epoch. This is
+%% outside assumption A4 of VERIFIED.md. The victim therefore runs at the end
+%% also with `restart_at_end => false', unless a member of the current epoch
+%% runs on another node. See `can_lose_victim/1'.
 %%
 %% The config key `mode' selects a planted defect of
 %% `redwall_registry_dst_client:register/5'. The config key `stops' turns the
@@ -214,12 +214,61 @@ stop_holder(Pick, Holders = [_ | _], State) ->
 restart_or_kill_victim(State = #{restart_at_end := true}) ->
     restart_victim(State);
 restart_or_kill_victim(State = #{restart_at_end := false, tab := Tab}) ->
-    case ets:member(Tab, cluster_formed) of
-        true ->
+    case {ets:member(Tab, cluster_formed), can_lose_victim(State)} of
+        {true, true} ->
             kill_victim(State);
-        false ->
+        {true, false} ->
+            ok = bump(only_member),
+            restart_victim(State);
+        {false, _} ->
             ok = bump(not_formed),
             restart_victim(State)
+    end.
+
+%% Whether the cluster keeps its data when the node `victim' stays stopped. A
+%% member of the current epoch runs on another node. If the StorageServer of
+%% the victim has joined a later epoch, a StorageServer of another node has
+%% also joined that epoch, because the recovery can write that epoch after the
+%% kill. `redwall_dst:may_kill/3' has the same two conditions.
+%%
+%% The reads send no message to a process of the cluster.
+can_lose_victim(#{victim := Victim}) ->
+    Others = lists:delete(Victim, ?NODES),
+    #{epoch := Epoch, members := Members} = current_epoch(),
+    Joined = joined_epoch(Victim),
+    HasMember = Epoch =:= 0 orelse lists:any(fun(Member) -> is_process_alive(Member) andalso eta_net:node_of(Member) =/= Victim end, Members),
+    HasMember andalso (Joined =< Epoch orelse lists:any(fun(Node) -> joined_epoch(Node) =:= Joined end, Others)).
+
+%% The latest epoch of the coordinated state that a coordinator has applied.
+%% The epoch is 0 before the first epoch.
+current_epoch() ->
+    States = [
+        peace_core:machine_state(Core)
+     || Node <- ?NODES,
+        #{core := Core} <- [observed(Node, redwall_registry_dst_coordinator)]
+    ],
+    ByEpoch = lists:sort([{Epoch, Members} || #{current := #{epoch := Epoch, members := Members}} <- States]),
+    case ByEpoch of
+        [] ->
+            #{epoch => 0, members => []};
+        [_ | _] ->
+            {Epoch, Members} = lists:last(ByEpoch),
+            #{epoch => Epoch, members => Members}
+    end.
+
+%% The last epoch that the StorageServer of the node has joined, or 0.
+joined_epoch(Node) ->
+    case observed(Node, redwall_cluster:storage(redwall_registry)) of
+        #{joined := Epoch} when is_integer(Epoch) -> Epoch;
+        _NotJoined -> 0
+    end.
+
+%% The state that the process with the registered name on the node publishes,
+%% or `undefined'.
+observed(Node, Name) ->
+    case eta_net:with_node(Node, fun() -> redwall_registry_dst_client:registered(Name) end) of
+        undefined -> undefined;
+        Pid -> eta_observe:read(Pid)
     end.
 
 kill_victim(State = #{tab := Tab, victim := Victim}) ->
