@@ -123,6 +123,18 @@ not_formed_test_() ->
         ?assertEqual(2, maps:get(not_formed, Stats, 0), Stats)
     end}.
 
+%% Runs in which the current epoch has its only member on the victim after the
+%% last operation. The victim then runs at the end of the run. Before
+%% 2026-12-30 the harness stopped the victim for the rest of the run, and each
+%% of these seeds violated `final'. The nightly sweep of 2026-12-30 found the
+%% seeds. A change of the processes of a cluster changes the seeds that reach
+%% this state.
+only_member_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        Stats = sweep("only member", [525287, 550205, 550251, 575191, 575623], #{restart_at_end => false}),
+        ?assertEqual(5, maps:get(only_member, Stats, 0), Stats)
+    end}.
+
 %% Runs in which the lease of a node with registered processes ends. With
 %% the kill in `redwall_registry_lease' turned off by hand on 2026-12-29,
 %% each of these seeds violated `unique' or `final', and no other seed from 1

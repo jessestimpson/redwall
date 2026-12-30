@@ -11,7 +11,7 @@
 
 -include_lib("redwall/include/redwall_eta.hrl").
 
--export([node/3, form/2, holder/0, stop/1, kill_registered/2]).
+-export([node/3, form/2, holder/0, stop/1, kill_registered/2, registered/1]).
 -export([register/5, unregister/3, whereis/3, final/2]).
 
 %% Starts the supervisor of the redwall application, the cluster
@@ -62,6 +62,12 @@ holder() ->
 stop(Holder) ->
     Holder ! stop,
     ok.
+
+%% The process with the registered name `Name' on the simulated node of the
+%% caller, or `undefined'. The harness is not compiled with the parse transform
+%% of eta, so it uses this function in the place of `erlang:whereis/1'.
+registered(Name) ->
+    whereis(Name).
 
 %% Kills `redwall_registry_monitor' or `redwall_registry_lease' on the node
 %% of the caller.

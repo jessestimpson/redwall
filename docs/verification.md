@@ -878,6 +878,33 @@ epoch, and the only LogServer with the record had stopped. The present design ha
 no LogServer. A StorageServer that is behind the Recovery Version receives the
 missing records when it joins the new epoch, or tails or copies from a member.
 
+#### Failure of 2026-12-29
+
+The sweep had 1 failure in 104,941 runs: `session_final` in `owned_faults` at
+seed 425370. This was a defect of the harness. The harness wrote the
+StorageServer of a run to the coordinated state, and stopped after 10 attempts
+without success. The ClusterController then had no StorageServer for its
+transactions, and no worker received a session. The change to StorageServers as
+members of an epoch had already removed this function of the harness. The
+StorageServer now registers with the worker of its node, and repeats the
+registration at every interval. The 200 seeds from 425370 on pass with the
+present design.
+
+#### Failures of 2026-12-30
+
+The sweep had 5 failures in 110,817 runs, all of them `final` in
+`registry_node_stays_down`: the seeds 525287, 550205, 550251, 575191 and 575623.
+This was a defect of the harness. After a partition, the only member of the
+current epoch was on the node `victim`. The harness then stopped that node for
+the rest of the run. The cluster had no epoch, because no member of the last
+epoch ran. This state is outside the assumption `A4` of
+[VERIFIED.md](../VERIFIED.md).
+
+The harness now stops the node for the rest of the run only if a member of the
+current epoch runs on another node. The test `only_member_test_` of
+`redwall_registry_dst_tests` has the 5 seeds. A sweep of
+`registry_node_stays_down` on the 2,000 seeds from 600000 on had no failure.
+
 ### Trace validation
 
 `make trace` checks with TLC that each of 220 simulation runs is a
