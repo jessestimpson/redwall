@@ -490,9 +490,9 @@ up_to_limit(Results, infinity) ->
 up_to_limit(Results, Left) ->
     lists:sublist(Results, Left).
 
-%% @doc One page of a copy: up to `Limit' keys after `Next' with their
-%% values at `Version', as `{Key, Written, Value}'. `Written' is the
-%% version of the write. The result also has `{next, LastKey}', or `done'
+%% @doc One page of a copy: the keys after `Next' with their values at
+%% `Version', as `{Key, Written, Value}'. `Written' is the version of the
+%% write. The page ends when the size of its rows reaches `Limit' bytes. The result also has `{next, LastKey}', or `done'
 %% after the last key. The result is `{error, gone}' if the StorageServer
 %% has stopped.
 -spec page(#store{}, first | {after_key, term()}, pos_integer(), non_neg_integer()) ->
@@ -513,17 +513,17 @@ first_of_page({after_key, Key}, Data) ->
 
 copy_rows('$end_of_table', _Left, _Read, Rows, _Last) ->
     {ok, lists:reverse(Rows), done};
-copy_rows(_Entry, 0, _Read, Rows, Last) ->
+copy_rows(_Entry, Left, _Read, Rows, Last) when Left =< 0 ->
     {ok, lists:reverse(Rows), {next, Last}};
 copy_rows({Key, [Row]}, Left, Read = #read{data = Data}, Rows, _Last) ->
-    Copied =
+    {Size, Copied} =
         case visible(Row, Read) of
             {ok, Value, Written} ->
-                [{Key, Written, Value} | Rows];
+                {erlang:external_size({Key, Value}), [{Key, Written, Value} | Rows]};
             not_found ->
-                Rows
+                {erlang:external_size(Key), Rows}
         end,
-    copy_rows(ets:next_lookup(Data, Key), Left - 1, Read, Copied, Key).
+    copy_rows(ets:next_lookup(Data, Key), Left - Size, Read, Copied, Key).
 
 -spec load(#store{}, [redwall_storage_engine:row()]) -> ok.
 load(#store{data = Data}, Rows) ->

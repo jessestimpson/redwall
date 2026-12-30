@@ -61,8 +61,6 @@ core() ->
             {peace_controller_faults, fun(Seed) -> T:peace(controller(Seed, #{})) end},
             {peace_controller_partitions, fun(Seed) -> T:peace(T:controller_partitions(Seed, correct)) end},
             {peace_coordinator_changes, correct(fun T:coordinator_changes/2)},
-            {rate_calm, correct(fun T:rate_calm/2)},
-            {rate_faults, fun(Seed) -> T:rate(Seed, #{}) end},
             {batcher_calm, correct(fun T:batcher_calm/2)},
             {batcher_faults, correct(fun T:batcher_faults/2)},
             {second_cluster, correct(fun T:second_cluster/2)},
@@ -252,7 +250,7 @@ final_checks() ->
     [
         %% redwall_dst
         leader, stale_leader, epoch, worker_db_info, member_copies, watch_fires, late_commit,
-        commit_answered, session_final, owned_final, coordinator_change_done,
+        session_final, owned_final, coordinator_change_done,
         coordinator_members, coordinator_list, coordinators_learned, b_live,
         %% etx_dst, and `final' also of redwall_registry_dst
         idle_convergence, final

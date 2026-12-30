@@ -38,10 +38,10 @@ record.
 | The Resolver checks a transaction against the earlier admitted transactions of its batch | Yes | Yes (`checkIntraBatchConflicts` in `fdbserver/SkipList.cpp`) |
 | The writes of a rejected transaction give no conflict | Yes | Yes |
 
-**Overload.** When a StorageServer is behind the commits, a transaction waits
-before the Proxy adds it to a batch. If too many transactions wait, the Proxy
-answers `{error, process_behind}`, and the transaction is not committed. See
-[commit-rate.md](commit-rate.md).
+**Overload.** The Proxy acknowledges a commit after every member has stored the
+record. A transaction that arrives while an earlier batch is in progress waits
+in the open batch, so it waits longer when a member is slow. The Proxy rejects no transaction because
+of the load.
 
 **Order in a batch.** The index of a transaction is its position in the batch,
 from 0. `redwall_epoch:commit_with_index/3` returns the LSN and the index. The

@@ -791,11 +791,13 @@ normal(Pid, View = #{epoch := Epoch, joined := Joined, promised := Promised}, S 
 changes(Pid, Was = #{copies := C0}, View = #{copies := C1, kcv := KCV, epoch := Epoch}, S) when C1 =/= C0 ->
     Copied = Was#{copies := C1, version := KCV, kcv := KCV, epoch := Epoch},
     changes(Pid, Copied, View, copy(Pid, Was, Copied, S));
-changes(Pid, Was = #{joined := J0, version := V0}, View = #{joined := J1}, S0 = #{e1 := E1, joined_at := JoinedAt}) ->
-    {V, S1} =
+changes(Pid, Was0 = #{joined := J0, version := V0}, View = #{joined := J1, epoch := K1}, S0 = #{e1 := E1, joined_at := JoinedAt}) ->
+    {Was, V, S1} =
         case J1 =/= J0 andalso J1 > E1 of
-            true -> {maps:get(J1, JoinedAt), join(Pid, J1, S0)};
-            false -> {V0, S0}
+            %% A join gives the StorageServer the previous epoch. The check of
+            %% the last action compares it with the model.
+            true -> {Was0#{epoch := K1}, maps:get(J1, JoinedAt), join(Pid, J1, S0)};
+            false -> {Was0, V0, S0}
         end,
     locked(Pid, Was, View, records(Pid, Was, View, V, S1)).
 
@@ -814,13 +816,25 @@ records(Pid, Was = #{epoch := K0}, View = #{epoch := K1}, V, S0 = #{states := St
     case Ends of
         #{K0 := End} ->
             Entered = min(V, End),
-            S1 = act(Pid, #{act => "Follow", s => store(Pid, S0), e => me(K1, S0)}, S0),
+            S1 = follow(Pid, K1, S0),
             records(Pid, Was#{epoch := K1}, View, Entered, S1);
         _ ->
             add(#{act => "Invalid", what => "a StorageServer leaves an epoch that has not ended"}, S0)
     end;
 records(_Pid, _Was, _View, _V, S) ->
     add(#{act => "Invalid", what => "a StorageServer knows an earlier epoch"}, S).
+
+%% The StorageServer enters the epoch `N' as a follower. The first state with a
+%% StorageServer can be later than its first records, because the harness adds
+%% a StorageServer to the table of the run after the start. The first `Follow'
+%% action of a StorageServer therefore follows the write of the epoch.
+follow(Pid, N, S = #{written_at := WrittenAt}) ->
+    Action = #{act => "Follow", s => store(Pid, S), e => me(N, S)},
+    case {S, WrittenAt} of
+        {#{{last, Pid} := _}, _} -> act(Pid, Action, S);
+        {_, #{N := Written}} -> add_at(Written, Action, S#{{last, Pid} => Written});
+        _ -> act(Pid, Action, S)
+    end.
 
 %% The StorageServer has joined the epoch `N'. The first StorageServer that
 %% joins an epoch gives the `EndEpoch' action. If the StorageServer is not a

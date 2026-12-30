@@ -393,8 +393,9 @@ functions. The remaining parts, in the planned order:
 - Store each record on every member of the epoch, and remove the replication
   degree.
 - Remove the LogServer. The members of an epoch are StorageServers.
-- Recruit a new epoch when a follower has caught up and the epoch has fewer
-  members than the option `members`.
+- Make every StorageServer that has caught up a member of the epoch, and
+  recruit a new epoch when a follower has caught up. Remove the limit of the
+  commit rate, which had the lag of the followers as its input.
 - Copy the data of a StorageServer from another StorageServer, so that a new
   StorageServer does not need every record of every epoch.
 - Limit the size of the log of a StorageServer in bytes.

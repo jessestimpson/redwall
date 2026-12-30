@@ -17,7 +17,6 @@ documents state where redwall departs from the two sources.
 | [transactions.md](transactions.md) | The Proxy, the batches, the read versions and the Resolver |
 | [storage-server.md](storage-server.md) | The StorageServer, its store, the copy from another StorageServer, and select |
 | [client.md](client.md) | The client, the kinds of key and the idempotency ids |
-| [commit-rate.md](commit-rate.md) | The limit of the commit rate by the lag of the StorageServers |
 | [cluster.md](cluster.md) | The ClusterController, the start of a node, the coordinators and the status |
 | [owned-keys.md](owned-keys.md) | The owned keys of a session, which the ClusterController clears after the end of the session |
 | [verification.md](verification.md) | The unit tests, the simulation with its invariants and results, and the planted defects |
@@ -36,8 +35,6 @@ documents state where redwall departs from the two sources.
 | [src/redwall_resolver.erl](../src/redwall_resolver.erl) | The conflict check of the Resolver, as functions on two ETS tables |
 | [src/redwall_epoch.erl](../src/redwall_epoch.erl) | The process of an epoch: the Sequencer, the Resolver and the Proxy |
 | [src/redwall_version_batcher.erl](../src/redwall_version_batcher.erl) | The read version batcher: the process of a node that asks the Proxy for the read versions of the transactions of the node |
-| [src/redwall_rate.erl](../src/redwall_rate.erl) | The lag of the StorageServers and the rate that it allows, as functions |
-| [src/redwall_sampler.erl](../src/redwall_sampler.erl) | The process that reads the versions of the StorageServers for the process of an epoch |
 | [src/redwall_storage.erl](../src/redwall_storage.erl) | The StorageServer |
 | [src/redwall_storage_watches.erl](../src/redwall_storage_watches.erl) | The watches of a StorageServer |
 | [src/redwall_storage_engine.erl](../src/redwall_storage_engine.erl) | The behaviour of a storage engine, and the names of the engines |
@@ -77,7 +74,6 @@ documents state where redwall departs from the two sources.
 | [test/redwall_cluster_controller_tests.erl](../test/redwall_cluster_controller_tests.erl) | Tests for `redwall_cluster_controller` and `redwall_worker` |
 | [test/redwall_recovery_tests.erl](../test/redwall_recovery_tests.erl) | Tests for `redwall_recovery` and `redwall_sequencer` |
 | [test/redwall_epoch_tests.erl](../test/redwall_epoch_tests.erl) | Tests for `redwall_epoch` |
-| [test/redwall_rate_tests.erl](../test/redwall_rate_tests.erl) | Tests for `redwall_rate` |
 | [test/redwall_resolver_tests.erl](../test/redwall_resolver_tests.erl) | Tests for `redwall_resolver` |
 | [test/redwall_storage_tests.erl](../test/redwall_storage_tests.erl) | Tests for `redwall_storage` |
 | [formal/Recovery.tla](../formal/Recovery.tla) | TLA+ model of the logging protocol, the recovery, read versions and the StorageServer |

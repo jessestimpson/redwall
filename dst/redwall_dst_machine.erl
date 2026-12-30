@@ -13,8 +13,8 @@
 %%   server.</li>
 %% <li>It records the state of each index, and whether two servers have
 %%   two states for one index.</li>
-%% <li>It plants the two defects of {@link redwall_cstate_local}:
-%%   `cas => false' and `elect_cas => false'.</li>
+%% <li>It plants the defect `elect_cas => false' of
+%%   {@link redwall_cstate_local}.</li>
 %% </ul>
 %%
 %% The state of the machine is the state of `redwall_cstate', so that a
@@ -23,8 +23,7 @@
 %% harness creates with `configure/1' before the run and deletes with
 %% `clear/0' after the run. A test node performs one run at a time.
 %%
-%% Arguments: `#{tab := ets:table(), cas => boolean(), elect_cas =>
-%% boolean()}'.
+%% Arguments: `#{tab := ets:table(), elect_cas => boolean()}'.
 -module(redwall_dst_machine).
 
 -behaviour(peace_machine).
@@ -66,9 +65,7 @@ apply(#{index := Index}, Value, State0) ->
     end,
     {State, Reply}.
 
-%% The planted defects. See `redwall_cstate_local'.
-without_cas({write, Epoch, Owner, _LogSystem, _EndVersion}, State, #{cas := false}) ->
-    State#{count := Epoch, owner := Owner};
+%% The planted defect. See `redwall_cstate_local'.
 without_cas({elect, Term, _Pid}, State, #{elect_cas := false}) ->
     State#{controller := {Term, undefined}};
 without_cas(_Value, State, _Args) ->

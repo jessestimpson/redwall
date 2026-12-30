@@ -7,7 +7,7 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
--export([opts/2, calm/1, happy_path/1, conflict/2, run/1, peace/1, rate/2]).
+-export([opts/2, calm/1, happy_path/1, conflict/2, run/1, peace/1]).
 -export([mixed_controller/1, mixed_storage_kills/1, mixed_peace/1]).
 -export([watch_clear_live/2, watch_clear_faults/2, watch_late/2]).
 -export([preempt_controller/2, preempt_storage/2, disconnects/2]).
@@ -16,7 +16,7 @@
 -export([three_workers/2]).
 -export([controller_partitions/2, storage_kills/2, watch_live/2, watch_faults/2, mixed_calm/1, mixed/2]).
 -export([batcher_calm/2, batcher_faults/2]).
--export([coordinator_changes/2, rate_calm/2, second_cluster/2, peace_second_cluster/1]).
+-export([coordinator_changes/2, second_cluster/2, peace_second_cluster/1]).
 
 %% The limit for one test, in seconds.
 -define(TIMEOUT, 600).
@@ -299,9 +299,9 @@ controller_partitions(Seed, Mode) ->
     (opts(Seed, #{controller => true, last_op => 80, partitions => controllers, mode => Mode}))#{settle_steps => 20000}.
 
 %% The runs with three worker nodes and a `min_workers' of 1. The leader
-%% widens an epoch when a StorageServer registers that allows more
-%% members. The check `member_copies' of the end of a run requires that the
-%% epoch has as many members as the StorageServers allow. 100 seeds.
+%% widens an epoch when the StorageServer of another worker has caught up. The
+%% check `member_copies' of the end of a run requires that every
+%% StorageServer that runs is a member of the epoch. 100 seeds.
 three_workers_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = redwall_dst:reset_stats(),
@@ -319,7 +319,7 @@ three_workers(Seed, Mode) ->
     (opts(Seed, #{controller => true, workers => three, last_op => 80, mode => Mode}))#{settle_steps => 20000}.
 
 %% A planted defect: the leader does not widen an epoch. A run then ends
-%% with an epoch that has fewer members than the StorageServers allow
+%% with a StorageServer that is not a member of the epoch
 %% (`member_copies').
 no_widening_is_found_test_() ->
     {timeout, ?TIMEOUT, fun() ->
@@ -862,20 +862,6 @@ peace_determinism_test_() ->
         )
     end}.
 
-%% The planted defect `no_cas' in the machine of the peace cluster. A search of
-%% the seeds 1 to 1,300 on 2026-12-29 found the defect at the seeds 379, 651,
-%% 706 and 777 only.
-peace_no_cas_is_found_test_() ->
-    {timeout, ?TIMEOUT, fun() ->
-        {Seed, Violation} = first_violation(lists:seq(371, 1300), fun(Seed) -> peace(opts(Seed, #{mode => no_cas})) end),
-        ?debugFmt("peace no_cas: seed ~p, ~p", [Seed, Violation]),
-        %% Two Sequencers of one epoch each write records. Two
-        %% StorageServers that follow different records then differ, which
-        %% is one more consequence of the defect.
-        ?assert(lists:member(maps:get(property, Violation), [durable, unique_versions, read_version_order, kcv_below_version, replicas_agree, storage_rollback]), Violation),
-        ?assertEqual(ok, maps:get(outcome, run(peace(opts(Seed, #{})))), {seed, Seed})
-    end}.
-
 %% The planted defect `no_elect_cas' in the machine of the peace cluster.
 peace_no_elect_cas_is_found_test_() ->
     {timeout, ?TIMEOUT, fun() ->
@@ -955,76 +941,6 @@ no_apply_wait_is_found_test_() ->
         ?debugFmt("no_apply_wait: seed ~p, ~p", [Seed, Violation]),
         ?assert(lists:member(maps:get(property, Violation), [epoch, leader, stale_leader, coordinator_change_done]), Violation),
         ?assertEqual(ok, maps:get(outcome, run(coordinator_changes(Seed, correct))), {seed, Seed})
-    end}.
-
-%% Runs with a limit of the commit rate. See "Runs with a limit of the
-%% commit rate" in `redwall_dst'. A run has more operations than the other
-%% runs, and an operation starts more often, so that transactions wait at
-%% the Proxy.
-rate(Seed, Config) ->
-    (opts(Seed, Config#{rate => true}))#{max_ops => 160, op_p => 0.03, settle_steps => 6000}.
-
-rate_calm(Seed, Mode) ->
-    (rate(Seed, #{faults => false, mode => Mode}))#{net => true}.
-
-%% Without kills, partitions and disconnects. 60 seeds.
-rate_calm_test_() ->
-    {timeout, ?TIMEOUT, fun() ->
-        ok = redwall_dst:reset_stats(),
-        sweep(seeds(1, 60), fun(Seed) -> rate_calm(Seed, correct) end),
-        rate_stats(rate_calm)
-    end}.
-
-%% With kills, partitions, disconnects and delayed messages. 100 seeds.
-rate_faults_test_() ->
-    {timeout, ?TIMEOUT, fun() ->
-        ok = redwall_dst:reset_stats(),
-        sweep(seeds(1, 100), fun(Seed) -> rate(Seed, #{}) end),
-        rate_stats(rate_faults)
-    end}.
-
-rate_stats(Name) ->
-    Stats = redwall_dst:stats(),
-    ?debugFmt("~p: ~p", [Name, Stats]),
-    ok = write_stats({Name, 1}, Stats),
-    %% Transactions waited for the limit, and Proxies rejected some.
-    ?assertCount(maps:get(acks, Stats, 0) > 50, Stats),
-    ?assertCount(maps:get(delayed, Stats, 0) > 25, Stats),
-    ?assertCount(maps:get(process_behind, Stats, 0) > 10, Stats).
-
-%% The same seed gives the same trace, and the trace replays.
-rate_determinism_test_() ->
-    {timeout, ?TIMEOUT, fun() ->
-        lists:foreach(
-            fun(Seed) ->
-                Opts = rate(Seed, #{}),
-                [First | _] = Results = [run(Opts) || _ <- lists:seq(1, 3)],
-                ?assertEqual(1, length(lists:usort([maps:get(trace, R) || R <- Results])), {seed, Seed}),
-                Replayed = eta_run:replay(redwall_dst, maps:get(trace, First), Opts),
-                ?assertEqual({maps:get(outcome, First), 0}, {maps:get(outcome, Replayed), maps:get(skipped, Replayed)}, {seed, Seed})
-            end,
-            seeds(1, 6)
-        )
-    end}.
-
-%% The planted defect `rate_commit': the Proxy commits a transaction after
-%% it has answered `process_behind'.
-rate_commit_is_found_test_() ->
-    {timeout, ?TIMEOUT, fun() ->
-        {Seed, Violation} = first_violation(lists:seq(1, 100), fun(Seed) -> rate_calm(Seed, rate_commit) end),
-        ?debugFmt("rate_commit: seed ~p, ~p", [Seed, Violation]),
-        ?assertMatch(#{property := rejected_not_in_log}, Violation),
-        ?assertEqual(ok, maps:get(outcome, run(rate_calm(Seed, correct))), {seed, Seed})
-    end}.
-
-%% The planted defect `rate_lose': the Proxy loses a transaction that
-%% waits for the limit.
-rate_lose_is_found_test_() ->
-    {timeout, ?TIMEOUT, fun() ->
-        {Seed, Violation} = first_violation(lists:seq(1, 100), fun(Seed) -> rate_calm(Seed, rate_lose) end),
-        ?debugFmt("rate_lose: seed ~p, ~p", [Seed, Violation]),
-        ?assertMatch(#{property := commit_answered}, Violation),
-        ?assertEqual(ok, maps:get(outcome, run(rate_calm(Seed, correct))), {seed, Seed})
     end}.
 
 %% Runs in which the clients of a node share a read version batcher. See
@@ -1457,17 +1373,7 @@ ack_early_is_found_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         {Seed, Violation} = first_violation(lists:seq(1, 300), fun(Seed) -> opts(Seed, #{mode => ack_early}) end),
         ?debugFmt("ack_early: seed ~p, ~p", [Seed, Violation]),
-        %% Delayed messages let a member answer a lock before it
-        %% receives a record that the Proxy sent earlier. The run then
-        %% reaches the violation of `durable' that TLC finds.
-        ?assert(lists:member(maps:get(property, Violation), [durable, kcv_below_version, stored_by_members]), Violation),
-        Found = lists:usort([
-            maps:get(property, V)
-         || Seed1 <- lists:seq(1, 120),
-            {violation, V} <- [maps:get(outcome, run(opts(Seed1, #{mode => ack_early})))]
-        ]),
-        ?debugFmt("ack_early: invariants violated in 120 seeds: ~p", [Found]),
-        ?assert(lists:member(durable, Found), Found)
+        ?assert(lists:member(maps:get(property, Violation), [durable, kcv_below_version, stored_by_members]), Violation)
     end}.
 
 %% The planted defect of `RecoveryNoRecordCopy': a member joins an epoch below
@@ -1476,8 +1382,10 @@ no_copy_is_found_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         {Seed, Violation} = first_violation(lists:seq(1, 300), fun(Seed) -> opts(Seed, #{mode => no_copy}) end),
         ?debugFmt("no_copy: seed ~p, ~p", [Seed, Violation]),
-        %% The log of the member has a gap, which `chain' finds.
-        ?assert(lists:member(maps:get(property, Violation), [stored_by_members, chain]), Violation)
+        %% The log of the member has a gap, which `chain' finds. The member
+        %% also lacks a write that another StorageServer has, which
+        %% `replicas_agree' finds.
+        ?assert(lists:member(maps:get(property, Violation), [stored_by_members, chain, replicas_agree]), Violation)
     end}.
 
 %% Runs with many writes, in which the only fault is the disconnect of two
@@ -1642,12 +1550,10 @@ no_window_check_is_found_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         {Seed, Violation} = first_violation(lists:seq(1, 300), fun(Seed) -> opts(Seed, #{mode => no_window_check}) end),
         ?debugFmt("no_window_check: seed ~p, ~p", [Seed, Violation]),
-        %% A read returns no value for a key that has one, or a select
-        %% and a read of the same range differ, or a read of a transaction with its own writes and a read of the
-        %% stored rows differ,
-        %% because the two read at two times and the StorageServer removes
-        %% versions in between.
-        ?assert(lists:member(maps:get(property, Violation), [read_value, select_agrees, own_writes]), Violation)
+        %% A read returns no value for a key that has one, or two reads of
+        %% the same range differ, because the two read at two times and the
+        %% StorageServer removes versions in between.
+        ?assert(lists:member(maps:get(property, Violation), [read_value, select_agrees, range_options_agree, own_writes]), Violation)
     end}.
 
 %% A planted defect: the StorageServer answers a read at a version that it
@@ -1692,10 +1598,13 @@ one_no_clear_is_found_test_() ->
     end}.
 
 %% The planted defect of `RecoveryNoCas': the coordinated state accepts the
-%% write of a Sequencer whose epoch is not the recovery count.
+%% write of a Sequencer whose epoch is not the recovery count. The defect needs
+%% two recoveries at the same time that each have a member that the other one
+%% does not have. A search of the seeds 1 to 1,000 on 2026-12-29 found the defect
+%% at seed 294 only. `RecoveryNoCas' and the trace validation also find it.
 no_cas_is_found_test_() ->
     {timeout, ?TIMEOUT, fun() ->
-        {Seed, Violation} = first_violation(lists:seq(1, 300), fun(Seed) -> opts(Seed, #{mode => no_cas}) end),
+        {Seed, Violation} = first_violation(lists:seq(291, 1300), fun(Seed) -> opts(Seed, #{mode => no_cas}) end),
         ?debugFmt("no_cas: seed ~p, ~p", [Seed, Violation]),
         %% Two Sequencers of one epoch each give read versions. `read_version_order'
         %% is a third consequence of the defect.

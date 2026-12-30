@@ -464,7 +464,8 @@ CanJoin(n, s) ==
 
 \* RECRUITING. StorageServer s joins epoch n. A StorageServer above the RV
 \* removes the records above the RV. A StorageServer below the RV receives the
-\* missing records from a member that answered the lock.
+\* missing records from a member that answered the lock. The data of s is then
+\* the data of the epoch that n recovers, up to the RV.
 \*
 \* The join can arrive after the Sequencer has written the coordinated state.
 \* s is then not a member of n.
@@ -483,11 +484,12 @@ Join(n, s) ==
              ELSE UNCHANGED has
     /\ rolled' = (rolled \/ ver[s] > rv[n])
     /\ ver' = [ver EXCEPT ![s] = rv[n]]
+    /\ ep' = [ep EXCEPT ![s] = old[n]]
     /\ joined' = [joined EXCEPT ![s] = n]
     /\ prom' = [prom EXCEPT ![s] = n]
     /\ mem' = [mem EXCEPT ![n] = IF phase[n] = "joining" THEN @ \cup {s} ELSE @]
     /\ UNCHANGED <<csVars, phase, old, replied, rv, last, first, live, given,
-                   recVars, ep, kcv, readVars, pkcv, dv, acked>>
+                   recVars, kcv, readVars, pkcv, dv, acked>>
 
 \* WRITING_CSTATE. The Sequencer of epoch n writes the new log system and
 \* the end of the old epoch to the coordinated state. The write is a
@@ -547,6 +549,12 @@ KcvSound ==
         /\ \A a \in has[s] : a[2] <= kcv[s] => ~Discarded(a[1], a[2])
         /\ \A n \in Epochs :
             (phase[n] = "joining" /\ csCount = n /\ CanJoin(n, s)) => kcv[s] <= rv[n]
+
+\* A member that answered the lock of a recovery can join the epoch of the
+\* recovery. Otherwise no recovery could end the epoch.
+MembersCanJoin ==
+    \A n \in Epochs : \A s \in replied[n] :
+        (phase[n] = "joining" /\ csCount = n) => (joined[s] = n \/ CanJoin(n, s))
 
 \* A read version is at or above every LSN that was acknowledged, in any
 \* epoch, before the client asked for the read version.

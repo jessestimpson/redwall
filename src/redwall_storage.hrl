@@ -75,6 +75,11 @@
     %% Caller -> {From, After}: the requests for records that wait for the
     %% next record.
     tails = #{} :: #{pid() => {gen_server:from(), redwall_storage:version()}},
+    %% Follower -> {After, Left, Timer}: the followers that are behind. See
+    %% "Followers that are behind" in `redwall_storage_log'. `After' is the
+    %% version of the last request, `Left' is the number of bytes that the
+    %% member accepts before the next request, and `Timer' ends the entry.
+    behind = #{} :: #{pid() => {redwall_storage:version(), integer(), reference()}},
     %% The log system of the current epoch, or `undefined' while the
     %% StorageServer waits for an epoch, and the highest epoch that has
     %% ended as a member has answered.
@@ -88,6 +93,9 @@
     request_number = 0 :: non_neg_integer(),
     asked :: pos_integer() | undefined,
     source = 0 :: non_neg_integer(),
+    %% Whether a member has answered since the last tenth interval of
+    %% `poll_ms'.
+    answered = false :: boolean(),
     caught_up = false :: boolean(),
     %% The monitor of the process that reads the coordinated state.
     reader :: reference() | undefined,

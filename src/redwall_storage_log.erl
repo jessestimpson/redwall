@@ -34,9 +34,9 @@
 %%
 %% <ul>
 %% <li>`epoch': the last epoch that the StorageServer knows from the
-%%   coordinated state, or from a push. The data of the StorageServer is the
-%%   data of the records of this epoch, and of the epochs before it, up to
-%%   the version of the StorageServer.</li>
+%%   coordinated state, from a push, or from a join as the previous epoch.
+%%   The data of the StorageServer is the data of the records of this epoch,
+%%   and of the epochs before it, up to the version of the StorageServer.</li>
 %% <li>`joined': the last epoch that the StorageServer has joined as a
 %%   member.</li>
 %% <li>`promised': the highest epoch whose Sequencer has locked the
@@ -83,17 +83,39 @@
 %% The follower then knows that it has caught up. An answer ends when the
 %% size of the bodies reaches `tail_bytes'.
 %%
+%% == Followers that are behind ==
+%%
+%% A follower is behind when an answer does not have the last record of the
+%% log. The member then limits the records that it accepts, so that the
+%% follower catches up at every load:
+%%
+%% <ul>
+%% <li>After an answer with `N' bytes, the member accepts records with `N / 2'
+%%   bytes. The next push then waits until the follower sends its next
+%%   request. The follower therefore receives two times as many bytes as the
+%%   member accepts, also if the follower is slower than the member.</li>
+%% <li>The last accepted record can exceed the limit. The member subtracts
+%%   the excess from the next limit.</li>
+%% <li>The member keeps the records above the version of the last request in
+%%   its log.</li>
+%% <li>The two rules end when an answer has the last record of the log, or
+%%   500 ms after the last request. A follower that has stopped therefore
+%%   delays a commit by at most 500 ms.</li>
+%% </ul>
+%%
+%% This part is not in the paper.
+%%
 %% == Size of the log ==
 %%
 %% Every StorageServer keeps the last records that it has applied. A
 %% StorageServer that is behind needs them, and a recovery needs the records
 %% above the Known Committed Version. When the bodies have more than
 %% `log_bytes' bytes, the StorageServer removes the oldest records. It keeps
-%% the records above its Known Committed Version, and the records above the
-%% version of each copy that another StorageServer reads from it. The last
-%% removed LSN is the floor of the log. The answer to a request for records
-%% below the floor is `{removed, Floor}', and the other StorageServer then
-%% copies the data.
+%% the records above its Known Committed Version, the records above the
+%% version of each copy that another StorageServer reads from it, and the
+%% records for a follower that is behind. The last removed LSN is the floor
+%% of the log. The answer to a request for records below the floor is
+%% `{removed, Floor}', and the other StorageServer then copies the data.
 %%
 %% == Confirmation of the epoch ==
 %%
@@ -111,7 +133,7 @@
 -export([lost/2, alive/1]).
 %% The process of the StorageServer.
 -export([new/0, handle/3, add/4, remove_above/2, remove_all/2, trim/1]).
--export([is_member/1, stop_callers/1, answer_tails/1]).
+-export([is_member/1, stop_callers/1, answer_tails/1, follower_expired/3]).
 
 -export_type([body/0, record/0, join/0]).
 
@@ -138,6 +160,10 @@
 }.
 
 -define(TIMEOUT_MS, 5000).
+%% The time in milliseconds after which a follower that is behind no longer
+%% limits the member. The value is below the default of `push_timeout_ms'
+%% (`redwall_epoch').
+-define(BEHIND_MS, 500).
 
 %% @doc Sends the record `LSN' to a member. `Prev' is the previous LSN and
 %% `KCV' is the Known Committed Version of the Proxy. The result `{ok, LSN}'
@@ -263,25 +289,22 @@ is_live(_Epoch, #state{joined = Joined}) ->
 handle_push(Prev, LSN, KCV, Body, From, State = #state{version = Version}) when
     Prev =:= Version, LSN > Version
 ->
-    Accepted = accept(Prev, LSN, KCV, Body, [From], redwall_storage:enter_epoch(State)),
-    {noreply, redwall_storage:applied(release(Accepted))};
+    case is_limited(State) of
+        true ->
+            wait_push(Prev, LSN, KCV, Body, From, State);
+        false ->
+            Accepted = accept(Prev, LSN, KCV, Body, [From], redwall_storage:enter_epoch(State)),
+            {noreply, redwall_storage:applied(release(Accepted))}
+    end;
 handle_push(Prev, LSN, KCV, Body, From, State = #state{version = Version, order = false}) when
     Prev > Version, LSN > Prev
 ->
     Accepted = accept(Prev, LSN, KCV, Body, [From], redwall_storage:enter_epoch(State)),
     {noreply, redwall_storage:applied(Accepted)};
-handle_push(Prev, LSN, KCV, Body, From, State = #state{version = Version, pushes = Pushes}) when
+handle_push(Prev, LSN, KCV, Body, From, State = #state{version = Version}) when
     Prev > Version, LSN > Prev
 ->
-    case Pushes of
-        #{Prev := {LSN, KCV, Body, Callers}} ->
-            Waiting = Pushes#{Prev := {LSN, KCV, Body, [From | Callers]}},
-            {noreply, State#state{pushes = Waiting}};
-        #{Prev := _OtherRecord} ->
-            {reply, {error, {conflict, LSN}}, State};
-        _NoRecord ->
-            {noreply, State#state{pushes = Pushes#{Prev => {LSN, KCV, Body, [From]}}}}
-    end;
+    wait_push(Prev, LSN, KCV, Body, From, State);
 %% The member has the record, or has removed it from the log.
 handle_push(Prev, LSN, _KCV, Body, _From, State = #state{log = Log, floor = Floor}) ->
     case ets:lookup(Log, LSN) of
@@ -293,19 +316,75 @@ handle_push(Prev, LSN, _KCV, Body, _From, State = #state{log = Log, floor = Floo
             {reply, {error, {conflict, LSN}}, State}
     end.
 
+%% Keeps the push until the member accepts the record. See `release/1'.
+wait_push(Prev, LSN, KCV, Body, From, State = #state{pushes = Pushes}) ->
+    case Pushes of
+        #{Prev := {LSN, KCV, Body, Callers}} ->
+            Waiting = Pushes#{Prev := {LSN, KCV, Body, [From | Callers]}},
+            {noreply, State#state{pushes = Waiting}};
+        #{Prev := _OtherRecord} ->
+            {reply, {error, {conflict, LSN}}, State};
+        _NoRecord ->
+            {noreply, State#state{pushes = Pushes#{Prev => {LSN, KCV, Body, [From]}}}}
+    end.
+
 %% The member answers when the log has the record. The writes of the record
 %% follow the answer, so the time of a commit does not include them.
 accept(Prev, LSN, KCV, Body, Callers, State = #state{kcv = Known}) ->
     Added = add(LSN, Prev, Body, State),
     ok = reply_to_callers(Callers, {ok, LSN}),
-    redwall_storage:apply_record(LSN, Body, Added#state{kcv = max(Known, KCV)}).
+    Size = Added#state.log_size - State#state.log_size,
+    Behind = maps:map(
+        fun(_Follower, {After, Left, Timer}) -> {After, Left - Size, Timer} end,
+        State#state.behind
+    ),
+    redwall_storage:apply_record(LSN, Body, Added#state{kcv = max(Known, KCV), behind = Behind}).
 
-%% Accepts the waiting records whose previous LSN is now the version.
+%% Accepts the waiting records whose previous LSN is now the version, until
+%% a follower that is behind limits the member.
 release(State = #state{version = Version, pushes = Pushes}) ->
-    case maps:take(Version, Pushes) of
-        {{LSN, KCV, Body, Callers}, Others} ->
-            release(accept(Version, LSN, KCV, Body, Callers, State#state{pushes = Others}));
+    case is_limited(State) of
+        false when is_map_key(Version, Pushes) ->
+            {{LSN, KCV, Body, Callers}, Others} = maps:take(Version, Pushes),
+            Entered = redwall_storage:enter_epoch(State#state{pushes = Others}),
+            release(accept(Version, LSN, KCV, Body, Callers, Entered));
+        _LimitedOrNoRecord ->
+            State
+    end.
+
+%% Whether a follower that is behind must send a request before the member
+%% accepts a record.
+is_limited(#state{behind = Behind}) ->
+    lists:any(fun({_After, Left, _Timer}) -> Left =< 0 end, maps:values(Behind)).
+
+%% The member has sent `Size' bytes to the follower. `IsLast' is whether the
+%% answer had the last record.
+follower_answered(Follower, _After, _Size, true, State) ->
+    forget_follower(Follower, State);
+follower_answered(Follower, After, Size, false, State = #state{behind = Behind}) ->
+    {_, Left, _} = maps:get(Follower, Behind, {After, 0, undefined}),
+    Forgotten = forget_follower(Follower, State),
+    Timer = erlang:start_timer(?BEHIND_MS, self(), {behind, Follower}),
+    Entry = {After, min(0, Left) + Size div 2, Timer},
+    Forgotten#state{behind = (Forgotten#state.behind)#{Follower => Entry}}.
+
+forget_follower(Follower, State = #state{behind = Behind}) ->
+    case maps:take(Follower, Behind) of
+        {{_After, _Left, Timer}, Others} ->
+            _ = erlang:cancel_timer(Timer),
+            State#state{behind = Others};
         error ->
+            State
+    end.
+
+%% @private
+%% The follower has sent no request for 500 ms. A timer that ended before
+%% its cancellation is not the timer of the entry.
+follower_expired(Follower, Timer, State = #state{behind = Behind}) ->
+    case Behind of
+        #{Follower := {_After, _Left, Timer}} ->
+            redwall_storage:applied(release(forget_follower(Follower, State)));
+        _LaterRequest ->
             State
     end.
 
@@ -392,9 +471,14 @@ is_chain([], Version, Last) ->
 is_chain(_Records, _Version, _Last) ->
     false.
 
-joined(#{epoch := Epoch}, State) ->
+%% The data is now the data of the previous epoch up to the Recovery Version.
+%% The StorageServer keeps the previous epoch, because the recovery can stop
+%% before it writes the coordinated state. The next recovery then has the same
+%% previous epoch.
+joined(#{epoch := Epoch, previous := Previous}, State) ->
     Stopped = stop_callers(State),
     Joined = Stopped#state{
+        epoch = Previous,
         joined = Epoch, promised = Epoch, system = undefined, asked = undefined, caught_up = false
     },
     {reply, ok, redwall_storage:schedule_refresh(redwall_storage:applied(Joined))}.
@@ -405,10 +489,14 @@ handle_tail(Epoch, _After, _Wait, _From, State = #state{joined = Joined, promise
     {reply, {error, stopped}, State};
 handle_tail(_Epoch, After, _Wait, _From, State = #state{floor = Floor}) when After < Floor ->
     {reply, {removed, Floor}, State};
-handle_tail(_Epoch, After, Wait, _From, State = #state{version = Version}) when
+handle_tail(_Epoch, After, Wait, From, State = #state{version = Version}) when
     After < Version; not Wait
 ->
-    {reply, tail_answer(After, State), State};
+    {Follower, _Tag} = From,
+    {Answer, IsLast, Size} = tail_answer(After, State),
+    ok = gen_server:reply(From, Answer),
+    Answered = follower_answered(Follower, After, Size, IsLast, State),
+    {noreply, redwall_storage:applied(release(Answered))};
 handle_tail(_Epoch, After, true, From = {Caller, _Tag}, State = #state{tails = Tails}) ->
     {noreply, State#state{tails = Tails#{Caller => {From, After}}}}.
 
@@ -421,7 +509,8 @@ answer_tails(State = #state{version = Version, tails = Tails}) ->
     Waiting = maps:filter(
         fun
             (_Caller, {From, After}) when After < Version ->
-                gen_server:reply(From, tail_answer(After, State)),
+                {Answer, _IsLast, _Size} = tail_answer(After, State),
+                ok = gen_server:reply(From, Answer),
                 false;
             (_Caller, _Tail) ->
                 true
@@ -430,21 +519,23 @@ answer_tails(State = #state{version = Version, tails = Tails}) ->
     ),
     State#state{tails = Waiting}.
 
+%% The answer, whether it has the last record, and the size of its bodies.
 tail_answer(After, #state{log = Log, tail_bytes = Bytes, kcv = KCV}) ->
-    {Records, IsLast} = tail_records(Log, After, Bytes),
-    {ok, Records, IsLast, KCV}.
+    {Records, IsLast, Left} = tail_records(Log, After, Bytes),
+    {{ok, Records, IsLast, KCV}, IsLast, Bytes - Left}.
 
 %% The records above `After' until the size of their bodies reaches `Bytes',
-%% and whether the last record of the log is among them.
+%% whether the last record of the log is among them, and the rest of
+%% `Bytes'.
 tail_records(Log, After, Bytes) ->
     case ets:next_lookup(Log, After) of
         '$end_of_table' ->
-            {[], true};
+            {[], true, Bytes};
         {_LSN, _Row} when Bytes =< 0 ->
-            {[], false};
+            {[], false, Bytes};
         {LSN, [{LSN, Prev, Body, Size}]} ->
-            {Rest, IsLast} = tail_records(Log, LSN, Bytes - Size),
-            {[{LSN, Prev, Body} | Rest], IsLast}
+            {Rest, IsLast, Left} = tail_records(Log, LSN, Bytes - Size),
+            {[{LSN, Prev, Body} | Rest], IsLast, Left}
     end.
 
 %% The records with `After < LSN =< UpTo', in the order of the LSNs.
@@ -486,8 +577,10 @@ remove_all(Floor, State = #state{log = Log}) ->
 %% log".
 trim(State = #state{log_size = LogSize, log_bytes = LogBytes}) when LogSize =< LogBytes ->
     State;
-trim(State = #state{kcv = KCV, version = Version, pins = Pins}) ->
-    trim_up_to(redwall_storage:lowest_with_pins(min(KCV, Version), Pins), State).
+trim(State = #state{kcv = KCV, version = Version, pins = Pins, behind = Behind}) ->
+    Requested = [After || {After, _Left, _Timer} <- maps:values(Behind)],
+    Lowest = lists:min([KCV, Version | Requested]),
+    trim_up_to(redwall_storage:lowest_with_pins(Lowest, Pins), State).
 
 trim_up_to(Limit, State = #state{log = Log, log_size = LogSize, log_bytes = LogBytes}) when
     LogSize > LogBytes

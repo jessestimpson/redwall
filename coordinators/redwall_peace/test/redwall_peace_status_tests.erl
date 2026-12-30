@@ -49,7 +49,7 @@ one_node() ->
     ?assertMatch(#{healthy := false, epoch := undefined, generation := 0, controller := undefined, coordinators := #{up := 3}}, Formed),
     ?assertEqual([no_epoch, no_cluster_controller], maps:get(problems, Formed)),
     {ok, Worker} = redwall_worker:start(#{name => ?WORKER, coordinators => C, poll_ms => 20}),
-    {ok, Controller} = redwall_cluster_controller:start(#{coordinators => C, poll_ms => 20, retry_ms => 10, proxy => #{lock_timeout_ms => 200, versions_per_second => 0, rate_sample_ms => 3600000}}),
+    {ok, Controller} = redwall_cluster_controller:start(#{coordinators => C, poll_ms => 20, retry_ms => 10, proxy => #{lock_timeout_ms => 200, versions_per_second => 0}}),
     {ok, Storage} = redwall_storage:start(#{coordinators => C, worker => ?WORKER, poll_ms => 5}),
     try
         ok = await(fun() -> epoch(redwall_worker:db_info(?WORKER)) =:= 1 end, 300),
@@ -78,22 +78,6 @@ one_node() ->
         ),
         ?assertMatch(#{Node := #{coordinator := up, worker := true, member := true, storage := #{current := true, copying := false}}}, maps:get(nodes, Healthy)),
         ?assertEqual([Node], maps:keys(maps:get(nodes, Healthy))),
-        %% The lag of the StorageServer limits the commits. The sampler takes
-        %% no sample after the first one (`rate_sample_ms'). The test sends
-        %% the samples of the StorageServer to the process of the epoch:
-        %% 1,000 mutations in 100 ms, and a queue of 5,000.
-        Proxy = hd(maps:get(proxies, redwall_worker:db_info(?WORKER))),
-        Sets = fun(Count) -> #{mutations => lists:duplicate(Count, {set, b, 0})} end,
-        {ok, First} = redwall_epoch:commit(Proxy, Sets(1000)),
-        {ok, _} = redwall_epoch:commit(Proxy, Sets(5000)),
-        Now = erlang:monotonic_time(microsecond),
-        Sample = fun(Version, Time) -> gen_server:cast(Proxy, {sample, Storage, {ok, #{version => Version}}, Time}) end,
-        ok = Sample(First - 1, Now),
-        timer:sleep(100),
-        ok = Sample(First, Now + 100000),
-        ?assertMatch(#{healthy := false, problems := [{commit_rate_limited, Node}]}, redwall_status:status(Options)),
-        %% The limit ends 1 s after the last sample.
-        ok = await(fun() -> maps:get(healthy, redwall_status:status(Options)) end, 100),
         %% Without the option `storages', the StorageServers are the
         %% StorageServers of the coordinated state.
         ?assertMatch(#{healthy := true, storages := #{total := 1}, storage_engine := ets}, redwall_status:status(#{coordinators => C})),

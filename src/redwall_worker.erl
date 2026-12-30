@@ -135,9 +135,9 @@
 %% A `member' is a StorageServer. The worker does not start it.
 -type role() :: proxy | member.
 
-%% The ClusterController prefers a worker of the class `storage' for a member
-%% of an epoch, and a worker of the class `stateless' for the process of an
-%% epoch. The default is `unset'. FoundationDB has these and further process
+%% The ClusterController selects the worker for the process of an epoch in this
+%% order of the classes: `stateless', `unset', `storage'. The default is
+%% `unset'. FoundationDB has these and further process
 %% classes.
 -type class() :: storage | stateless | unset.
 
@@ -381,7 +381,7 @@ terminate(_Reason, #state{candidate = Candidate}) ->
 handle_call({start_role, Role, RoleOptions}, _From, State) ->
     Reply =
         try
-            start_role_on_this_node(Role, role_options(Role, RoleOptions, State#state.options), State#state.options)
+            start_role_on_this_node(Role, RoleOptions, State#state.options)
         catch
             Class:Reason ->
                 {error, {Class, Reason}}
@@ -425,11 +425,6 @@ handle_call(info, _From, State) ->
         candidate => State#state.candidate
     },
     {reply, Info, State}.
-
-%% The process of an epoch reads the list of the StorageServers from this
-%% worker. See `storages/1'.
-role_options(proxy, RoleOptions, #{name := Name}) ->
-    RoleOptions#{worker => Name}.
 
 start_role_on_this_node(Role, RoleOptions, #{roles := StartRole}) ->
     StartRole(Role, RoleOptions);

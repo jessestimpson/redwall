@@ -325,7 +325,6 @@ version and commits. The estimates do not contain these times.
 | The cluster has no epoch | The cleanup waits, as every other transaction |
 | A transaction of the cleanup has no result | The leader starts the cleanup again. A transaction that did commit has cleared its rows, so the next one reads other rows |
 | The recovery resets the database | Every session, owned key, ownership row and end record is lost |
-| A cleanup and a high commit rate | The limit of the commit rate also delays the transactions of the cleanup |
 
 ## Alternatives
 

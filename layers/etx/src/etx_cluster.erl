@@ -22,8 +22,8 @@
 %%   configuration, starts an election, and ends.</li>
 %% <li>The worker of this node (`redwall_worker'), with a candidate for
 %%   the ClusterController. The ClusterController starts the process of each
-%%   epoch on a worker, and selects the members of the epoch from the
-%%   StorageServers of the workers.</li>
+%%   epoch on a worker. The members of the epoch are the StorageServers of
+%%   the workers.</li>
 %% <li>The StorageServer of this node (`redwall_storage'). Each node has
 %%   every key in ETS tables in memory, so a read does not leave the
 %%   node. A StorageServer that starts without data reads the records of a
@@ -63,13 +63,9 @@
 %%   option, redwall decides: it resets the database, because its
 %%   StorageServers keep their data in memory. With `false', such a
 %%   cluster has no epoch, and a function of {@link etx} waits.</li>
-%% <li>`members': the number of members of an epoch. The default is 3. A
-%%   member is a StorageServer that stores each record before the commit is
-%%   acknowledged. An epoch has at most one member for each node that
-%%   runs. An epoch starts when 2 nodes run.</li>
-%% <li>`widen_ms': the time in milliseconds from the start of a node that
-%%   allows more members until the start of an epoch with a member on that
-%%   node. The default of redwall is 1,000. With `infinity', the cluster
+%% <li>`widen_ms': the time in milliseconds from the time at which the
+%%   StorageServer of a new node has caught up until the start of an epoch
+%%   with a member on that node. The default of redwall is 1,000. With `infinity', the cluster
 %%   does not start an epoch for that purpose.</li>
 %% <li>`automatic_idempotency': each transaction has an idempotency id of
 %%   redwall, so a transaction whose commit has no answer is not applied
@@ -116,7 +112,6 @@
     dir => file:name_all(),
     fresh => boolean(),
     reset_after_log_loss => boolean(),
-    members => pos_integer(),
     widen_ms => timeout(),
     automatic_idempotency => boolean(),
     storage => boolean()
@@ -176,7 +171,6 @@ options(Name, Options) ->
         min_workers => min_workers(Coordinators),
         dir => filename:join(filename:basedir(user_cache, "etx"), NodeDir),
         fresh => false,
-        members => 3,
         automatic_idempotency => true,
         storage => true
     },
@@ -283,7 +277,7 @@ former_children([Id | _Rest], Coordinators) ->
 %% The option `proxy' of the candidate has an option of the process of an
 %% epoch, for its recovery.
 worker_child(Name, Options = #{coordinators := Coordinators}) ->
-    Candidate = (maps:with([members, min_workers, widen_ms], Options))#{
+    Candidate = (maps:with([min_workers, widen_ms], Options))#{
         proxy => maps:with([reset_after_log_loss], Options)
     },
     WorkerOptions = #{

@@ -12,9 +12,9 @@ A StorageServer has one of two parts in an epoch:
 | Part | Source of the records | Effect on a commit |
 |---|---|---|
 | Member | The Proxy sends each record to every member | The Proxy acknowledges the commit when every member has the record |
-| Follower | The follower reads the records from one member | None |
+| Follower | The follower reads the records from one member | None after it has caught up. Before that, its member limits the commits |
 
-The recovery selects the members of an epoch, up to `members` (default 3). See
+Every StorageServer that can join an epoch at its start is a member. See
 [The recovery](recovery.md). The coordinated state has the processes of the
 members, and every StorageServer reads the members from there. No part of
 redwall looks up a member by a name.
@@ -37,7 +37,7 @@ version.
 
 **Join.** The Sequencer adds the StorageServer to a new epoch. The
 StorageServer then has exactly the records up to the Recovery Version. See
-steps 5 and 6 in [The recovery](recovery.md).
+steps 4 and 5 in [The recovery](recovery.md).
 
 These rules are the actions `Persist`, `LockMember` and `Join` of the model.
 
@@ -45,22 +45,56 @@ These rules are the actions `Persist`, `LockMember` and `Join` of the model.
 current epoch. The member answers when it has a new record. It ends the answer
 when the size of the bodies reaches 500,000 bytes (`tail_bytes`), because it
 stores no record while it builds an answer. The follower uses the next member
-after an error, and at every tenth interval of `poll_ms`. An error of the
-request or the end of a member also makes the follower read the coordinated
-state again.
+after an error, and at a tenth interval of `poll_ms` without an answer since
+the tenth interval before. An error of the request or the end of a member also
+makes the follower read the coordinated state again.
 
 **The log.** Every StorageServer keeps the last records that it has applied.
 The log has two uses. A follower reads it, and a recovery reads it for a
 StorageServer that is behind the Recovery Version. When the bodies of the log
 have more than 67,108,864 bytes (`log_bytes`), the StorageServer removes the
-oldest records. It keeps each record above its Known Committed Version, and
-each record that a copy in progress needs.
+oldest records. It keeps each record above its Known Committed Version, each
+record that a copy in progress needs, and each record that a follower that is
+behind needs.
 
-**A new member.** The ClusterController ends the epoch and starts a new one
-with more members when the cluster has a StorageServer that can be a member.
-It waits until the StorageServer has caught up with the epoch as a follower.
-See "Widening" in
+**A new member.** The ClusterController starts a new epoch when a follower has
+caught up with the epoch. See "Widening" in
 [redwall_cluster_controller](../src/redwall_cluster_controller.erl).
+
+## Followers that are behind
+
+A follower is behind when an answer of its member does not have the last record
+of the log. Without a limit, a cluster under load can store records faster
+than a new StorageServer reads them. The new StorageServer then never becomes
+a member. The member therefore limits the records that it accepts:
+
+1. After an answer with `N` bytes, the member accepts records with `N / 2`
+   bytes. The next record waits for the next request of the follower.
+2. If the last accepted record exceeds the limit, the member subtracts the
+   excess from the next limit.
+3. The member keeps the records above the version of the last request in its
+   log.
+4. The limit ends when an answer has the last record, or 500 ms after the last
+   request.
+
+The follower receives two times as many bytes as the member accepts, at every
+load and at every speed of the follower. A commit waits for every member, so
+the limit of one member is the limit of the cluster. This part is not in the
+paper.
+
+**Measurement.** On 2026-12-29, a fourth StorageServer without data started
+during a load on 3 members with 1,000,000 keys, on one computer. Without the
+rule, the StorageServer copied the data 4 times and did not join in 60 s. With
+the rule, it joined after one copy, and no commit failed:
+
+| Clients | Keys in a transaction | Speed of the new StorageServer | Commits per second before the start | Commits per second until the join | Time until the join |
+|---|---|---|---|---|---|
+| 256 | 10 | Normal | 24,114 | 14,351 | 8.3 s |
+| 256 | 10 | 3 times slower | 23,881 | 8,113 | 13.9 s |
+| 256 | 1 | Normal | 98,670 | 80,680 | 2.5 s |
+| 1,024 | 10 | Normal | 23,762 | 13,729 | 23.9 s |
+
+The longest time without a commit was 65 ms.
 
 ## Data
 
@@ -107,7 +141,7 @@ same way (`fetchKeys` of `fdbserver/storageserver.actor.cpp`).
    The member answers with the version of the copy: the lower one of its
    version and its Known Committed Version, so no recovery discards a write of
    the copy.
-3. The follower reads the keys of the member in pages of 1,000 keys at that
+3. The follower reads the keys of the member in pages of 1 MB at that
    version. The member keeps its oldest version at or below the version of the
    copy, and the records above the version of the copy, until the copy ends.
 4. The follower has the version of the copy as its version and as its oldest

@@ -277,9 +277,8 @@
 %% <li>1025, `transaction_cancelled'.</li>
 %% <li>1032, `too_many_watches', and 1101, `operation_cancelled', for a
 %%   cancelled future.</li>
-%% <li>1037, `process_behind': the Proxy does not answer, no
-%%   StorageServer is alive, or the Proxy rejected the commit because a
-%%   StorageServer is behind and too many transactions wait. The
+%% <li>1037, `process_behind': the Proxy does not answer, or no
+%%   StorageServer is alive. The
 %%   transaction is not committed. FoundationDB has this code for a StorageServer that is
 %%   behind. The client of FoundationDB waits for a new Proxy instead of
 %%   raising an error.</li>

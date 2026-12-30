@@ -55,24 +55,21 @@
 %% == Recruitment ==
 %%
 %% The leader recruits when it has no epoch and at least `min_workers'
-%% workers (default 1) with a StorageServer. An epoch has at most `members'
-%% members (default 3). Each member is the StorageServer of one worker, and
-%% receives every record ({@link redwall_storage_log}). An epoch has fewer
-%% members if fewer workers have a StorageServer. A cluster of several nodes
+%% workers (default 1) with a StorageServer. The StorageServer of every worker
+%% that can join the epoch is a member, and receives every record
+%% ({@link redwall_storage_log}). A cluster of several nodes
 %% sets `min_workers' to 2 or more, so that the first epoch does not have the
 %% first StorageServer as its only member.
 %%
 %% <ol>
-%% <li>The leader orders the workers by their nodes, and starts at a
-%%   different worker in each attempt. For the members, the workers of the
-%%   class `storage' come first and the workers of the class `stateless'
-%%   last. For the process of the epoch, the workers of the class `stateless'
-%%   come first and the workers of the class `storage' last. The first worker
-%%   of this order receives the process.</li>
-%% <li>The leader starts the process of the epoch, with the StorageServers in
-%%   the order of the members as its candidates. The process performs the
-%%   recovery, and selects the members ({@link redwall_recovery}). It prefers
-%%   the members of the previous epoch.</li>
+%% <li>The leader selects the worker for the process of the epoch. The workers
+%%   of the class `stateless' come first and the workers of the class
+%%   `storage' last. The leader orders the workers of one class by their
+%%   nodes, and starts at a different worker in each attempt.</li>
+%% <li>The leader starts the process of the epoch, with the StorageServer of
+%%   each worker as a candidate for a member. The process performs the
+%%   recovery, and adds each candidate that can join
+%%   ({@link redwall_recovery}).</li>
 %% <li>The leader sends the information about the database to every
 %%   worker (see {@link redwall_worker}).</li>
 %% </ol>
@@ -93,21 +90,20 @@
 %% The copies of an epoch are the number of its members. Every member has
 %% every record, so an epoch keeps its data after the loss of all members
 %% except one. The members of an epoch do not change, so a StorageServer that
-%% registers after the recruitment is a follower.
+%% registers after the recruitment is a follower. A follower is a
+%% StorageServer that waits for the next epoch.
 %%
-%% The leader widens an epoch: it recruits a new epoch when the epoch has
-%% fewer copies than `members' and a follower has caught up. A follower that
-%% has caught up joins an epoch without a copy of the data, so the recovery is
-%% short.
+%% The leader widens an epoch: it recruits a new epoch when a follower has
+%% caught up. A follower that has caught up joins an epoch without a copy of
+%% the data, so the recovery is short.
 %%
 %% <ol>
 %% <li>After the end of a recovery and after each registration, the leader
-%%   compares the copies of the epoch with the copies that the members and
-%%   the followers that have caught up allow. If they allow more copies, the
-%%   leader starts a timer of `widen_ms' (default 1000 ms). Several followers
-%%   that catch up in that time cause one recovery.</li>
-%% <li>At the end of the timer, the leader compares again. If the followers
-%%   still allow more copies, the leader sends the event `widening' to its
+%%   examines whether a follower has caught up. In this case, the leader
+%%   starts a timer of `widen_ms' (default 1000 ms). Several followers that
+%%   catch up in that time cause one recovery.</li>
+%% <li>At the end of the timer, the leader examines the followers again. If a
+%%   follower has caught up, the leader sends the event `widening' to its
 %%   `notify' function, abandons the epoch and recruits again.</li>
 %% </ol>
 %%
@@ -237,8 +233,6 @@
 %% receives the events of the process. A test uses it.
 -type options() :: #{
     coordinators := redwall_cstate:servers(),
-    %% The highest number of members of an epoch. The default is 3.
-    members => pos_integer(),
     min_workers => pos_integer(),
     %% The time in milliseconds from the registration of a follower that
     %% allows more copies until the recruitment of a new epoch. The default
@@ -304,9 +298,6 @@
 %% The time after which the leader stops the process of a transaction for
 %% the sessions.
 -define(SESSION_JOB_MS, 5000).
-
-%% The default of the option `members'.
--define(MEMBERS, 3).
 
 %% The default of the option `widen_ms'.
 -define(WIDEN_MS, 1000).
@@ -907,9 +898,9 @@ epoch_copies(#state{generation = #generation{recovered = true, members = Members
 epoch_copies(_NoEpoch) ->
     undefined.
 
-%% The highest number of members of an epoch that the leader recruits now.
-allowed_copies(State = #state{options = Options}) ->
-    min(maps:get(members, Options, ?MEMBERS), length(possible_members(State))).
+%% The number of members that an epoch can have now.
+allowed_copies(State) ->
+    length(possible_members(State)).
 
 %% The members of the epoch, and the followers that have caught up in this
 %% epoch. Without an epoch, the StorageServer of each worker.
@@ -964,24 +955,20 @@ enough_workers(#state{workers = Workers, options = Options}) ->
     length(storages_of_workers(Workers)) >= maps:get(min_workers, Options, 1).
 
 %% The candidates for the members, and the worker of the process of the
-%% epoch. The workers are in the order of their nodes, and the attempt selects
-%% the first worker. A StorageServer that has caught up in an epoch precedes
-%% the others, because the recovery adds it without missing records.
+%% epoch. The attempt selects the first worker of a class.
 plan(Workers, Attempt) ->
     Sorted = lists:sort([
         {Node, Class, Worker}
      || {Worker, #worker{node = Node, class = Class}} <- maps:to_list(Workers)
     ]),
-    ForMembers = order_by_rank(Sorted, #{storage => 0, unset => 1, stateless => 2}, Attempt),
     [ForProxy | _] = order_by_rank(Sorted, #{stateless => 0, unset => 1, storage => 2}, Attempt),
-    Storages = [
-        {Storage, CaughtUp}
-     || Worker <- ForMembers,
-        #worker{storage = Storage, caught_up = CaughtUp} <- [maps:get(Worker, Workers)],
+    Candidates = [
+        Storage
+     || {_Node, _Class, Worker} <- Sorted,
+        #worker{storage = Storage} <- [maps:get(Worker, Workers)],
         is_pid(Storage)
     ],
-    {Ready, Others} = lists:partition(fun({_Pid, CaughtUp}) -> CaughtUp =/= undefined end, Storages),
-    #{candidates => [Storage || {Storage, _} <- Ready ++ Others], proxy => ForProxy}.
+    #{candidates => Candidates, proxy => ForProxy}.
 
 %% The workers of the rank 0, then of the rank 1, then of the rank 2.
 order_by_rank(Sorted, Ranks, Attempt) ->
@@ -1008,7 +995,6 @@ recruit(Controller, Attempt, Plan, Options = #{coordinators := Coordinators}) ->
     #{candidates := Candidates, proxy := ProxyWorker} = Plan,
     ProxyOptions = (maps:get(proxy, Options, #{}))#{
         coordinators => Coordinators,
-        members => maps:get(members, Options, ?MEMBERS),
         candidates => Candidates
     },
     Started = redwall_worker:start_role(ProxyWorker, proxy, ProxyOptions),
