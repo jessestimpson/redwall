@@ -58,7 +58,7 @@ VERIFIED.md first.
 | Transactions: read versions, commits, conflict checks | Done |
 | Recovery after the failure of a role | Done |
 | Election of a ClusterController, and recruitment of the roles on the nodes | Done |
-| Replication of the data on several nodes | Done, in memory. Each StorageServer has every key, and up to 3 StorageServers have a record before its commit is acknowledged |
+| Replication of the data on several nodes | Done, in memory. Each StorageServer has every key, and every member of the epoch has a record before its commit is acknowledged |
 | Selection of a storage engine for a cluster | Done: the interface of an engine, and the setting `storage_engine`. Redwall has one engine, `ets`, with the data in memory |
 | Data on disk | Not done. No storage engine writes to disk, and the log of a StorageServer does not. Only the Coordinators write to disk |
 | Shards of the key space | Not done |
@@ -120,7 +120,7 @@ redwall:transactional(Db, fun(Tx) ->
 end).
 ```
 
-The `transactional/2` implements the retries necessary in an Optimistic Concurrency Control
+The `transactional/2` function implements the retries necessary in an Optimistic Concurrency Control
 system. [docs/cluster.md](docs/cluster.md) has every option of the start, and
 [docs/client.md](docs/client.md) has the functions of the client.
 
