@@ -111,8 +111,8 @@ An error is `error({redwall_error, Code})` with the error code of FoundationDB
 
 `on_error/2` follows `Transaction::onError` of
 `fdbclient/NativeAPI.actor.cpp`. After 1020, 1021 and 1037 it waits for a
-random part of a backoff that starts at 10 ms, doubles with each error and is
-at most 1 s. After 1007 and 1009 it waits for 10 ms. `transactional/2` then
+random part of a backoff that starts at 1 ms, doubles with each error and is
+at most 100 ms. After 1007 and 1009 it waits for 10 ms. `transactional/2` then
 runs the function again. The options `retry_delay_ms` and `max_retry_delay_ms`
 of `redwall:open/1` set the first backoff and the highest backoff.
 FoundationDB has the transaction option `max_retry_delay` for the highest
@@ -127,8 +127,10 @@ profile of its own.
 
 | Profile | For | `retry_delay_ms` | `max_retry_delay_ms` | `direct` |
 |---|---|---|---|---|
-| `default` | The values of FoundationDB | 10 | 1,000 | `true` |
-| `ets` | A StorageServer with the storage engine `ets`, which has the data in ETS tables in memory | 1 | 100 | `true` |
+| `default` | A StorageServer with the storage engine `ets`, which has the data in ETS tables in memory | 1 | 100 | `true` |
+
+The values of FoundationDB are 10 ms for the first backoff and 1,000 ms for the
+highest backoff.
 
 ## Keys
 

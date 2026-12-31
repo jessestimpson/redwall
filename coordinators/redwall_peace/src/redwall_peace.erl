@@ -50,12 +50,22 @@
 %% <li>`wal': further arguments of `peace_storage_wal', for example
 %%   `checkpoint_chunk_bytes'.</li>
 %% <li>Another option of `peace:start_server/1', for example
-%%   `election_timeout_ms'.</li>
+%%   `election_timeout_ms'. The default of `election_timeout_ms' is 300
+%%   in this module, and 1,000 in peace. An election starts between one
+%%   and two times this time after the last message of the leader. The
+%%   leader sends a message every fifth part of the time.</li>
 %% </ul>
 %%
 %% The options `storage' and `machine' are not allowed. `config/1' returns
 %% `{error, {missing_option, dir}}' without `dir', and `{error,
 %% {option_not_allowed, Key}}' for the two options.
+%%
+%% == Order of the coordinators ==
+%%
+%% `read/2' and `propose/3' send a request first to the coordinator of this
+%% node, then to the coordinators of connected nodes, and then to the other
+%% coordinators. A connection to a frozen node blocks for `net_setuptime'
+%% (7 s), and a coordinator that is not connected is therefore the last one.
 %%
 %% == Start of a cluster ==
 %%
@@ -214,6 +224,11 @@
 
 -export_type([options/0, arg/0]).
 
+%% A recovery and an election of a ClusterController wait for a leader of the
+%% coordinators. A commit does not use the coordinators, so an election
+%% without a failure delays no commit.
+-define(ELECTION_TIMEOUT_MS, 300).
+
 %% The argument of the backend. See "Servers".
 -type arg() :: [peace:server_id()] | {persistent_term, term()}.
 
@@ -263,7 +278,8 @@ config_of_server(_Options) ->
 
 config_with_dir(Dir, Options) ->
     Wal = maps:get(wal, Options, #{}),
-    Server = maps:without([dir, wal], Options),
+    Defaults = #{election_timeout_ms => ?ELECTION_TIMEOUT_MS},
+    Server = maps:merge(Defaults, maps:without([dir, wal], Options)),
     Server#{
         machine => machine(),
         storage => {peace_storage_wal, Wal#{dir => Dir}}
@@ -517,7 +533,7 @@ put_if_changed(Key, Term) ->
 %% @doc Reads the coordinated state with a consistent query of peace.
 -spec read(arg(), timeout()) -> {ok, redwall_cstate:state()} | {error, term()}.
 read(Arg, Timeout) ->
-    case peace:consistent_query(coordinator_list(Arg), fun(State) -> State end, Timeout) of
+    case peace:consistent_query(reachable_first(coordinator_list(Arg)), fun(State) -> State end, Timeout) of
         {ok, State = #{coordinators := Coordinators}, _Leader} ->
             ok = learn({backend, ?MODULE, Arg}, Coordinators),
             {ok, State};
@@ -530,7 +546,7 @@ read(Arg, Timeout) ->
 %% @doc Applies `Value' with a proposal to the peace cluster.
 -spec propose(arg(), redwall_cstate:value(), timeout()) -> redwall_cstate:reply() | {error, term()}.
 propose(Arg, Value, Timeout) ->
-    case peace:propose(coordinator_list(Arg), Value, Timeout) of
+    case peace:propose(reachable_first(coordinator_list(Arg)), Value, Timeout) of
         {ok, Reply, _Leader} ->
             Reply;
         {timeout, Server} ->
@@ -538,6 +554,22 @@ propose(Arg, Value, Timeout) ->
         {error, Reason} ->
             {error, Reason}
     end.
+
+%% The servers of this node, then the servers of the connected nodes, then
+%% the other servers. Each group keeps the order of the list.
+%%
+%% peace sends a request to the servers in the order of the list. Before a
+%% request to a node without a connection, peace connects to the node. The
+%% attempt can last for `net_setuptime' (7 s), and the time limit of the
+%% request does not apply to it. A node that is frozen, or that a network
+%% drops the packets of, causes this wait.
+reachable_first(Coordinators) ->
+    Connected = nodes(),
+    {Local, Remote} = lists:partition(fun({_Name, Node}) -> Node =:= node() end, Coordinators),
+    {Near, Far} = lists:partition(
+        fun({_Name, Node}) -> lists:member(Node, Connected) end, Remote
+    ),
+    Local ++ Near ++ Far.
 
 %% @private
 %% Writes the list of the configuration to the `persistent_term' of the

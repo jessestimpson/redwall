@@ -116,32 +116,32 @@ node_stays_down_test_() ->
 %% 2026-12-26 the harness stopped the victim for the rest of the run, the
 %% coordinators could not form their cluster, and such a run violated
 %% `final'. A change of the processes of a cluster changes the seeds that
-%% reach this state. The seeds are from a search on 2026-12-29.
+%% reach this state. The seeds are from a search on 2026-12-31.
 not_formed_test_() ->
     {timeout, ?TIMEOUT, fun() ->
-        Stats = sweep("not formed", [1, 48], #{restart_at_end => false}),
+        Stats = sweep("not formed", [1, 35], #{restart_at_end => false}),
         ?assertEqual(2, maps:get(not_formed, Stats, 0), Stats)
     end}.
 
 %% Runs in which the current epoch has its only member on the victim after the
 %% last operation. The victim then runs at the end of the run. Before
-%% 2026-12-30 the harness stopped the victim for the rest of the run, and each
-%% of these seeds violated `final'. The nightly sweep of 2026-12-30 found the
-%% seeds. A change of the processes of a cluster changes the seeds that reach
+%% 2026-12-30 the harness stopped the victim for the rest of the run, and such
+%% a run violated `final'. The nightly sweep of 2026-12-30 found the defect. The
+%% seeds are from a search of the seeds 1 to 2,000 on 2026-12-31. A change of the processes of a cluster changes the seeds that reach
 %% this state.
 only_member_test_() ->
     {timeout, ?TIMEOUT, fun() ->
-        Stats = sweep("only member", [525287, 550205, 550251, 575191, 575623], #{restart_at_end => false}),
+        Stats = sweep("only member", [323, 387, 445, 467, 1217], #{restart_at_end => false}),
         ?assertEqual(5, maps:get(only_member, Stats, 0), Stats)
     end}.
 
 %% Runs in which the lease of a node with registered processes ends. With
-%% the kill in `redwall_registry_lease' turned off by hand on 2026-12-29,
+%% the kill in `redwall_registry_lease' turned off by hand on 2026-12-31,
 %% each of these seeds violated `unique' or `final', and no other seed from 1
 %% to 600 did. A change of the processes of a cluster changes these seeds.
 lease_ends_test_() ->
     {timeout, ?TIMEOUT, fun() ->
-        sweep("lease ends", [55, 83, 86, 122, 124, 142, 206, 243, 258, 325, 350, 353, 390, 397, 419, 448, 452, 461, 473, 491, 530, 538, 548, 583, 592, 595], #{})
+        sweep("lease ends", [51, 70, 75, 121, 128, 133, 144, 155, 156, 166, 207, 219, 252, 255, 268, 405, 421, 422, 430, 444, 445, 454, 487, 501, 546, 565], #{})
     end}.
 
 %% Runs with faults and kills of `redwall_registry_monitor' and

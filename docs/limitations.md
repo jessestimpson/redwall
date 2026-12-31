@@ -100,8 +100,14 @@ and the leader recruits again. In 50 simulation runs without faults, 2 of
 270 recoveries failed in this way.
 
 **Time of a recovery.** The recovery waits up to `lock_timeout_ms` (default
-1,000 ms) for a member of the previous epoch that does not answer, and for a
+250 ms) for a member of the previous epoch that does not answer, and for a
 candidate that does not answer the join.
+
+**Frozen node with the ClusterController.** A candidate detects the failure of
+the ClusterController only from the end of its connection. If the node of the
+ClusterController is frozen, loses its power or loses its network, commits
+stop for up to 1.25 times the kernel parameter `net_ticktime`, which is 75 s
+with the default of Erlang/OTP. See "Time limits" in [cluster.md](cluster.md).
 
 **A recovery for each StorageServer.** The start and the stop of each
 StorageServer cause a recovery, and commits wait during a recovery. A cluster
@@ -137,7 +143,7 @@ number of records that wait for an earlier record has no limit.
 **Follower that is behind.** A follower that needs a record below the start of
 the log of a member removes its data and copies the data of the member. It
 answers no read during the copy. A follower that stops while it is behind
-delays the commits by at most 500 ms.
+delays the commits by at most 250 ms.
 
 **Memory of a StorageServer.** A StorageServer removes the versions below
 the MVCC window only when it receives a record. After the last commit,

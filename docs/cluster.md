@@ -83,7 +83,7 @@ epoch.
 The leader monitors the process of the epoch and the members. When
 one of them stops, or the connection to its node ends, or the
 recovery fails, the leader recruits again after `retry_ms` (default
-500 ms). The leader also recruits again when the recovery count of the
+35 ms). The leader also recruits again when the recovery count of the
 coordinated state is above its epoch, because another Sequencer has then
 started a recovery.
 
@@ -92,6 +92,66 @@ with the epoch, the Sequencer and the Proxy. A worker that missed a
 message receives them within `poll_ms`. A worker, a candidate and the
 leader read the coordinated state in a separate process, so each of them
 answers its requests while a read waits.
+
+### Time limits
+
+These options and constants set the time without commits after a failure. The
+defaults are chosen for StorageServers that keep the data in memory: the answer
+of a member does not wait for a disk.
+
+| Option | Default | Where | Effect |
+|---|---|---|---|
+| `retry_ms` | 35 ms | `candidate` | The time between a failure and the next recruitment |
+| `recovery_timeout_ms` | 5,000 ms | `candidate` | The time limit of a recovery |
+| `push_timeout_ms` | 500 ms | `proxy` in `candidate` | A member that runs and does not answer ends the epoch after this time |
+| `lock_timeout_ms` | 250 ms | `proxy` in `candidate` | A recovery waits this time for a member that does not answer |
+| `cstate_timeout_ms` | 1,000 ms | `candidate`, and `proxy` in `candidate` | The time limit of an operation on the coordinated state |
+| Start of a role | 500 ms | No option | The leader selects another worker when a worker does not answer in this time |
+| `election_timeout_ms` | 300 ms | `coordinator` of `redwall_peace` | The coordinators elect a new leader between one and two times this time after the last message of the leader |
+
+A value of `push_timeout_ms` below 250 ms is not useful. A member can delay a
+record for 250 ms for a follower that is behind (see "Followers that are
+behind" in [storage-server.md](storage-server.md)).
+
+A member that does not answer for longer than `lock_timeout_ms` during a
+recovery is not a member of the next epoch. It copies the missing records and
+becomes a member again with a later epoch. Increase `push_timeout_ms` and
+`lock_timeout_ms` if the round trip between the nodes, or a pause of a node, is
+near the defaults.
+
+**Measurement.** The table has the longest time between two acknowledged
+commits after the failure of one node of three. It was measured on 2026-12-31
+on three Erlang nodes of one computer. Each node had a coordinator, a worker,
+a candidate and a StorageServer, and each node that stayed had 4 clients. The
+kernel parameter `net_ticktime` was 8 s. The values are the lowest and the
+highest of 3 to 5 runs. The earlier defaults were `retry_ms` 500,
+`push_timeout_ms` 1,000, `lock_timeout_ms` 1,000, `election_timeout_ms` 1,000
+and 5,000 ms for the start of a role. The earlier version also sent a request
+to the coordinators in the order of the list, so a frozen node at the head of
+the list delayed each request by 7 s.
+
+| Failure of the node | Earlier defaults (ms) | Defaults (ms) |
+|---|---|---|
+| Stopped with `SIGKILL`, a member only | 514 to 653 | 42 to 51 |
+| Stopped with `SIGKILL`, with the ClusterController and the process of the epoch | 7 to 9 | 8 to 21 |
+| Stopped with `SIGKILL`, with the leader of the coordinators | 1,545 to 2,067 | 582 to 622 |
+| Frozen with `SIGSTOP`, a member only | 2,552 to 2,738 | 816 to 840 |
+| Frozen with `SIGSTOP`, with the leader of the coordinators | No commit in 12,000 | 1,348 to 1,367 |
+| Frozen with `SIGSTOP`, with the ClusterController and the process of the epoch | 10,214 to 10,560 | 9,377 to 9,392 |
+
+**`net_ticktime`.** The other nodes detect the failure of the node of the
+ClusterController only when the connection to that node ends. The end of an
+operating system process closes its connections at once. A frozen node, a loss
+of power and a network that drops packets do not close them. Erlang then ends
+the connection after between 0.75 and 1.25 times the kernel parameter
+`net_ticktime`. The default of Erlang/OTP is 60 s, so commits can stop for up
+to 75 s. redwall does not change this parameter, because it applies to every
+connection of the node. Set it in `sys.config` of every node, with the same
+value:
+
+```erlang
+[{kernel, [{net_ticktime, 8}]}].
+```
 
 ## Start
 
@@ -655,7 +715,7 @@ took about 3 s.
   for its poll interval, which is 1,000 ms for the worker and 500 ms for
   the StorageServer.
 - A peace cluster has no leader until the election timer of a server
-  expires, after between `election_timeout_ms` (default 1,000 ms) and
+  expires, after between `election_timeout_ms` (default 300 ms) and
   twice that time. `peace:trigger_election/1` starts an election at
   once. `redwall_peace:form/1` calls it after
   `peace:form_cluster/3` on the coordinator of the node, or else on the
@@ -664,7 +724,7 @@ took about 3 s.
   does not call it when a leader is known. On 2026-12-19, on three
   Erlang nodes of one computer, `form/1` took 1,075 ms to 1,481 ms in 3
   runs without the call, and 2 ms with it, after a `peace:form_cluster/3`
-  of 3 ms.
+  of 3 ms. `election_timeout_ms` was 1,000 ms in these runs.
 - The same early reads shorten the time after a recovery in which a
   read of a client waits: a StorageServer follows the epoch after a
   recovery within some 10 ms. Before, it followed at its poll interval.
@@ -684,8 +744,7 @@ tables of the StorageServer of the node in the process of the caller.
 `redwall:open/0` opens the only cluster of the node. With several clusters it
 raises `{several_clusters, Names}`. `redwall:open/1` takes the same options as
 before, and each option replaces a default. For example,
-`redwall:open(#{cluster => main, profile => ets})` uses the profile for the
-ETS StorageServer.
+`redwall:open(#{cluster => main, direct => false})` reads every key by message.
 
 ## Sessions
 

@@ -796,10 +796,29 @@ changes(Pid, Was0 = #{joined := J0, version := V0}, View = #{joined := J1, epoch
         case J1 =/= J0 andalso J1 > E1 of
             %% A join gives the StorageServer the previous epoch. The check of
             %% the last action compares it with the model.
-            true -> {Was0#{epoch := K1}, maps:get(J1, JoinedAt), join(Pid, J1, S0)};
+            true -> {Was0#{epoch := K1}, maps:get(J1, JoinedAt), join(Pid, J1, tail_before_join(Pid, Was0, View, S0))};
             false -> {Was0, V0, S0}
         end,
     locked(Pid, Was, View, records(Pid, Was, View, V, S1)).
+
+%% A follower can handle the answer of a member and a join in one step of the
+%% scheduler. A join does not change the Known Committed Version, so a higher
+%% Known Committed Version shows the answer. The records of the answer give
+%% `Tail' actions up to the Recovery Version, before the `Join' action. If the
+%% follower had a version at or above the Recovery Version before the step, the
+%% function adds no action, and TLC rejects the trace.
+tail_before_join(
+    Pid,
+    #{epoch := K, joined := J0, version := V0, kcv := KCV0},
+    #{epoch := K, joined := J1, kcv := KCV1},
+    S = #{joined_at := JoinedAt}
+) when J0 =/= K, KCV1 > KCV0 ->
+    case JoinedAt of
+        #{J1 := RV} when RV > V0 -> tails(Pid, K, {V0, KCV0}, {RV, KCV1}, S);
+        _ -> S
+    end;
+tail_before_join(_Pid, _Was, _View, S) ->
+    S.
 
 %% The change of the known epoch and of the version, from the version `V'.
 records(Pid, #{epoch := K, kcv := KCV0}, #{epoch := K, joined := J, version := V1, kcv := KCV1}, V, S) ->

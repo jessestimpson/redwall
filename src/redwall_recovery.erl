@@ -119,7 +119,7 @@
     coordinators := redwall_cstate:servers(),
     candidates := [pid()],
     %% The time limit for the answers to the locks, and for the answers to the
-    %% joins that the recovery sends at the same time. The default is 1,000.
+    %% joins that the recovery sends at the same time. The default is 250.
     lock_timeout_ms => non_neg_integer(),
     reset_after_log_loss => boolean(),
     %% `false' plants a defect for the simulation: a StorageServer below the
@@ -131,6 +131,8 @@
     epoch_gap => pos_integer(),
     max_read_life => pos_integer(),
     mvcc_window => pos_integer() | infinity,
+    %% The time limit of each operation on the coordinated state. The default
+    %% is 1,000.
     cstate_timeout_ms => timeout()
 }.
 
@@ -158,8 +160,8 @@
     reset := boolean()
 }.
 
--define(LOCK_TIMEOUT_MS, 1000).
--define(CSTATE_TIMEOUT_MS, 5000).
+-define(LOCK_TIMEOUT_MS, 250).
+-define(CSTATE_TIMEOUT_MS, 1000).
 
 %% @doc Performs a recovery. The result gives the epoch and the log system
 %% of the caller. The caller assigns the LSNs above `recovery_version'.

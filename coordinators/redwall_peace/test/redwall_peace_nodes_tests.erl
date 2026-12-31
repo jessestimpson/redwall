@@ -56,6 +56,40 @@ second_stop_before_recovery() ->
         _ = net_kernel:stop()
     end.
 
+%% A coordinator on a frozen node, at the head of the list, does not delay an
+%% operation on the coordinated state. A connection to a frozen node blocks
+%% for `net_setuptime' (7 s), so an operation that starts with the head of the
+%% list takes more than 7 s.
+frozen_coordinator_test_() ->
+    {timeout, 60, fun frozen_coordinator/0}.
+
+frozen_coordinator() ->
+    ok = distribute(),
+    Tag = os:getpid() ++ "_" ++ integer_to_list(erlang:unique_integer([positive])),
+    Dir = filename:join([filename:basedir(user_cache, "redwall_test"), "peace_nodes", Tag]),
+    Id = {redwall_frozen_coordinator, node()},
+    {ok, Coordinator} = redwall_peace:start_link(#{id => Id, dir => Dir}),
+    {ok, Peer, Node} = peer:start(#{name => peer:random_name(), connection => standard_io}),
+    OsPid = peer:call(Peer, os, getpid, []),
+    try
+        ok = redwall_peace:form([Id]),
+        _ = os:cmd("kill -STOP " ++ OsPid),
+        _ = erlang:disconnect_node(Node),
+        Servers = redwall_peace:coordinators([{redwall_frozen_coordinator, Node}, Id]),
+        {ReadUs, Read} = timer:tc(fun() -> redwall_cstate:read(Servers, 1000) end),
+        ?assertMatch({ok, _}, Read),
+        {ElectUs, Elected} = timer:tc(fun() -> redwall_cstate:elect(Servers, 0, self(), 1000) end),
+        ?assertEqual({ok, 1}, Elected),
+        ?assert(ReadUs + ElectUs < 2000000)
+    after
+        _ = os:cmd("kill -KILL " ++ OsPid),
+        catch peer:stop(Peer),
+        unlink(Coordinator),
+        exit(Coordinator, kill),
+        _ = file:del_dir_r(Dir),
+        _ = net_kernel:stop()
+    end.
+
 %% Every node runs, and each node has a member.
 is_complete(Peer) ->
     case status(Peer) of

@@ -220,14 +220,14 @@ Trace validation checks that a run of the code is a behaviour of
 4. `check_trace.sh <dir>` runs TLC. If TLC cannot take every action, the
    script prints the first action that the model did not permit.
 
-`make trace` validates 220 runs. Results of 2026-12-29:
+`make trace` validates 220 runs. Results of 2026-12-31:
 
 | Runs | Seeds | Actions of the model | Confirmations | StorageServers | `Persist` | `Follow` | `Tail` | `Copy` |
 |---|---|---|---|---|---|---|---|---|
-| No faults | 40 | 33,431 | 2,855 | 160 | 7,788 | 45 | 1,109 | 2 |
-| Faults | 100 | 36,495 | 2,781 | 554 | 6,478 | 735 | 1,929 | 46 |
-| ClusterControllers and faults | 40 | 14,342 | 1,061 | 224 | 2,340 | 353 | 406 | 33 |
-| A peace cluster and faults | 40 | 14,590 | 1,185 | 204 | 2,471 | 259 | 635 | 27 |
+| No faults | 40 | 34,188 | 2,819 | 160 | 8,251 | 45 | 868 | 0 |
+| Faults | 100 | 36,550 | 2,838 | 552 | 6,150 | 768 | 1,858 | 49 |
+| ClusterControllers and faults | 40 | 14,501 | 1,090 | 203 | 2,455 | 259 | 335 | 23 |
+| A peace cluster and faults | 40 | 13,104 | 1,066 | 219 | 2,183 | 244 | 787 | 39 |
 
 A run has 3 to 5 StorageServers, and more after a kill. `Stores` of
 `TraceRecovery.tla` has every StorageServer of the run. TLC checks the
@@ -238,12 +238,12 @@ invariants `Durable`, `UniqueVersions`, `KcvSound`, `ReadVersionOrder`,
 
 | Planted defect | First seed that TLC rejects | Rejected action |
 |---|---|---|
-| `ack_early` | 2 | `Ack`: not every member of the epoch has persisted the LSN |
-| `no_cas` | 2 | A write of the coordinated state that lowers the recovery count |
+| `ack_early` | 1 | `Ack`: not every member of the epoch has persisted the LSN |
+| `no_cas` | 7 | `EndEpoch` of epoch 2, the first action of the trace |
 | `no_report` | 1 | `Ack`: the read version of the code is not the read version of the model |
-| `no_push_order`, in the runs of `disconnects_test_` | 6 | A StorageServer whose log has a record and does not have the previous record |
+| `no_push_order`, in the runs of `disconnects_test_` | 1 | A StorageServer whose log has a record and does not have the previous record |
 | `no_confirm` | 1 | `ReadDone`: a member has not confirmed the epoch |
-| `no_rollback` | 7 | `Persist`: the StorageServer has a record that the StorageServer of the model has removed |
+| `no_rollback` | 3 | `Persist`: the StorageServer has a record that the StorageServer of the model has removed |
 
 Because trace validation checks the code against the model, the TLC configs
 do not need a new run when only the code changes.
@@ -293,29 +293,29 @@ The trace spec has the times of the simulation: a `Timeout` of 200, a
 `Grace` of 500 and a `Drift` of 0. A `Clock` step sets every clock of the
 model to the time of the virtual clock.
 
-`make trace` validates 380 runs with sessions. Results of 2026-12-29:
+`make trace` validates 380 runs with sessions. Results of 2026-12-31:
 
 | Runs | Seeds | Actions of the model | `Receive` | `JobCommit` |
 |---|---|---|---|---|
-| No faults | 30 | 33,862 | 5,252 | 60 |
-| Cuts of a worker node | 100 | 336,701 | 33,210 | 307 |
-| Every fault | 100 | 119,611 | 10,434 | 365 |
-| Partitions between ClusterController nodes | 50 | 63,353 | 5,523 | 201 |
-| Cuts of a worker node, and calls of `redwall_session:close/2` | 50 | 155,598 | 13,381 | 247 |
-| Every fault, and calls of `redwall_session:close/2` | 50 | 59,110 | 3,782 | 190 |
+| No faults | 30 | 33,972 | 5,271 | 60 |
+| Cuts of a worker node | 100 | 341,203 | 35,265 | 301 |
+| Every fault | 100 | 119,711 | 10,084 | 346 |
+| Partitions between ClusterController nodes | 50 | 61,573 | 5,273 | 197 |
+| Cuts of a worker node, and calls of `redwall_session:close/2` | 50 | 153,374 | 13,216 | 261 |
+| Every fault, and calls of `redwall_session:close/2` | 50 | 56,203 | 3,725 | 203 |
 
-The last two rows have 268 `Close` actions and 252 `ReceiveClosed` actions.
+The last two rows have 268 `Close` actions and 257 `ReceiveClosed` actions.
 
 The runs also have 5 planted defects, which TLC must reject. The
-seeds are the results of 2026-12-29:
+seeds are the results of 2026-12-31:
 
 | Planted defect | First seed that TLC rejects | Rejected action |
 |---|---|---|
 | `session_long_lease` | 1 | `Receive`: the end of the lease of the code is not the start time of the read plus `Timeout` |
-| `session_no_fence` | 8 | `JobCommit` of a leader, after the database has a higher term |
+| `session_no_fence` | 9 | `JobCommit` of a leader, after the database has a higher term |
 | `session_close_held` | 2 | `Close`: the lease of the code does not end |
-| `session_close_answer` | 18 | `Receive`: the worker of the code has the lease of an answer after its request for the end |
-| `session_close_early` | 1 | `ReceiveClosed`: the leader of the model has not answered the request |
+| `session_close_answer` | 4 | `Receive`: the worker of the code has the lease of an answer after its request for the end |
+| `session_close_early` | 2 | `ReceiveClosed`: the leader of the model has not answered the request |
 
 An invariant of the simulation is also violated in 4 of the 5 rejected runs. The
 run of `session_long_lease` at seed 1 violates none.

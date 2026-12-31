@@ -933,8 +933,9 @@ fixed_coordinators_is_found_test_() ->
 %% term then cannot read the term of the coordinated state, and stays a
 %% leader (`stale_leader'). The same seed passes without the defect.
 %%
-%% Few seeds find the defect. On 2026-12-29, 6 of the seeds 1 to 900 found it:
-%% 608 with `leader', and 21, 223, 346, 502 and 537 with `epoch'.
+%% Few seeds find the defect. On 2026-12-31, 14 of the seeds 1 to 900 found it:
+%% 534 and 650 with `leader', and 18, 93, 123, 186, 213, 353, 372, 548, 564, 571,
+%% 777 and 875 with `epoch'.
 no_apply_wait_is_found_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         {Seed, Violation} = first_violation(lists:seq(1, 100), fun(Seed) -> coordinator_changes(Seed, no_apply_wait) end),
@@ -1593,18 +1594,20 @@ one_no_clear_is_found_test_() ->
         {Seed, Violation} = Find(lists:seq(1, 300)),
         ?debugFmt("one_no_clear: seed ~p, ~p", [Seed, Violation]),
         #{first := First, second := Second} = Violation,
-        %% The second StorageServer lacks a clear that the first one has.
-        ?assert(lists:any(fun({_Version, Change}) -> Change =:= clear end, First -- Second), Violation)
+        %% One of the two StorageServers lacks a clear that the other one has.
+        %% The seed selects the order of the two.
+        Differences = (First -- Second) ++ (Second -- First),
+        ?assert(lists:any(fun({_Version, Change}) -> Change =:= clear end, Differences), Violation)
     end}.
 
 %% The planted defect of `RecoveryNoCas': the coordinated state accepts the
 %% write of a Sequencer whose epoch is not the recovery count. The defect needs
 %% two recoveries at the same time that each have a member that the other one
-%% does not have. A search of the seeds 1 to 1,000 on 2026-12-29 found the defect
-%% at seed 294 only. `RecoveryNoCas' and the trace validation also find it.
+%% does not have. A search of the seeds 1 to 1,000 on 2026-12-31 found the defect
+%% at the seeds 532 and 608 only. `RecoveryNoCas' and the trace validation also find it.
 no_cas_is_found_test_() ->
     {timeout, ?TIMEOUT, fun() ->
-        {Seed, Violation} = first_violation(lists:seq(291, 1300), fun(Seed) -> opts(Seed, #{mode => no_cas}) end),
+        {Seed, Violation} = first_violation(lists:seq(529, 1300), fun(Seed) -> opts(Seed, #{mode => no_cas}) end),
         ?debugFmt("no_cas: seed ~p, ~p", [Seed, Violation]),
         %% Two Sequencers of one epoch each give read versions. `read_version_order'
         %% is a third consequence of the defect.

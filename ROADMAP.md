@@ -98,8 +98,7 @@ commits and recoveries, and no run violates an invariant.
       limit the bytes of a batch.
 - [ ] Add a client profile for each further store of the StorageServer,
       and choose its values from a benchmark.
-- [ ] Decide the defaults of `retry_ms` (500 ms today, 35 ms in
-      FoundationDB) and of the placement of the Sequencer, the Resolver
+- [ ] Decide the default of the placement of the Sequencer, the Resolver
       and the Proxy (`spread` today) from the benchmark.
 - [ ] Find where a simulation run waits without the use of a processor,
       which is about 30% of the time of a run. The wait is not in the
@@ -134,8 +133,8 @@ commits and recoveries, and no run violates an invariant.
 - Keep the newest version of a key in the row of the key, and the older
   versions in a second table of the StorageServer, chosen from a benchmark of
   three layouts.
-- Add the client profile `ets` for the StorageServer with ETS tables, with a
-  first backoff of 1 ms and a highest backoff of 100 ms.
+- Give the client a first backoff of 1 ms and a highest backoff of 100 ms, for
+  the StorageServer with ETS tables (profile `default`).
 - Compare keys with `==` in the Resolver and the StorageServer, as their ETS
   tables do.
 - Kill the Resolver in the simulation.

@@ -791,7 +791,7 @@ force_recovery(Tab) ->
 %% selects the batch time of 0 ms, 5 ms or 50 ms of the virtual clock.
 %% 1 process in 2 closes a batch at once when no batch is in progress,
 %% 1 process in 2 shares the confirmations for read versions, and 1
-%% process in 2 has 3 batches in progress at the same time (`batch_depth').
+%% process in 2 has 4 batches in progress at the same time (`batch_depth').
 proxy_options(Count, Mode) ->
     Options = #{
         ack =>
@@ -810,7 +810,7 @@ proxy_options(Count, Mode) ->
         batch_ms => lists:nth(Count rem 3 + 1, [0, 5, 50]),
         batch_idle => Count rem 2 =:= 0,
         read_version_share => Count div 2 rem 2 =:= 0,
-        batch_depth => lists:nth(Count div 4 rem 2 + 1, [1, 3])
+        batch_depth => lists:nth(Count div 4 rem 2 + 1, [1, 4])
     },
     case Mode of
         %% The planted defect: the first commit version of an epoch is the

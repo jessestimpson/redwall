@@ -30,7 +30,6 @@ open() ->
     redwall:open(#{
         cluster => cluster(),
         keys => list,
-        profile => ets,
         automatic_idempotency => true
     }).
 

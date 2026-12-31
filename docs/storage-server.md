@@ -74,7 +74,7 @@ a member. The member therefore limits the records that it accepts:
    excess from the next limit.
 3. The member keeps the records above the version of the last request in its
    log.
-4. The limit ends when an answer has the last record, or 500 ms after the last
+4. The limit ends when an answer has the last record, or 250 ms after the last
    request.
 
 The follower receives two times as many bytes as the member accepts, at every
