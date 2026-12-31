@@ -38,6 +38,14 @@ record.
 | The Resolver checks a transaction against the earlier admitted transactions of its batch | Yes | Yes (`checkIntraBatchConflicts` in `fdbserver/SkipList.cpp`) |
 | The writes of a rejected transaction give no conflict | Yes | Yes |
 
+**Versionstamps.** The Proxy puts the versionstamp of a transaction in its
+versionstamped keys and values when the batch has its commit version, before the
+conflict check. The versionstamp is the commit version and the index of the
+transaction in the batch. A rejected transaction has an index too, so the indexes
+of the committed transactions can have gaps. The Resolver, the members and the
+StorageServers receive the final keys and values. See
+[Versionstamps](client.md#versionstamps).
+
 **`batch_depth`.** With a `batch_depth` of 1, a transaction that arrives during
 a batch waits for the end of that batch, and then for its own batch. A higher
 value shortens this wait, which matters most between nodes with a network
@@ -201,6 +209,10 @@ range, has a commit version above the read version of the transaction. A
 read range includes the keys without a value. A transaction that reads a
 range therefore gets a conflict when another transaction writes a new key
 in the range.
+
+An atomic operation is a write of its key. It is not a read, so two transactions
+with an atomic operation on one key have no conflict. The record has the operation
+and not its result.
 
 A transaction with read keys or read ranges and a read version below the
 MVCC window is too old.

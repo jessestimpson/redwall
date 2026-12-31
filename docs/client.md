@@ -19,6 +19,8 @@ end).
 | Database and transaction | `open/1`, `create_transaction/1`, `transactional/2`, `snapshot/1` |
 | Reads | `get/2`, `get_range/3,4`, `get_key/2`, `wait/1`, `wait/2` |
 | Writes | `set/3`, `clear/2`, `clear_range/3` |
+| Atomic operations | `add/3`, `bit_and/3`, `bit_or/3`, `bit_xor/3`, `min/3`, `max/3`, `byte_min/3`, `byte_max/3`, `atomic_op/4` |
+| Versionstamps | `set_versionstamped_key/3`, `set_versionstamped_value/3`, `set_versionstamped_key_value/3`, `get_next_tx_id/1` |
 | Commit and errors | `commit/1`, `reset/1`, `cancel/1`, `on_error/2` |
 | Versions | `get_read_version/1`, `set_read_version/2`, `get_committed_version/1`, `get_versionstamp/1` |
 | Conflict ranges and status | `add_read_conflict_key/2`, `add_read_conflict_range/3`, `is_read_only/1` |
@@ -106,8 +108,8 @@ median of the read fell from 26 us to 1 us.
 
 An error is `error({redwall_error, Code})` with the error code of FoundationDB
 7.3: 1007 `transaction_too_old`, 1009 `future_version`, 1020 `not_committed`,
-1021 `commit_unknown_result`, 1025 `transaction_cancelled` and 1037
-`process_behind`.
+1021 `commit_unknown_result`, 1025 `transaction_cancelled`, 1036
+`accessed_unreadable` and 1037 `process_behind`.
 
 `on_error/2` follows `Transaction::onError` of
 `fdbclient/NativeAPI.actor.cpp`. After 1020, 1021 and 1037 it waits for a
@@ -342,6 +344,116 @@ erlfdb also takes a database.
 
 **Recommendation.** Use list keys for an application in Erlang, and binary
 keys of the tuple layer for an application that comes from erlfdb.
+
+## Atomic operations
+
+An atomic operation changes the value of a key without a read of the key by the
+client. The StorageServer computes the new value when it applies the mutation.
+The transaction gets no read conflict key, so two transactions with an atomic
+operation on one key do not conflict with each other.
+
+```erlang
+redwall:transactional(Db, fun(Tx) ->
+    ok = redwall:add(Tx, [counter], 1),
+    ok = redwall:max(Tx, [highest], 42)
+end).
+```
+
+The operations are in the module
+[redwall_atomic](../src/redwall_atomic.erl):
+
+| Operation | Argument | New value | Value of a key without a value |
+|---|---|---|---|
+| `add` | An integer or a binary | The sum | The argument |
+| `bit_and`, `bit_or`, `bit_xor` | An integer or a binary | The result of the bitwise operation | The argument |
+| `min`, `max` | An integer or a binary | The lower or the higher integer | The argument |
+| `byte_min`, `byte_max` | A binary | The lower or the higher binary, in the order of the bytes | The argument |
+| `append_if_fits` (with `atomic_op/4`) | A binary | The value followed by the argument, or the value if the result has more than 100,000 bytes | The argument |
+| `compare_and_clear` (with `atomic_op/4`) | Any term | No value if the value is identical to the argument. Otherwise the value | No value |
+
+**Binary argument.** The operation gives the result of FoundationDB 7.3. The two
+binaries are unsigned integers in little-endian order, and the result has the
+size of the argument.
+
+**Integer argument.** The value of the key is an Erlang integer without a limit of
+size. This is a difference from erlfdb, which encodes an integer argument as a
+binary of 8 bytes.
+
+**Value of another type.** An operation does not change a value of another type,
+for example a binary value with an integer argument. The client gets no error,
+because the StorageServer applies the operation after the commit.
+
+**Conflicts.** An atomic operation is a write of its key. A transaction that read
+the key has a conflict with it.
+
+**Reads in the same transaction.** A read of the key returns the value with the
+operations of the transaction. If the transaction does not know the value before
+the operations, the read reads the stored value and adds a read conflict key. A
+read of a snapshot adds none.
+
+**A commit with an unknown result.** `transactional/2` runs the function again
+after the error 1021, so an `add` can be applied two times. An idempotency id
+prevents this. See [Idempotency ids](#idempotency-ids).
+
+## Versionstamps
+
+The versionstamp of a transaction is its commit version and the index of the
+transaction in its batch. No two transactions have the same versionstamp, and the
+versionstamps are in the order of the commits. The Proxy puts the versionstamp in a
+key or in a value at the commit:
+
+```erlang
+Stamp = redwall_versionstamp:incomplete(),
+redwall:transactional(Db, fun(Tx) ->
+    ok = redwall:set_versionstamped_key(Tx, [log, Stamp], Entry),
+    ok = redwall:set_versionstamped_value(Tx, [last_change], Stamp),
+    ok = redwall:set_versionstamped_key_value(Tx, [queue, Stamp], {job, Stamp})
+end).
+```
+
+| Function | Versionstamp in | In FoundationDB and erlfdb |
+|---|---|---|
+| `set_versionstamped_key/3` | The key | Yes |
+| `set_versionstamped_value/3` | The value | Yes |
+| `set_versionstamped_key_value/3` | The key and the value of one mutation, with the same versionstamp | No |
+
+**Template.** The argument with the versionstamp is a template
+([redwall_versionstamp](../src/redwall_versionstamp.erl)). It has one of two
+forms:
+
+- A term with one incomplete versionstamp, `redwall_versionstamp:incomplete()` or
+  `redwall_versionstamp:incomplete(Order)`, at any depth in lists, tuples and
+  values of maps. The committed term has `{versionstamp, CommitVersion, Index}` or
+  `{versionstamp, CommitVersion, Index, Order}` in its place.
+- A binary in the format of FoundationDB. Its last 4 bytes are the offset of the
+  versionstamp, in little-endian order. `redwall_tuple:pack_vs/1,2` returns such a
+  binary. The committed binary has the 10 bytes of `get_versionstamp/1` at the
+  offset, and does not have the last 4 bytes.
+
+Another argument raises `badarg`.
+
+**Several versionstamped keys.** The versionstamped keys of one transaction have the
+same versionstamp. `redwall:get_next_tx_id/1` returns 0, 1, 2 and so on in one
+transaction. Its result as `Order` gives different keys.
+
+**Reads in the same transaction.** The client does not know the versionstamp before
+the commit. A read raises the error 1036, `accessed_unreadable`, if it needs one of
+these keys:
+
+- A key with a versionstamped value. A later `set/3` or `clear/2` of the key makes
+  the key readable.
+- A key that a versionstamped key of the transaction can become: the keys from the
+  template with the version after the read version to the template with the highest
+  version. If the transaction has no read version at the time of the write, the keys
+  start at version 0. A `clear_range/3` of all of these keys makes them readable.
+
+`on_error/2` and `transactional/2` raise the error 1036 again. FoundationDB has the
+same error, and transaction options that turn it off. redwall has no such option.
+
+**Reset of the database.** A reset removes every key, and later commit versions can
+be below earlier ones. See [Reset after the loss of the
+members](recovery.md#reset-after-the-loss-of-the-members). A versionstamp that an
+application keeps outside the database is then not comparable with new ones.
 
 ## Watches
 

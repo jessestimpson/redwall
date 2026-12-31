@@ -103,8 +103,11 @@ is the order of Erlang terms. A read or a clear of a key range examines only
 the keys of the range. See [The engine `ets`](#the-engine-ets).
 
 **Mutations.** A transaction has mutations: `{set, Key, Value}`,
-`{clear, Key}` and `{clear_range, Begin, End}`. The StorageServer applies the
-mutations of a transaction in their order. The clear of a key range is a write
+`{clear, Key}`, `{clear_range, Begin, End}` and `{atomic, Key, Op, Param}`. The StorageServer applies the
+mutations of a transaction in their order. For an atomic operation, the
+StorageServer computes the new value from the newest value of the key. Each
+StorageServer applies the records in the same order, so each one computes the same
+value. The clear of a key range is a write
 range for the Resolver, so a transaction that read a key of the range has a
 conflict.
 

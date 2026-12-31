@@ -181,8 +181,8 @@ or limited:
 | Key selectors | A database with the kind `any` has none. In a database with the kind `binary`, a key selector does not find a key at or above `<<255>>` |
 | Tuple layer | In the application [redwall_tuple](../layers/redwall_tuple) |
 | Subspaces and the directory layer | None |
-| Atomic operations | None |
-| Versionstamped keys and values | None |
+| Atomic operations | The operations of erlfdb. An integer argument gives an integer value, and not a binary of 8 bytes. An operation does not change a value of another type, and the client gets no error |
+| Versionstamped keys and values | The functions of erlfdb, and `set_versionstamped_key_value/3`. No option turns off the error 1036 of a read after a versionstamped write in the same transaction |
 | Transaction options | None |
 | Tenants | None |
 | `get_last_error/0` | None |

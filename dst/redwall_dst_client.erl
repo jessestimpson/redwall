@@ -16,6 +16,7 @@
 -export([b_transaction/5, b_final/3]).
 -export([session_audit/2, session_auditor/2, session_close/2]).
 -export([owned_write/3, owned_take/4, owned_late_write/3]).
+-export([atomic_write/3, atomic_audit/2, atomic_auditor/2]).
 
 %% Starts the process of a new epoch and waits for the end of its
 %% recovery. This is the work of a ClusterController. The runs without the
@@ -452,6 +453,169 @@ session_db(Tab) ->
         direct => false
     }).
 
+%% A client of a run with atomic operations. See "Runs with atomic operations"
+%% in `redwall_dst'. The transaction adds `4^C' to the sum, appends the number
+%% `C' to the log, and sets a key and its value with the versionstamp of the
+%% transaction. 1 client in 2 reads the sum and the log, half of them before
+%% the operations and half of them after the operations.
+%%
+%% The client records the row `{atomic, C}' before the commit, with the outcome
+%% `unknown'. It replaces the outcome after the commit: `{acked, Version,
+%% Index}', `rejected', or `unknown' for another error.
+atomic_write(Tab, C, R) ->
+    ?ETA_LABEL({atomic_client, C}),
+    {redwall_database, Servers} = session_db(Tab),
+    Tx = {redwall_transaction, Table} = redwall:create_transaction({redwall_database, Servers#{direct => R rem 3 =/= 0}}),
+    Own = 1 bsl (2 * C),
+    Incomplete = redwall_versionstamp:incomplete(),
+    Read = fun() -> redwall:wait_for_all([redwall:get(Tx, [atomic, sum]), redwall:get(Tx, [atomic, log])]) end,
+    Write = fun() ->
+        ok = redwall:add(Tx, [atomic, sum], Own),
+        ok = redwall:atomic_op(Tx, [atomic, log], <<C:32>>, append_if_fits),
+        ok = redwall:set_versionstamped_key_value(Tx, [atomic, row, Incomplete], {C, Incomplete})
+    end,
+    try
+        Before =
+            case R rem 4 of
+                0 ->
+                    [Sum, Log] = Read(),
+                    ok = Write(),
+                    {atomic_found(Sum, 0), atomic_found(Log, <<>>)};
+                1 ->
+                    ok = Write(),
+                    atomic_without_own(Tab, C, Own, Read());
+                _ ->
+                    ok = Write(),
+                    none
+            end,
+        Row = #{before => Before, outcome => unknown},
+        true = ets:insert(Tab, {{atomic, C}, Row}),
+        try redwall:wait(redwall:commit(Tx)) of
+            ok ->
+                <<Version:64, Index:16>> = redwall:get_versionstamp(Tx),
+                ets:insert(Tab, {{atomic, C}, Row#{outcome => {acked, Version, Index}}})
+        catch
+            error:{redwall_error, Code} when Code =:= 1020; Code =:= 1007 ->
+                ets:insert(Tab, {{atomic, C}, Row#{outcome => rejected}});
+            error:{redwall_error, _Code} ->
+                true
+        end
+    catch
+        %% The transaction has not reached its commit.
+        error:{redwall_error, _} -> true
+    after
+        ets:delete(Table)
+    end.
+
+atomic_found(not_found, Default) -> Default;
+atomic_found(Value, _Default) -> Value.
+
+%% The sum and the log before the operations of the client `C', from a read
+%% after them.
+atomic_without_own(Tab, C, Own, [Sum, Log]) ->
+    Size = max(0, byte_size(atomic_found(Log, <<>>)) - 4),
+    case Log of
+        <<Before:Size/binary, C:32>> when is_integer(Sum), Sum >= Own ->
+            {Sum - Own, Before};
+        _ ->
+            true = atomic_violation(Tab, atomic_own_write, #{client => C, sum => Sum, log => Log}),
+            none
+    end.
+
+%% One audit of the keys of the atomic operations, on the node `clients'.
+atomic_audit(Tab, C) ->
+    ?ETA_LABEL({atomic_audit, C}),
+    atomic_audit_once(Tab, C, false).
+
+%% The audits after the last operation of a run with ClusterControllers: one
+%% audit every 300 ms, until the end of the run. An audit that succeeds inserts
+%% the row `atomic_final'.
+atomic_auditor(Tab, C) ->
+    ?ETA_LABEL({atomic_audit, C}),
+    atomic_auditor_loop(Tab, C).
+
+atomic_auditor_loop(Tab, C) ->
+    true = atomic_audit_once(Tab, C, true),
+    ok = timer:sleep(300),
+    atomic_auditor_loop(Tab, C).
+
+%% Reads every key of the atomic operations at one read version, and compares
+%% the keys with each other and with the rows of the clients. The rows of the
+%% clients are from the time after the read, so they include each transaction
+%% that the audit can have read. An audit whose read fails records nothing.
+atomic_audit_once(Tab, C, Final) ->
+    Early = [Client || [Client, #{outcome := {acked, _, _}}] <- ets:match(Tab, {{atomic, '$1'}, '$2'})],
+    Tx = {redwall_transaction, Table} = redwall:create_transaction(session_db(Tab)),
+    try
+        Range = redwall:get_range(Tx, [atomic], [atomic | <<>>]),
+        {maps:from_list(Range), redwall:wait(redwall:get_read_version(Tx))}
+    of
+        {Keys, Version} ->
+            Clients = maps:from_list([{Client, Row} || [Client, Row] <- ets:match(Tab, {{atomic, '$1'}, '$2'})]),
+            _ =
+                case atomic_problem(Keys, Version, Early, Clients) of
+                    none -> true;
+                    Problem -> atomic_violation(Tab, atomic_state, #{audit => C, read_version => Version, problem => Problem, keys => Keys})
+                end,
+            _ = ets:update_counter(Tab, atomic_audits, 1, {atomic_audits, 0}),
+            _ = Final andalso ets:insert(Tab, {atomic_final, Version}),
+            true
+    catch
+        error:{redwall_error, _Code} ->
+            true
+    after
+        ets:delete(Table)
+    end.
+
+%% The first statement of `atomic_state' that does not hold, or `none'.
+atomic_problem(Keys, Version, Early, Clients) ->
+    Log = [Client || <<Client:32>> <= maps:get([atomic, log], Keys, <<>>)],
+    Sum = maps:get([atomic, sum], Keys, 0),
+    Rows = [{Client, KeyStamp, ValueStamp} || {[atomic, row, KeyStamp], {Client, ValueStamp}} <- lists:sort(maps:to_list(Keys))],
+    Applied = [{Client, {V, I}} || {Client, {versionstamp, V, I}, _} <- Rows],
+    Statements = [
+        {stamps_differ, [Row || Row = {_, KeyStamp, ValueStamp} <- Rows, KeyStamp =/= ValueStamp]},
+        {log_order, [{Log, Applied} || Log =/= [Client || {Client, _} <- Applied]]},
+        {applied_twice, Log -- lists:usort(Log)},
+        {sum, [Sum || Sum =/= atomic_sum(Log)]},
+        {not_started, [Client || Client <- Log, not is_map_key(Client, Clients)]},
+        {above_read_version, [Row || Row = {_, {V, _}} <- Applied, V > Version]},
+        {lost, [Client || Client <- Early, not lists:member(Client, Log)]},
+        {outcome, [
+            {Client, Outcome, lists:keyfind(Client, 1, Applied)}
+         || {Client, #{outcome := Outcome}} <- lists:sort(maps:to_list(Clients)),
+            not atomic_agrees(Outcome, lists:keyfind(Client, 1, Applied), Version)
+        ]},
+        {read, [
+            {Client, Before}
+         || {Client, #{before := Before = {_, _}}} <- lists:sort(maps:to_list(Clients)),
+            lists:member(Client, Log),
+            Before =/= atomic_before(Client, Log)
+        ]}
+    ],
+    case [Statement || Statement = {_Name, [_ | _]} <- Statements] of
+        [] -> none;
+        [First | _] -> First
+    end.
+
+atomic_sum(Clients) ->
+    lists:sum([1 bsl (2 * Client) || Client <- Clients]).
+
+%% The sum and the log before the transaction of a client.
+atomic_before(Client, Log) ->
+    Earlier = lists:takewhile(fun(Other) -> Other =/= Client end, Log),
+    {atomic_sum(Earlier), <<<<Other:32>> || Other <- Earlier>>}.
+
+%% Whether the outcome that a client recorded agrees with its row in the
+%% database at the read version `Version', or with `false' for no row.
+atomic_agrees(unknown, _Row, _Version) -> true;
+atomic_agrees(rejected, Row, _Version) -> Row =:= false;
+atomic_agrees({acked, V, _I}, false, Version) -> V > Version;
+atomic_agrees({acked, V, I}, {_Client, Stamp}, Version) -> Stamp =:= {V, I} andalso V =< Version.
+
+atomic_violation(Tab, Property, Detail) ->
+    ets:insert_new(Tab, {{atomic_violation, Property}, Detail}).
+
 %% One audit of the sessions, on the node `clients'. See `audit/3'.
 session_audit(Tab, C) ->
     ?ETA_LABEL({session_audit, C}),
@@ -807,6 +971,7 @@ proxy_options(Count, Mode) ->
         check_batch => Mode =/= no_batch_check,
         check_write_ranges => Mode =/= no_write_range,
         equal_keys => Mode =/= no_equal_keys,
+        stamp_index => Mode =/= stamp_index_zero,
         batch_ms => lists:nth(Count rem 3 + 1, [0, 5, 50]),
         batch_idle => Count rem 2 =:= 0,
         read_version_share => Count div 2 rem 2 =:= 0,

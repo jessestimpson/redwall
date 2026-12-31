@@ -107,7 +107,7 @@ Dependencies with a `VERIFIED.md`:
 
 | Dependency | Version | Entries relied on | Used for | Treatment |
 |---|---|---|---|---|
-| [peace](https://github.com/jessestimpson/peace/blob/main/VERIFIED.md) | The commit that `coordinators/redwall_peace/rebar.config` fixes. The `dst` profile of `rebar.config` fixes the same commit, for the `SIM`, `TRACE` and `PORC` runs. Only the application `redwall_peace` depends on peace. | `C1`, `C2`, `C3`, `K1`, `K2`, `K4`, `K5`, `D1`, `D2`, `L1`, `L2`, `L3`, `M1`, `M3`, `M4`, `I1`, `I2` | The coordinated state of a cluster with `redwall_peace`, which is assumption `A1`. The coordinators are a peace cluster with majority quorums, the write-ahead log backend, no read leases and no sessions. A value is proposed with `peace:propose/3` and read with `peace:consistent_query/3`. `redwall_peace:change/2` changes the members with `peace:change_members/4`, and `redwall_peace:replace/2` replaces a member with `peace:replace_member/3`. Both then wait until every coordinator has a commit index at or above the commit index of the leader, which they read with `peace:overview/1`. | `TLC`: assumed. `Recovery.tla` has one register with the atomic operations `LockCState` and `WriteCState`. `SIM`: replaced by one `redwall_cstate_local` process in 97 tests, and included in the 10 tests with the name `peace_`, in the test `mixed_peace_faults_test_` and in the 3 tests of the planted defects `no_list_write`, `fixed_coordinators` and `no_apply_wait`. `TRACE`: included in 40 of the 220 runs of `V1`. `PORC`: included in 40 of the 360 runs of `X6`. `GEN`: replaced by a `redwall_cstate_local` process in the tests of `C1`, `C2`, `C5` and `X4`, and not used in the tests of `T3`. |
+| [peace](https://github.com/jessestimpson/peace/blob/main/VERIFIED.md) | The commit that `coordinators/redwall_peace/rebar.config` fixes. The `dst` profile of `rebar.config` fixes the same commit, for the `SIM`, `TRACE` and `PORC` runs. Only the application `redwall_peace` depends on peace. | `C1`, `C2`, `C3`, `K1`, `K2`, `K4`, `K5`, `D1`, `D2`, `L1`, `L2`, `L3`, `M1`, `M3`, `M4`, `I1`, `I2` | The coordinated state of a cluster with `redwall_peace`, which is assumption `A1`. The coordinators are a peace cluster with majority quorums, the write-ahead log backend, no read leases and no sessions. A value is proposed with `peace:propose/3` and read with `peace:consistent_query/3`. `redwall_peace:change/2` changes the members with `peace:change_members/4`, and `redwall_peace:replace/2` replaces a member with `peace:replace_member/3`. Both then wait until every coordinator has a commit index at or above the commit index of the leader, which they read with `peace:overview/1`. | `TLC`: assumed. `Recovery.tla` has one register with the atomic operations `LockCState` and `WriteCState`. `SIM`: replaced by one `redwall_cstate_local` process in 105 tests, and included in the 10 tests with the name `peace_`, in the test `mixed_peace_faults_test_` and in the 3 tests of the planted defects `no_list_write`, `fixed_coordinators` and `no_apply_wait`. `TRACE`: included in 40 of the 220 runs of `V1`. `PORC`: included in 40 of the 360 runs of `X6`. `GEN`: replaced by a `redwall_cstate_local` process in the tests of `C1`, `C2`, `C5`, `C6` and `X4`, and not used in the tests of `T3`, `C7` and `C8`. |
 
 The following paragraphs compare the use of peace with the bounds of the
 entries relied on.
@@ -288,6 +288,8 @@ rule of the model. `T1` states the rule for the Resolver.
 | `X4` | `own_writes`. Before the commit, the reads of a transaction return its sets and its clears. After a failed commit, `on_error/2` leaves a transaction without a read version and without a mutation. | `SIM`, `GEN` | `SIM`: every run. `GEN`: `range_options_random` in `test/redwall_tests.erl`, the range reads of 60 transactions with 0, 4 or 8 random sets, clears and clears of a range. |
 | `X5` | `X1` to `X4`, `G1`, `G2`, `C1` and the options `reverse` and `limit` of `C2` hold with keys of 4 types: a number, an atom, a tuple and a binary. They hold when two clients use two forms of one key that are equal and not identical: `1` and `1.0`, and `{k, 3}` and `{k, 3.0}`. | `SIM` | 210 runs with mixed keys: 40 without faults, 70 with faults, 40 with ClusterControllers and faults, 30 with kills of StorageServers, and 30 with a peace cluster and faults. These runs have no `redwall:get_key/2` and no watch. No key is a list or a map. |
 | `X6` | The client history of a run is strictly serializable: the transactions have an order in which each transaction reads the values of the transactions before it, and a transaction that ended before another one started is before it. The check uses only what the clients observed, and not the commit versions. | `PORC` | 360 runs in 8 tests of [dst/redwall_dst_porcupine_tests.erl](dst/redwall_dst_porcupine_tests.erl), with 11,557 operations: 40 seeds without faults, 100 with faults, 40 with ClusterControllers and faults, 30 with kills of StorageServers, 40 with mixed keys and faults, 40 with a peace cluster and faults, 40 with watches and faults, and 30 with mixed keys and kills of StorageServers. The history has the transactions on the 4 keys of the workload. A transaction without a known result is in the order only if a client read its value or if it cleared a key. |
+| `X7` | `atomic_state` and `atomic_own_write`, for atomic operations. At the read version of an audit, the database has applied the `add` and the `append_if_fits` of each committed transaction once, in the order of the commits. It has applied them for each acknowledged transaction with a commit version at or below the read version, and for no transaction with the error 1020 or 1007. A committed transaction that read the two keys has read the operations of the transactions before it, and no other operation. A read after the operations of the same transaction has these operations. | `SIM` | 280 runs with atomic operations: 60 without faults, 100 with faults, 60 with ClusterControllers and faults, and 60 with ClusterControllers and kills of StorageServers. 5,034 acknowledged transactions, 1,718 of them with a read, and 2,224 audits. |
+| `X8` | `atomic_state`, for versionstamps. `redwall:set_versionstamped_key_value/3` puts one versionstamp in the key and in the value. It is the versionstamp that `redwall:get_versionstamp/1` returns. Two transactions have two versionstamps, and the order of the versionstamps is the order in which the database applied the transactions. | `SIM` | The runs of `X7`, with templates that are terms. 737 of the acknowledged transactions were not the first one of their batch. |
 
 ### StorageServers: the code
 
@@ -306,6 +308,9 @@ rule of the model. `T1` states the rule for the Resolver.
 | `C2` | `range_options_agree`. `redwall:get_range/4` with the options `reverse` and `limit` returns the rows of `get_range/3` at the same read version in the reverse order, the first rows, and the last rows. `redwall:get_key/2` returns the first key at or above the start of the range, and the last key below its end. | `SIM`, `GEN` | `SIM`: every run. `GEN`: `range_options_random` in `test/redwall_tests.erl`, on one node without faults. In each of 60 transactions, 20 random ranges with a limit from 0 to 11 and an order, and 20 random key selectors with an offset from -4 to 4, are compared with a model of the keys. |
 | `C4` | `X3`, `C1` and `C2` hold for a client that reads the ETS tables of a StorageServer on its node, and for a client that reads by message. | `SIM` | 1 client in 2 reads the ETS tables. |
 | `C5` | The reads of a transaction that are in progress at the same time, and that the client waits for in any order, each return the keys as they were for the transaction at the start of the read. A later set, clear or clear of a range in the transaction does not change a result. | `GEN` | `futures_random` in `test/redwall_tests.erl`, 600 random transactions with 12 steps each, on one node without faults, with 1 StorageServer and with keys that are lists. 400 of the transactions read by message. A step is a set, a clear, a clear of a range, or the start of a `get/2`, a `get_range/4` with a limit, an order or a key selector, a `get_key/2` or a `select/5`. The client waits with `wait/1`, `is_ready/1` and `wait_for_any/1`. |
+| `C6` | The reads of a transaction with atomic operations and versionstamped writes return the keys with the changes of the transaction. A read raises 1036 exactly if it needs a key that the transaction cannot read before the commit. After the commit, the database has the result of the mutations in their order, with the versionstamp of the transaction. | `GEN` | `atomic_random` in `test/redwall_tests.erl`, 1,000 random transactions with 16 to 19 steps each, on one node without faults, with keys that are lists. Half of the transactions read by message. A step is a set, a clear, a clear of a range, an atomic operation other than `byte_min` and `byte_max`, a versionstamped write, or a `get/2`, a `get_range/4`, a `get_key/2` or a `select/5`. |
+| `C7` | The atomic operations of `redwall_atomic` on binaries give the result of a model that computes byte by byte, as `fdbclient/Atomic.h` of FoundationDB does. | `GEN` | `binary_random_test` in `test/redwall_atomic_tests.erl`, 60,000 random operations on binaries of 0 to 5 bytes. The model is a part of the test. |
+| `C8` | `redwall_versionstamp` puts the versionstamp in the place of the incomplete versionstamp of a term and changes nothing else. The result is between the lowest and the highest key that `bounds/2` returns. | `GEN` | `template_random_test` in the same file, 5,000 random terms with lists, improper lists, tuples and maps, and a depth of at most 4. |
 
 ### Watches: the code
 
@@ -367,12 +372,12 @@ rule of the model. `T1` states the rule for the Resolver.
 
 | Id | Property | Method | Bound |
 |---|---|---|---|
-| `N1` | The same seed gives the same trace, the trace replays, and the audit of eta reports nothing. | `SIM` | 123 seeds in 9 tests, 3 runs each: 6 seeds of the runs with a read version batcher, 3 seeds of the runs with preemption points, 16 seeds of the runs with sessions, of which 4 with owned keys and 4 with ends of sessions by `redwall_session:close/2`, 20 seeds of the basic runs, 24 with ClusterControllers, of which 6 with two clusters, 18 with a peace cluster, of which 6 with changes of the coordinators, 6 with kills of StorageServers only, 12 with watches, 12 with mixed keys and 6 with clears of the keys of the watches and with late watches. |
+| `N1` | The same seed gives the same trace, the trace replays, and the audit of eta reports nothing. | `SIM` | 131 seeds in 10 tests, 3 runs each: 8 seeds of the runs with atomic operations, 6 seeds of the runs with a read version batcher, 3 seeds of the runs with preemption points, 16 seeds of the runs with sessions, of which 4 with owned keys and 4 with ends of sessions by `redwall_session:close/2`, 20 seeds of the basic runs, 24 with ClusterControllers, of which 6 with two clusters, 18 with a peace cluster, of which 6 with changes of the coordinators, 6 with kills of StorageServers only, 12 with watches, 12 with mixed keys and 6 with clears of the keys of the watches and with late watches. |
 
 ## Simulation runs
 
 The entries with the method `SIM` and the bound "every run" refer to the
-63 tests of [dst/redwall_dst_tests.erl](dst/redwall_dst_tests.erl) whose
+68 tests of [dst/redwall_dst_tests.erl](dst/redwall_dst_tests.erl) whose
 name does not contain `is_found`.
 
 | Runs | Seeds |
@@ -396,7 +401,8 @@ name does not contain `is_found`.
 | A read version batcher on each node with clients: no faults, and faults | 60 and 100 |
 | Sessions in which clients call `redwall_session:close/2`: no faults, cuts of a worker node only, and every fault | 30, 100 and 100 |
 | 3 worker nodes with ClusterControllers and faults (`E4`) | 100 |
-| Determinism | 123 |
+| Atomic operations and versionstamps: no faults, faults, ClusterControllers with faults, and kills of StorageServers | 60, 100, 60 and 60 |
+| Determinism | 131 |
 
 A sweep of 24,900 further seeds on 2026-12-14 found no violation after
 the change of `recovered/3`. The design had LogServers at that time. The sweep
@@ -409,7 +415,9 @@ change.
 Every run has:
 
 - 80 operations, and 160 in the runs with owned keys, in the runs with a read
-  version batcher and in `disconnects_test_`
+  version batcher, in the runs with atomic operations without ClusterControllers
+  and in `disconnects_test_`. The runs with atomic operations and
+  ClusterControllers have 120
 - 3, 4 or 5 StorageServers, or 4 with ClusterControllers. Each StorageServer
   that can join an epoch at its start is a member
 - 1 StorageServer in 2 with one record in each answer to a follower
@@ -435,9 +443,9 @@ Every run has:
 |---|---|---|
 | `TLC` | Configs with a planted bug. Each config produces a counterexample. | 26: 7 of Recovery, 3 of Resolver, 3 of Watch, 7 of Session, 6 of Owned |
 | `TLC` | Reachability configs. Each config reaches a state that the properties depend on. | 35 |
-| `SIM` | Planted defects in the code or in the harness. Each one is found by an invariant or by a check at the end of a run. `watch_no_trigger` and `watch_no_verify` are also found in the runs with clears, and `watch_no_trigger` in the runs of `H6`. `row_before_history` is found only in a run with preemption points: at seed 11 of the runs of `G4` with kills of StorageServers, and in none of the 60 runs of seeds 1 to 60 without the option. `version_before_rows` is found in the same way, at seed 212. The 3 planted defects of the sessions are found in the runs of `S1`: `session_long_lease` and `session_no_fence` by `session_lease`, and `session_no_end` by `session_final`. The 6 planted defects of the owned keys are found in the first runs of `S7`, at seed 48 or below: `owned_keep_row` by `owned_rows`, `owned_no_end_record`, `owned_no_check` and `owned_clear_record` by `owned_abandoned`, `owned_clear_foreign` by `owned_kept`, and `owned_no_cleanup` by `owned_final`. The 3 planted defects of `redwall_session:close/2` are found in the runs of `S11` with cuts: `session_close_held` at seed 2 and `session_close_answer` at seed 4 by `session_lease`, and `session_close_early` at seed 2 by `session_closed`. `no_push_order` is found by `replicas_agree` at seed 1 of the runs of `disconnects_test_`. `no_widening` is found by `member_copies` of `E4`, at seed 3 of the runs with 3 worker nodes. `ack_early` is found by `stored_by_members` at seed 2. `no_cas` is found by `stored_by_members` at seed 532 and by `durable` at seed 608, and at no other seed from 1 to 1,000. | 44 |
+| `SIM` | Planted defects in the code or in the harness. Each one is found by an invariant or by a check at the end of a run. `watch_no_trigger` and `watch_no_verify` are also found in the runs with clears, and `watch_no_trigger` in the runs of `H6`. `row_before_history` is found only in a run with preemption points: at seed 11 of the runs of `G4` with kills of StorageServers, and in none of the 60 runs of seeds 1 to 60 without the option. `version_before_rows` is found in the same way, at seed 212. The 3 planted defects of the sessions are found in the runs of `S1`: `session_long_lease` and `session_no_fence` by `session_lease`, and `session_no_end` by `session_final`. The 6 planted defects of the owned keys are found in the first runs of `S7`, at seed 48 or below: `owned_keep_row` by `owned_rows`, `owned_no_end_record`, `owned_no_check` and `owned_clear_record` by `owned_abandoned`, `owned_clear_foreign` by `owned_kept`, and `owned_no_cleanup` by `owned_final`. The 3 planted defects of `redwall_session:close/2` are found in the runs of `S11` with cuts: `session_close_held` at seed 2 and `session_close_answer` at seed 4 by `session_lease`, and `session_close_early` at seed 2 by `session_closed`. `no_push_order` is found by `replicas_agree` at seed 1 of the runs of `disconnects_test_`. `no_widening` is found by `member_copies` of `E4`, at seed 3 of the runs with 3 worker nodes. `ack_early` is found by `stored_by_members` at seed 2. `no_cas` is found by `stored_by_members` at seed 532 and by `durable` at seed 608, and at no other seed from 1 to 1,000. `atomic_no_base` and `stamp_index_zero` are found by `atomic_state` at seed 1 of the runs of `X7`. `atomic_state` also finds `no_check`, at seed 11. | 46 |
 | `SIM` | Defects that were planted in the source on 2026-11-23 and are not in the repository. 4 more defects of that day were in the mapped range read, which redwall no longer has | 2 |
-| `GEN` | Mutations of the source ([test/mutations.sh](test/mutations.sh)): 4 for `T3`, one for each test, 1 for `C1`, 2 for `C2`, 1 for `X2`, 1 for `X4` and 1 for `C5` | 10 |
+| `GEN` | Mutations of the source ([test/mutations.sh](test/mutations.sh)): 4 for `T3`, one for each test, 1 for `C1`, 2 for `C2`, 1 for `X2`, 1 for `X4`, 1 for `C5`, 4 for `C6`, 1 for `C7` and 1 for `C8` | 16 |
 | `PORC` | Planted defects of the simulation whose history Porcupine rejects: `no_check`, `no_range_check`, `no_batch_check`, `no_write_range`, `no_equal_keys`, `no_confirm`, `no_report`, `no_clear` and `no_copy_rows`. For each one, Porcupine accepts the history of the same seed without the defect. | 9 |
 | `TRACE` | Planted defects of the simulation whose trace TLC rejects: `ack_early`, `no_cas`, `no_report`, `no_push_order`, `no_confirm` and `no_rollback`. For each one, TLC accepts the trace of the same seed without the defect. | 6 |
 | `TRACE` | Planted defects of the sessions whose trace TLC rejects against `Session.tla`: `session_long_lease` at a `Receive` action of seed 1, `session_no_fence` at a `JobCommit` action of seed 9, `session_close_held` at a `Close` action of seed 2, `session_close_answer` at a `Receive` action of seed 4, and `session_close_early` at a `ReceiveClosed` action of seed 2. For each one, TLC accepts the trace of the same seed without the defect. An invariant of the simulation is also violated in 4 of the 5 rejected runs, and not in the run of `session_long_lease`. | 5 |
@@ -459,6 +467,8 @@ Entries with a part for which no planted defect is recorded:
   that `own_writes` finds are the 2 defects that are not in the repository. No planted defect is
   recorded for `range_options_agree` or `watch_error`. The mutations of `GEN`
   support `C2` and `X4`.
+- `X7`. No planted defect is recorded for `atomic_own_write`. The mutations of
+  `C6` support the reads of a transaction with atomic operations.
 - `S3` and `S4`. No planted defect is recorded for `session_ended_open`
   or `session_unique`.
 - `L3`. No config with a planted bug violates `OneHolder`.
@@ -494,7 +504,7 @@ this file is also not verified. [docs/verification.md](docs/verification.md),
 - **A transaction that `redwall:transactional/2` runs again after a commit
   with an unknown result.** Only example-based tests cover the function and
   the idempotency ids. Without an idempotency id, the transaction can take
-  effect two times.
+  effect two times. An `add` is then applied two times.
 - **Changes of the coordinators outside the bounds of `P4` and `P5`.** The
   simulation changes or replaces one coordinator at a time, in a peace
   cluster of 3 servers. No check covers two changes at the same time, or a
@@ -548,7 +558,7 @@ this file is also not verified. [docs/verification.md](docs/verification.md),
   ranges, with one version for each key.
 - In the simulation, a read that returns no value is accepted when a
   transaction without a known result cleared the key at any version.
-- 97 of the 111 simulation tests replace the peace cluster with one
+- 105 of the 119 simulation tests replace the peace cluster with one
   process.
 - In the runs of `G4`, the harness does not check `G1` and `G2` while a
   StorageServer waits at a preemption point. The tables then have a part
@@ -561,7 +571,7 @@ this file is also not verified. [docs/verification.md](docs/verification.md),
 | Method | Command | Time | Runs in GitHub Actions | Last recorded run |
 |---|---|---|---|---|
 | `GEN` | `make test` | 40 seconds | Yes, on each push | |
-| `GEN`, mutations | `make mutations` | about 80 seconds | Yes, on each push | |
+| `GEN`, mutations | `make mutations` | about 2 minutes | Yes, on each push | |
 | `SIM` | `make dst` | about 15 minutes with 8 nodes | Yes, on each push | |
 | `TRACE` | `make trace`. The command needs Java. | about 6 minutes with 8 nodes | Yes, on each push | |
 | `PORC` | `make porcupine`. The command needs Go. | about 90 seconds with 8 nodes | Yes, on each push | |

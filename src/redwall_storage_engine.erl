@@ -34,7 +34,9 @@
 %%
 %% <ul>
 %% <li>`write/3' adds the mutations of one transaction at a version. The
-%%   versions of the writes rise.</li>
+%%   versions of the writes rise. For the mutation `{atomic, Key, Op, Param}',
+%%   the engine computes the value with `redwall_atomic:apply/3' from the
+%%   newest value of the key.</li>
 %% <li>`rollback/2' removes every write above a version. The StorageServer
 %%   calls it only with a version at or above the oldest version.</li>
 %% <li>`advance/2' sets the oldest version. The engine can remove the

@@ -121,7 +121,10 @@
     history_first = true :: boolean(),
     %% `undefined' in a view.
     counters :: counters:counters_ref() | undefined,
-    remove_changes = ?REMOVE_CHANGES :: pos_integer()
+    remove_changes = ?REMOVE_CHANGES :: pos_integer(),
+    %% `false' with the planted defect `atomic_base => false'. See
+    %% `existing_value/2'.
+    atomic_base = true :: boolean()
 }).
 
 %% The two tables that a read uses, and the read version.
@@ -147,6 +150,7 @@ new(Options) ->
         history = ets:new(redwall_storage_history, Readable),
         changes = ets:new(redwall_storage_changes, [ordered_set, private]),
         history_first = maps:get(history_first, Options, true),
+        atomic_base = maps:get(atomic_base, Options, true),
         counters = counters:new(2, []),
         remove_changes = maps:get(remove_changes, Options, ?REMOVE_CHANGES)
     }.
@@ -187,6 +191,14 @@ write_mutation({clear, Key}, LSN, Store = #store{data = Data}, Changes) ->
     clear_key(Key, LSN, ets:lookup(Data, Key), Store, Changes);
 write_mutation({clear_range, Begin, End}, LSN, Store = #store{data = Data}, Changes) ->
     clear_rows(rows(Begin, End, Data), LSN, Store, Changes);
+write_mutation({atomic, Key, Op, Param}, LSN, Store = #store{data = Data}, Changes) ->
+    Row = ets:lookup(Data, Key),
+    Existing = existing_value(Row, Store),
+    case redwall_atomic:apply(Op, Existing, Param) of
+        Existing -> Changes;
+        {ok, Value} -> [put_version(Key, LSN, {set, Value}, Row, Store) | Changes];
+        not_found -> clear_key(Key, LSN, Row, Store, Changes)
+    end;
 write_mutation(_Other, _LSN, _Store, Changes) ->
     Changes.
 
@@ -194,6 +206,15 @@ clear_rows([], _LSN, _Store, Changes) ->
     Changes;
 clear_rows([Row = {Key, _Version, _Change} | Rest], LSN, Store, Changes) ->
     clear_rows(Rest, LSN, Store, clear_key(Key, LSN, [Row], Store, Changes)).
+
+%% The value of a key for an atomic operation: the value of the newest version,
+%% with the earlier mutations of the same record. An operation that does not
+%% change the value adds no version. The planted defect `atomic_base => false'
+%% computes each operation as for a key without a value.
+existing_value([{_Stored, _Version, {set, Value}}], #store{atomic_base = true}) ->
+    {ok, Value};
+existing_value(_NoRowOrNoValue, _Store) ->
+    not_found.
 
 %% A clear of a key without a value adds no version.
 clear_key(Key, LSN, Row = [{_Stored, _Version, {set, _Value}}], Store, Changes) ->

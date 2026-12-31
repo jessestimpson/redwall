@@ -445,6 +445,52 @@
 %% requests of the processes. They are lower bounds, because the harness
 %% reads the numbers after each step and not at a kill.
 %%
+%% == Runs with atomic operations ==
+%%
+%% With the config `atomics => true', 7 operations in 20 are `{atomic, R}', and
+%% 1 operation in 10 is `atomic_audit'. The keys of these operations are lists,
+%% and no other client uses them.
+%%
+%% <ul>
+%% <li>`{atomic, R}': the client `C' adds `4^C' to the key `[atomic, sum]',
+%%   appends 4 bytes with its number to the key `[atomic, log]' with
+%%   `append_if_fits', and sets the key `[atomic, row, Versionstamp]' to `{C,
+%%   Versionstamp}' with `redwall:set_versionstamped_key_value/3'. 1 client in 4
+%%   reads the sum and the log before the operations, and 1 client in 4 reads
+%%   them after the operations.</li>
+%% <li>`atomic_audit': a client reads all of these keys at one read
+%%   version.</li>
+%% </ul>
+%%
+%% The invariants are:
+%%
+%% <ul>
+%% <li>`atomic_own_write': a read of the sum and of the log after the operations
+%%   of the same transaction has these operations.</li>
+%% <li>`atomic_state': in each audit,
+%%   <ul>
+%%   <li>the versionstamp of each key is the versionstamp of its value;</li>
+%%   <li>the log has the clients in the order of their versionstamps, each of
+%%     them once;</li>
+%%   <li>the sum has each client of the log once, and no other client;</li>
+%%   <li>an acknowledged client has the versionstamp that
+%%     `redwall:get_versionstamp/1' returned, and is in the keys if and only if
+%%     its commit version is at or below the read version of the audit;</li>
+%%   <li>a client that was acknowledged before the start of the audit is in the
+%%     keys;</li>
+%%   <li>a client with the error 1020 or 1007 is not in the keys;</li>
+%%   <li>a client that read the sum and the log has read the clients before it
+%%     in the log, and no other client.</li>
+%%   </ul></li>
+%% <li>`atomic_final': in a run with ClusterControllers, an audit succeeds after
+%%   the last operation.</li>
+%% </ul>
+%%
+%% The statistics `atomic_acks', `atomic_rejected', `atomic_unknown',
+%% `atomic_reads' and `atomic_audits' count the clients and the audits.
+%% `atomic_later_in_batch' counts the acknowledged clients with an index above
+%% 0.
+%%
 %% == Workload ==
 %%
 %% <ul>
@@ -861,6 +907,10 @@
 %%   compare the owner of a key with its session. The audit does not check
 %%   `owned_rows'.</li>
 %% <li>`owned_no_cleanup' - a leader performs no cleanup.</li>
+%% <li>`atomic_no_base' - a StorageServer computes each atomic operation as for a
+%%   key without a value. See "Runs with atomic operations".</li>
+%% <li>`stamp_index_zero' - each versionstamp in a key or in a value has the
+%%   index 0.</li>
 %% <li>`no_widening' - a ClusterController does not widen an epoch. See
 %%   "Runs with three worker nodes".</li>
 %% </ul>
@@ -998,6 +1048,7 @@ sentences(Config) ->
         flag(Config, controller, false, <<"ClusterControllers recruit the roles of each epoch.">>),
         flag(Config, version_batcher, false, <<"The clients of a node share requests for read versions.">>),
         flag(Config, watches, false, <<"Clients set watches on keys.">>),
+        flag(Config, atomics, false, <<"Clients perform atomic operations and set versionstamped keys and values.">>),
         case maps:get(cstate, Config, local) of
             peace -> <<"The coordinated state is a peace cluster of 3 servers.">>;
             _ -> <<>>
@@ -1048,6 +1099,10 @@ describe_op({change_coordinators, R}) when R rem 2 =:= 0 ->
     <<"Change the coordinators: a new coordinator in the place of one member">>;
 describe_op({change_coordinators, _R}) ->
     <<"Replace a coordinator: its node stops, and it starts again without its data">>;
+describe_op({atomic, _R}) ->
+    <<"New client performs atomic operations and sets a versionstamped key and value">>;
+describe_op(atomic_audit) ->
+    <<"New client compares the keys of the atomic operations">>;
 describe_op({b_transaction, _R}) ->
     <<"New client of the second cluster increments the counter">>;
 describe_op({kill_coordinator, _R}) ->
@@ -1122,6 +1177,11 @@ init(Seed, Config) ->
     Owned = maps:get(owned, Config, false),
     true = not Owned orelse Sessions,
     _ = Owned andalso ets:insert(Tab, {owned, true}),
+    %% Whether the clients perform atomic operations. See "Runs with atomic
+    %% operations". The other clients of the run use binary keys.
+    Atomics = maps:get(atomics, Config, false),
+    true = not Atomics orelse (Keys =:= binary andalso not Sessions andalso Watches =:= false),
+    _ = Atomics andalso ets:insert(Tab, {atomics, true}),
     %% An ETS table of the caller for trace validation, of the kind
     %% `ordered_set'. See `redwall_dst_trace'.
     _ = [ets:insert(Tab, {trace, Table}) || Table <- [maps:get(trace, Config, undefined)], Table =/= undefined],
@@ -1206,6 +1266,7 @@ init(Seed, Config) ->
         late_watches => Late,
         sessions => Sessions,
         owned => Owned,
+        atomics => Atomics,
         closes => maps:get(closes, Config, false),
         cleaning => Owned,
         seed => Seed,
@@ -1296,6 +1357,7 @@ start_storage(Tab, CState, {Mode, Window}, Slot, Generation, Node) ->
         wait => Mode =/= no_wait,
         copy_rows => Mode =/= no_copy_rows,
         history_first => Mode =/= row_before_history,
+        atomic_base => Mode =/= atomic_no_base,
         rows_first => Mode =/= version_before_rows,
         %% The limit of a removal of older versions. The default is never
         %% reached, because a run has few writes. With a limit of 1,
@@ -1374,7 +1436,7 @@ generate(State = #{owned := true, tab := Tab, cleaning := true}, Rand0) ->
         [_ | _] when Roll < 0.9 -> {{kill_cleaner, R}, Rand};
         _ -> generate(State#{cleaning := false}, Rand)
     end;
-generate(#{faults := Faults, cstate := CState, watches := Watches, coordinator_changes := Changes, second_cluster := Second, sessions := Sessions, owned := Owned, closes := Closes, version_batcher := Batcher}, Rand0) ->
+generate(#{faults := Faults, cstate := CState, watches := Watches, coordinator_changes := Changes, second_cluster := Second, sessions := Sessions, owned := Owned, closes := Closes, atomics := Atomics, version_batcher := Batcher}, Rand0) ->
     {Roll, Rand1} = rand:uniform_s(Rand0),
     {R, Rand2} = rand:uniform_s(1000, Rand1),
     Op =
@@ -1388,6 +1450,10 @@ generate(#{faults := Faults, cstate := CState, watches := Watches, coordinator_c
             %% In a run with watches, 1 operation in 4 is a watch. Every
             %% kind of run has a transaction for these values of `Roll'.
             Watches =/= false, Roll >= 0.55, Roll < 0.80 -> {watch, R};
+            %% In a run with atomic operations, 7 operations in 20 are
+            %% transactions with them, and 1 operation in 10 is an audit.
+            Atomics, Roll >= 0.40, Roll < 0.75 -> {atomic, R};
+            Atomics, Roll >= 0.75, Roll < 0.85 -> atomic_audit;
             %% In a run with owned keys, 3 operations in 10 change owned
             %% keys.
             Owned, Roll >= 0.55, Roll < 0.75 -> {owned_write, R};
@@ -1483,7 +1549,14 @@ repair(N, S00) ->
     ok = eta_net:heal_all(),
     S0 = restart_coordinators(S00),
     S1 = start_missing_storages(N * 100, S0),
-    session_auditor(N, second_final_client(N, late_watches(N, replace_workers(N * 100, S1)))).
+    atomic_auditor(N, session_auditor(N, second_final_client(N, late_watches(N, replace_workers(N * 100, S1))))).
+
+%% Starts the audits of the end of a run with atomic operations, on the node
+%% `clients'.
+atomic_auditor(N, S = #{tab := Tab, atomics := true}) ->
+    spawn_op(clients, fun() -> redwall_dst_client:atomic_auditor(Tab, N * 100 + 96) end, S);
+atomic_auditor(_N, S) ->
+    S.
 
 %% Starts the audits of the end of a run with sessions, on the node
 %% `clients', and in a run with owned keys a late write.
@@ -1734,6 +1807,17 @@ execute({session_cut, R}, _N, S = #{tab := Tab}) ->
     end;
 execute(session_audit, N, S = #{tab := Tab}) ->
     spawn_op(clients, fun() -> redwall_dst_client:session_audit(Tab, N) end, S);
+execute({atomic, R}, N, S = #{tab := Tab}) ->
+    %% 1 client in 2 runs on the node of a StorageServer.
+    Local = [Node || [Storage, Node] <- lists:sort(ets:match(Tab, {{storage, '_'}, '$1', '_', '$2'})), is_process_alive(Storage)],
+    Node =
+        case {R rem 2, Local} of
+            {0, [_ | _]} -> pick(R div 2, Local);
+            _ -> clients
+        end,
+    spawn_op(Node, fun() -> redwall_dst_client:atomic_write(Tab, N, R div 2) end, S);
+execute(atomic_audit, N, S = #{tab := Tab}) ->
+    spawn_op(clients, fun() -> redwall_dst_client:atomic_audit(Tab, N) end, S);
 execute({write, R}, N, S = #{tab := Tab}) ->
     case lists:keysort(2, [{Proxy, Epoch} || [Proxy, Epoch] <- ets:match(Tab, {{proxy, '_'}, '$1', '$2'}), is_process_alive(Proxy)]) of
         [] -> S;
@@ -1933,6 +2017,7 @@ check_invariants(#{tab := Tab, cstate := CState}) ->
         fun() -> chain(States) end,
         fun() -> one_leader(Tab) end,
         fun() -> sessions(Tab) end,
+        fun() -> atomics(Tab) end,
         fun() -> select_agrees(Tab) end,
         fun() -> range_options_agree(Tab) end,
         fun() -> own_writes(Tab) end,
@@ -1968,6 +2053,23 @@ remember_batched(Tab) ->
         end,
         ets:match(Tab, {{version_batcher, '_'}, '$1'})
     ).
+
+%% `atomic_own_write' and `atomic_state'. A client records a violation in the
+%% table of the run. See "Runs with atomic operations".
+atomics(Tab) ->
+    case lists:sort(ets:match(Tab, {{atomic_violation, '$1'}, '$2'})) of
+        [] -> ok;
+        [[Property, Detail] | _] -> violation(Property, Detail)
+    end.
+
+%% `atomic_final'.
+atomics_final(#{tab := Tab, atomics := true}) ->
+    case ets:lookup(Tab, atomic_final) of
+        [_] -> ok;
+        [] -> violation(atomic_final, #{audits => ets:lookup_element(Tab, atomic_audits, 2, 0)})
+    end;
+atomics_final(_State) ->
+    ok.
 
 %% The invariants of the second cluster, in a run with two clusters. See
 %% "Runs with two clusters".
@@ -2357,7 +2459,7 @@ check_final(_Settled, State = #{tab := Tab}) ->
     end.
 
 final_checks(State = #{controller := true, last_op := Last}) when is_integer(Last) ->
-    first_violation([fun() -> controller_final(State) end, fun() -> late_final(State) end, fun() -> coordinators_final(State) end, fun() -> second_final(State) end, fun() -> sessions_final(State) end]);
+    first_violation([fun() -> controller_final(State) end, fun() -> late_final(State) end, fun() -> coordinators_final(State) end, fun() -> second_final(State) end, fun() -> sessions_final(State) end, fun() -> atomics_final(State) end]);
 final_checks(#{tab := Tab, watches := live, watch_clears := true}) ->
     watch_fires(Tab, false);
 final_checks(#{tab := Tab, watches := live}) ->
@@ -2685,10 +2787,22 @@ bump(Key, N) ->
     end,
     ok.
 
+%% The statistics of a run with atomic operations.
+record_atomic_stats(Tab) ->
+    Rows = [Row || [Row] <- ets:match(Tab, {{atomic, '_'}, '$1'})],
+    Outcomes = [Outcome || #{outcome := Outcome} <- Rows],
+    bump(atomic_acks, length([acked || {acked, _, _} <- Outcomes])),
+    bump(atomic_later_in_batch, length([Index || {acked, _, Index} <- Outcomes, Index > 0])),
+    bump(atomic_rejected, length([rejected || rejected <- Outcomes])),
+    bump(atomic_unknown, length([unknown || unknown <- Outcomes])),
+    bump(atomic_reads, length([acked || #{before := {_, _}, outcome := {acked, _, _}} <- Rows])),
+    bump(atomic_audits, ets:lookup_element(Tab, atomic_audits, 2, 0)).
+
 record_stats(Tab) ->
     Epochs = [Epoch || [Epoch] <- ets:match(Tab, {{recovered, '_'}, '$1', '_'})],
     bump(runs),
     _ = ets:member(Tab, sessions) andalso record_session_stats(Tab),
+    _ = ets:member(Tab, atomics) andalso record_atomic_stats(Tab),
     bump(selects, case ets:lookup(Tab, selects) of [{selects, Selects}] -> Selects; [] -> 0 end),
     %% The counters of a run with mixed keys: the reads and the
     %% acknowledged writes of the number key in each of its two forms,

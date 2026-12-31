@@ -190,7 +190,6 @@ functions. The remaining parts, in the planned order:
       the limits of a transaction for time and size.
 - [ ] `add_write_conflict_key`, `add_write_conflict_range` and
       `get_conflicting_keys`.
-- [ ] Atomic operations, versionstamped keys and versionstamped values.
 - [ ] Share one request among the watches of a database on one key, as
       the client of FoundationDB does (`watchValueMap`).
 - [ ] Answer a watch in the StorageServer only for a record at or below

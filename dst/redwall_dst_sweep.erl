@@ -75,7 +75,11 @@ core() ->
             {closes_cuts, fun(Seed) -> T:closes(cuts, Seed, correct) end},
             {closes_faults, fun(Seed) -> T:closes(faults, Seed, correct) end},
             {owned_cuts, correct(fun T:owned_cuts/2)},
-            {owned_faults, correct(fun T:owned/2)}
+            {owned_faults, correct(fun T:owned/2)},
+            {atomics_calm, correct(fun T:atomics_calm/2)},
+            {atomics_faults, correct(fun T:atomics_faults/2)},
+            {atomics_controller, correct(fun T:atomics_controller/2)},
+            {atomics_storage_kills, correct(fun T:atomics_storage_kills/2)}
         ]
     ].
 
@@ -250,7 +254,7 @@ final_checks() ->
     [
         %% redwall_dst
         leader, stale_leader, epoch, worker_db_info, member_copies, watch_fires, late_commit,
-        session_final, owned_final, coordinator_change_done,
+        session_final, owned_final, atomic_final, coordinator_change_done,
         coordinator_members, coordinator_list, coordinators_learned, b_live,
         %% etx_dst, and `final' also of redwall_registry_dst
         idle_convergence, final

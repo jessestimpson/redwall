@@ -36,9 +36,11 @@ resolver() {
 backlog='{generator, fun redwall_resolver_tests:random_backlog_test_/0}'
 batcher='fun redwall_version_batcher_tests:random_test/0'
 client='{generator, fun redwall_tests:client_test_/0}'
+atomic='fun redwall_atomic_tests:binary_random_test/0'
+template='fun redwall_atomic_tests:template_random_test/0'
 
 mkdir mutant
-for test in "$(resolver random_test)" "$(resolver random_window_test)" "$backlog" "$(resolver random_batch_test)" "$batcher" "$client"; do
+for test in "$(resolver random_test)" "$(resolver random_window_test)" "$backlog" "$(resolver random_batch_test)" "$batcher" "$client" "$atomic" "$template"; do
     if ! run_test "$test"; then
         cat output.log
         echo "BROKEN   $test fails without a mutation"
@@ -125,14 +127,48 @@ mutate "$batcher" random_test src/redwall_version_batcher.erl \
 
 # X4. A range read returns a stored key that the transaction has cleared.
 mutate "$client" range_options_random src/redwall_tx.erl \
-    'gb_sets:is_element(Key, Written) orelse is_in_ranges(Key, Cleared).' \
-    'gb_sets:is_element(Key, Written).'
+    '<- Rows, not is_in_ranges(Key, Cleared)],' \
+    '<- Rows, Cleared =/= none],'
 
 # C4. A range read returns a write that the transaction made after the start
 # of the read.
 mutate "$client" futures_random src/redwall_tx.erl \
     'Merged = merged_rows(Table, View, {incl, Begin}' \
     'Merged = merged_rows(Table, view(Table, Begin, End), {incl, Begin}'
+
+# The atomic operations on binaries. The value is not truncated to the size of
+# the argument.
+mutate "$atomic" binary_random_test src/redwall_atomic.erl \
+    'binary:decode_unsigned(first_bytes(Value, Size), little)' \
+    'binary:decode_unsigned(Value, little)'
+
+# Versionstamps. The lowest key of a template has the index 1.
+mutate "$template" template_random_test src/redwall_versionstamp.erl \
+    '{complete(Template, {Version, 0}),' \
+    '{complete(Template, {Version, 1}),'
+
+# A range read applies the atomic operations of the transaction in the reverse
+# order.
+mutate "$client" atomic_random src/redwall_tx.erl \
+    'lists:foldr(fun apply_to_row/2, Stored, Operations)' \
+    'lists:foldl(fun apply_to_row/2, Stored, Operations)'
+
+# A range read with a limit does not raise 1036 for an unreadable key before
+# its last key.
+mutate "$client" atomic_random src/redwall_tx.erl \
+    'ok = check_readable(View, bounds_to_last(Last, PartBounds, Reverse)),' \
+    'true = is_tuple(bounds_to_last(Last, PartBounds, Reverse)),'
+
+# The keys that a versionstamped key can become do not include the keys that the
+# transaction wrote before.
+mutate "$client" atomic_random src/redwall_tx.erl \
+    '| [{{w, Same}, unreadable} || Same <- Written]' \
+    '| [{{w, Same}, unreadable} || Same <- Written, Same =:= none]'
+
+# The StorageServer adds no version for an atomic operation that clears the key.
+mutate "$client" atomic_random src/redwall_storage_ets.erl \
+    'not_found -> clear_key(Key, LSN, Row, Store, Changes)' \
+    'not_found -> Changes'
 
 echo "$count mutations, $survived not rejected."
 [ "$survived" -eq 0 ]

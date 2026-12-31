@@ -16,6 +16,7 @@
 -export([three_workers/2]).
 -export([controller_partitions/2, storage_kills/2, watch_live/2, watch_faults/2, mixed_calm/1, mixed/2]).
 -export([batcher_calm/2, batcher_faults/2]).
+-export([atomics/2, atomics_calm/2, atomics_faults/2, atomics_controller/2, atomics_storage_kills/2]).
 -export([coordinator_changes/2, second_cluster/2, peace_second_cluster/1]).
 
 %% The limit for one test, in seconds.
@@ -1006,6 +1007,113 @@ late_read_version_is_found_test_() ->
         ?assertMatch(#{property := read_version_order}, Violation),
         ?assertEqual(ok, maps:get(outcome, run(batcher_calm(Seed, correct))), {seed, Seed})
     end}.
+
+%% Runs with atomic operations and versionstamps. See "Runs with atomic
+%% operations" in `redwall_dst'. Operations start more often than in the other
+%% runs, so that a batch has several transactions.
+atomics(Seed, Config) ->
+    (opts(Seed, Config#{atomics => true}))#{max_ops => 160, op_p => 0.05}.
+
+atomics_calm(Seed, Mode) ->
+    (atomics(Seed, #{faults => false, mode => Mode}))#{net => true}.
+
+atomics_faults(Seed, Mode) ->
+    (atomics(Seed, #{mode => Mode}))#{op_p => 0.02}.
+
+atomics_controller(Seed, Mode) ->
+    (atomics(Seed, #{controller => true, last_op => 120, mode => Mode}))#{max_ops => 120, op_p => 0.02, settle_steps => 20000}.
+
+atomics_storage_kills(Seed, Mode) ->
+    (atomics(Seed, #{faults => storage, controller => true, last_op => 120, mode => Mode}))#{max_ops => 120, op_p => 0.02, net => true, settle_steps => 20000}.
+
+%% Without kills, partitions and disconnects. 60 seeds.
+atomics_calm_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        ok = redwall_dst:reset_stats(),
+        sweep(seeds(1, 60), fun(Seed) -> atomics_calm(Seed, correct) end),
+        atomics_stats(atomics_calm, [{atomic_acks, 1000}, {atomic_later_in_batch, 200}, {atomic_reads, 300}, {atomic_rejected, 250}, {atomic_audits, 400}])
+    end}.
+
+%% With kills, partitions, disconnects and delayed messages. 100 seeds.
+atomics_faults_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        ok = redwall_dst:reset_stats(),
+        sweep(seeds(1, 100), fun(Seed) -> atomics_faults(Seed, correct) end),
+        atomics_stats(atomics_faults, [{atomic_acks, 800}, {atomic_later_in_batch, 60}, {atomic_reads, 200}, {atomic_audits, 300}, {rollbacks, 300}, {storage_copies, 70}])
+    end}.
+
+%% With ClusterControllers, kills of worker nodes, partitions, disconnects and
+%% delayed messages. 60 seeds.
+atomics_controller_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        ok = redwall_dst:reset_stats(),
+        sweep(seeds(1, 60), fun(Seed) -> atomics_controller(Seed, correct) end),
+        atomics_stats(atomics_controller, [{atomic_acks, 250}, {atomic_later_in_batch, 20}, {atomic_reads, 60}, {atomic_audits, 150}, {kills_worker, 150}])
+    end}.
+
+%% With ClusterControllers and kills of StorageServers. A new StorageServer
+%% copies the keys from a member. 60 seeds.
+atomics_storage_kills_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        ok = redwall_dst:reset_stats(),
+        sweep(seeds(1, 60), fun(Seed) -> atomics_storage_kills(Seed, correct) end),
+        atomics_stats(atomics_storage_kills, [{atomic_acks, 800}, {atomic_later_in_batch, 80}, {atomic_reads, 300}, {atomic_audits, 300}, {kills_storage, 200}, {storage_copies, 120}])
+    end}.
+
+%% `Limits' has the lowest value of each statistic of the sweep.
+atomics_stats(Name, Limits) ->
+    Stats = redwall_dst:stats(),
+    ?debugFmt("~p: ~p", [Name, Stats]),
+    ok = write_stats({Name, 1}, Stats),
+    [?assertCount(maps:get(Stat, Stats, 0) > Limit, {Stat, Stats}) || {Stat, Limit} <- Limits],
+    ok.
+
+%% The same seed gives the same trace, and the trace replays.
+atomics_determinism_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        lists:foreach(
+            fun({Kind, Seed}) ->
+                Opts = Kind(Seed, correct),
+                [First | _] = Results = [run(Opts) || _ <- lists:seq(1, 3)],
+                ?assertEqual(1, length(lists:usort([maps:get(trace, R) || R <- Results])), {seed, Seed}),
+                ?assertEqual(ok, eta_run:audit(First), {seed, Seed}),
+                Replayed = eta_run:replay(redwall_dst, maps:get(trace, First), Opts),
+                ?assertEqual({maps:get(outcome, First), 0}, {maps:get(outcome, Replayed), maps:get(skipped, Replayed)}, {seed, Seed})
+            end,
+            [{Kind, Seed} || Kind <- [fun atomics_faults/2, fun atomics_controller/2], Seed <- seeds(1, 4)]
+        )
+    end}.
+
+%% The planted defect `atomic_no_base': a StorageServer computes each atomic
+%% operation as for a key without a value.
+atomic_no_base_is_found_test_() ->
+    atomics_defect(atomic_no_base).
+
+%% The planted defect `stamp_index_zero': the versionstamps of a batch have the
+%% index 0.
+stamp_index_zero_is_found_test_() ->
+    atomics_defect(stamp_index_zero).
+
+%% The planted defect `no_check' in a run with atomic operations: a client that
+%% reads the sum commits after another client has changed it. `no_conflict' finds
+%% the defect in the other clients of most runs, so the test runs seeds until
+%% `atomic_state' finds it.
+atomics_no_check_is_found_test_() ->
+    atomics_defect(no_check).
+
+atomics_defect(Mode) ->
+    {timeout, ?TIMEOUT, fun() ->
+        {Seed, Violation} = first_atomic_violation(lists:seq(1, 300), Mode),
+        ?debugFmt("~p: seed ~p, ~p", [Mode, Seed, Violation]),
+        ?assertEqual(ok, maps:get(outcome, run(atomics_calm(Seed, correct))), {seed, Seed})
+    end}.
+
+%% The first seed with a violation of `atomic_state', and the violation.
+first_atomic_violation(Seeds, Mode) ->
+    case first_violation(Seeds, fun(Seed) -> atomics_calm(Seed, Mode) end) of
+        {Seed, Violation = #{property := atomic_state}} -> {Seed, Violation};
+        {Seed, _Other} -> first_atomic_violation([S || S <- Seeds, S > Seed], Mode)
+    end.
 
 %% The options of a run with ClusterControllers and a second cluster on
 %% the worker nodes. See "Runs with two clusters" in `redwall_dst'.
