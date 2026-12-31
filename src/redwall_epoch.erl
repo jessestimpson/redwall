@@ -133,6 +133,10 @@
 %% <ol>
 %% <li>When the process closes a batch, it assigns the commit version: an
 %%   LSN, with the last LSN as the previous LSN.</li>
+%% <li>The process puts the versionstamp of each transaction in its
+%%   versionstamped keys and values ({@link redwall_versionstamp}). The
+%%   versionstamp is the LSN and the index of the transaction in the
+%%   batch. The next step therefore has the final keys.</li>
 %% <li>The process checks the read version, the read keys, the read ranges
 %%   and the write keys of each transaction of the batch
 %%   (`redwall_resolver:resolve/4'). For a transaction with the result
@@ -143,7 +147,7 @@
 %%   body is `{batch, Entries}', with one entry for each transaction of
 %%   the batch in the order of the batch. The entry of an admitted
 %%   transaction has the mutations of the transaction: sets of keys,
-%%   clears of keys and clears of key ranges. The entry of another
+%%   clears of keys, clears of key ranges and atomic operations. The entry of another
 %%   transaction is `no_transaction'.</li>
 %% <li>When every member of the epoch has answered, the process raises
 %%   its KCV and its read version to the LSN.</li>
@@ -155,7 +159,7 @@
 %% admitted. A member stores a record only after the record with the
 %% previous LSN, so every assigned LSN must reach the members.
 %%
-%% Steps 4 and 5 give the order that a read version needs: the read
+%% The last two steps give the order that a read version needs: the read
 %% version is at or above an LSN before any client knows that the LSN is
 %% committed. A client that starts after an answer therefore gets a read
 %% version at or above that LSN.
@@ -242,6 +246,9 @@
 %% `confirm => false' plants a third defect: the Proxy gives a read version
 %% without the confirmation that the epoch is live.
 %%
+%% `stamp_index => false' plants a fourth defect: each versionstamp has the
+%% index 0, so two transactions of one batch have one versionstamp.
+%%
 %% The options of {@link redwall_recovery}, of
 %% {@link redwall_sequencer:defaults/1} and of
 %% {@link redwall_resolver:resolve/4} are options of the process too.
@@ -252,6 +259,7 @@
     ack => all | early,
     report => boolean(),
     confirm => boolean(),
+    stamp_index => boolean(),
     %% The time of a batch in milliseconds, and the highest number of
     %% transactions in a batch.
     batch_ms => non_neg_integer(),
@@ -300,11 +308,18 @@
 %% has assigned the commit version, so a member and a StorageServer
 %% receive a `set'. FoundationDB has the mutation
 %% `SetVersionstampedValue' for this.
+%% `{atomic, Key, Op, Param}' is an atomic operation ({@link redwall_atomic}).
+%% The StorageServer computes the value when it applies the mutation.
+%% `{set_versionstamped, Key, Value}' has two templates of
+%% {@link redwall_versionstamp}. The process of the epoch replaces it with a
+%% `set', as for `set_versionstamp'.
 -type mutation() ::
     {set, term(), term()}
     | {clear, term()}
     | {clear_range, term(), term()}
-    | {set_versionstamp, term()}.
+    | {atomic, term(), redwall_atomic:op(), redwall_atomic:param()}
+    | {set_versionstamp, term()}
+    | {set_versionstamped, redwall_versionstamp:template(), redwall_versionstamp:template()}.
 
 %% The simulation reads these fields of the state for trace validation.
 %% See `dst/redwall_dst_trace.erl'. Trace validation also reads the field
@@ -786,7 +801,8 @@ clear_old_idempotency_records(State) ->
 
 %% The batch has the commit version `LSN'. The process sends the LSN to
 %% the members also when the Resolver admits no transaction.
-resolve_batch(LSN, Batch, ClosedAt, State = #state{options = Options, last = Last}) ->
+resolve_batch(LSN, OpenBatch, ClosedAt, State = #state{options = Options, last = Last}) ->
+    Batch = complete_batch(OpenBatch, LSN, 0, maps:get(stamp_index, Options, true)),
     ResolverParts = [ResolverPart || {_From, ResolverPart, _Entry} <- Batch],
     {Results, History} =
         redwall_resolver:resolve(ResolverParts, LSN, State#state.history, Options),
@@ -817,8 +833,7 @@ admit_transactions([], [], _LSN, _Index, Admitted) ->
 admit_transactions([Transaction | Batch], [committed | Results], LSN, Index, Admitted) ->
     {From, _ResolverPart, Entry} = Transaction,
     {Clients, Entries} = Admitted,
-    Stamped = set_versionstamps(Entry, LSN, Index),
-    WithTransaction = {[{Index, From} | Clients], [Stamped | Entries]},
+    WithTransaction = {[{Index, From} | Clients], [Entry | Entries]},
     admit_transactions(Batch, Results, LSN, Index + 1, WithTransaction);
 admit_transactions([Transaction | Batch], [Rejected | Results], LSN, Index, Admitted) ->
     {From, _ResolverPart, _Entry} = Transaction,
@@ -827,16 +842,30 @@ admit_transactions([Transaction | Batch], [Rejected | Results], LSN, Index, Admi
     WithoutTransaction = {Clients, [no_transaction | Entries]},
     admit_transactions(Batch, Results, LSN, Index + 1, WithoutTransaction).
 
-%% Replaces each `{set_versionstamp, Key}' of the entry of a committed
-%% transaction with a `set' of `{CommitVersion, Index}'.
-set_versionstamps(Entry, LSN, Index) when is_list(Entry) ->
-    [set_versionstamp(Mutation, LSN, Index) || Mutation <- Entry];
-set_versionstamps(Entry, _LSN, _Index) ->
-    Entry.
+%% Replaces the entry `{incomplete, Mutations}' of each transaction with a
+%% versionstamp by its mutations with the versionstamp, and adds the written
+%% keys to the part for the Resolver. `Index' is the index of the first
+%% transaction of the list in the batch. A rejected transaction has an index too,
+%% so the versionstamp does not depend on the result of the Resolver.
+complete_batch([], _LSN, _Index, _StampIndex) ->
+    [];
+complete_batch([{From, ResolverPart, {incomplete, Mutations}} | Batch], LSN, Index, StampIndex) ->
+    Stamp =
+        case StampIndex of
+            true -> {LSN, Index};
+            false -> {LSN, 0}
+        end,
+    Entry = [complete_mutation(Mutation, Stamp) || Mutation <- Mutations],
+    Completed = {From, ResolverPart#{writes := written_keys(Entry, [])}, Entry},
+    [Completed | complete_batch(Batch, LSN, Index + 1, StampIndex)];
+complete_batch([Transaction | Batch], LSN, Index, StampIndex) ->
+    [Transaction | complete_batch(Batch, LSN, Index + 1, StampIndex)].
 
-set_versionstamp({set_versionstamp, Key}, LSN, Index) ->
-    {set, Key, {LSN, Index}};
-set_versionstamp(Mutation, _LSN, _Index) ->
+complete_mutation({set_versionstamp, Key}, Stamp) ->
+    {set, Key, Stamp};
+complete_mutation({set_versionstamped, Key, Value}, Stamp) ->
+    {set, redwall_versionstamp:complete(Key, Stamp), redwall_versionstamp:complete(Value, Stamp)};
+complete_mutation(Mutation, _Stamp) ->
     Mutation.
 
 rejection_error(conflict) ->
@@ -991,8 +1020,12 @@ confirm_queue(_Id, State = #state{read_queue = Queue}) ->
     confirm(lists:reverse(Queue), State#state{read_round = undefined, read_queue = []}).
 
 %% The part of a transaction that the Resolver needs, and the body of the
-%% record. A set and a clear of a key are writes of the key for the
+%% record. A set, a clear and an atomic operation are writes of the key for the
 %% Resolver. A clear of a range is a write range.
+%%
+%% The body of a transaction with a versionstamp is `{incomplete, Mutations}',
+%% and its part for the Resolver has no written key. `complete_batch/4' completes
+%% both when the batch has its commit version.
 split_transaction(Transaction) when is_map(Transaction) ->
     Sets = [{set, Key, Value} || {Key, Value} <- maps:get(writes, Transaction, [])],
     Mutations = Sets ++ maps:get(mutations, Transaction, []),
@@ -1000,12 +1033,19 @@ split_transaction(Transaction) when is_map(Transaction) ->
         read_version => maps:get(read_version, Transaction, 0),
         reads => maps:get(reads, Transaction, []),
         read_ranges => maps:get(read_ranges, Transaction, []),
-        writes => written_keys(Mutations, []),
+        writes => [],
         write_ranges => [{Begin, End} || {clear_range, Begin, End} <- Mutations]
     },
-    {ResolverPart, Mutations};
+    case lists:any(fun has_versionstamp/1, Mutations) of
+        true -> {ResolverPart, {incomplete, Mutations}};
+        false -> {ResolverPart#{writes := written_keys(Mutations, [])}, Mutations}
+    end;
 split_transaction(Entry) ->
     {#{read_version => 0, reads => [], writes => []}, Entry}.
+
+has_versionstamp({set_versionstamp, _Key}) -> true;
+has_versionstamp({set_versionstamped, _Key, _Value}) -> true;
+has_versionstamp(_Mutation) -> false.
 
 written_keys([], Keys) ->
     lists:reverse(Keys);
@@ -1013,7 +1053,7 @@ written_keys([Mutation | Rest], Keys) ->
     case Mutation of
         {set, Key, _Value} ->
             written_keys(Rest, [Key | Keys]);
-        {set_versionstamp, Key} ->
+        {atomic, Key, _Op, _Param} ->
             written_keys(Rest, [Key | Keys]);
         {clear, Key} ->
             written_keys(Rest, [Key | Keys]);

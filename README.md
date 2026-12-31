@@ -229,6 +229,8 @@ the complete interface.
 | [Futures](docs/client.md#futures) | A read, a commit and `on_error/2` return a future, as in erlfdb. A transaction can start several reads before it waits for the first one |
 | [Watches](docs/client.md#watches) | `redwall:watch/2` returns a future that becomes ready when the value of a key changes, as a watch of FoundationDB does |
 | [Select](docs/storage-server.md#select) | `redwall:select/4` evaluates an ETS match spec on a key range in the StorageServer. FoundationDB has no such read |
+| [Atomic operations](docs/client.md#atomic-operations) | An atomic operation, for example `redwall:add/3`, changes a value without a read. Two transactions with an atomic operation on one key do not conflict |
+| [Versionstamps](docs/client.md#versionstamps) | The database puts the commit version of a transaction in a key, in a value, or in both with `redwall:set_versionstamped_key_value/3` |
 | [Idempotency ids](docs/client.md#idempotency-ids) | A transaction whose commit has no answer is not applied a second time |
 
 ### Clusters and operations
@@ -286,8 +288,8 @@ Each module also has its design in its module documentation.
 
 | Level | What it checks | Command |
 |---|---|---|
-| Unit tests | Each module, and clusters on one node, on two Erlang nodes and on four Erlang nodes. 157 tests | `make test` |
-| Mutations | The 8 unit tests with random inputs that VERIFIED.md names can fail. Each of 10 changes of the source makes one of these tests fail | `make mutations` |
+| Unit tests | Each module, and clusters on one node, on two Erlang nodes and on four Erlang nodes. 169 tests | `make test` |
+| Mutations | The 11 unit tests with random inputs that VERIFIED.md names can fail. Each of 16 changes of the source makes one of these tests fail | `make mutations` |
 | Unit tests of `redwall_peace`, `redwall_ra` and `redwall_postgres` | The coordinated state in a peace cluster, on one node, on two Erlang nodes and on three Erlang nodes. The coordinated state in a ra cluster, on one node and on three Erlang nodes. The coordinated state in PostgreSQL, on one node and on three Erlang nodes, and with a failover of PostgreSQL. | `make coordinators` |
 | Unit tests of `redwall_erlfdb` | The coordinated state in FoundationDB, on one node and on three Erlang nodes. | `make coordinators-erlfdb` |
 | Simulation | The whole system under the scheduler and the simulated network of [eta](https://github.com/jessestimpson/eta), with kills, partitions, disconnects and delayed messages, with planted defects. | `make dst` |

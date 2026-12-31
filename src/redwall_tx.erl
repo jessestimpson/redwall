@@ -24,9 +24,14 @@
 %%   on.</li>
 %% <li>`{{r, Key}}' and `{{rr, N}, Begin, End}': the read conflict keys and
 %%   the read conflict ranges.</li>
-%% <li>`{{w, Key}, {set, Value} | clear}': the last write of each key, for
-%%   the reads of the same transaction.</li>
+%% <li>`{{w, Key}, Change}': the change of each written key, for the reads of
+%%   the same transaction. `Change' is `{set, Value}', `clear', `{atomic,
+%%   Operations}' for atomic operations on a value that the transaction does
+%%   not know, or `unreadable' for a value with a versionstamp.</li>
 %% <li>`{{cr, N}, Begin, End}': the cleared key ranges.</li>
+%% <li>`{{vs, N}, Low, High}': the lowest and the highest key that a
+%%   versionstamped key of the transaction can become.</li>
+%% <li>`{tx_id, N}': the last result of `get_next_tx_id/1'.</li>
 %% <li>`{{m, N}, Mutation}': the mutations in their order.</li>
 %% <li>`{{watch, Reference}, Key, Value, Pid}': a watch that waits for the
 %%   commit, and `{has_watches, true}'. `Value' is `{pending, Future}'
@@ -42,7 +47,8 @@
 
 -export([create/1, delete/1, set_option/2, read_latest/2]).
 -export([get/2, get_range/4, get_key/2, select/5]).
--export([set/3, clear/2, clear_range/3]).
+-export([set/3, clear/2, clear_range/3, atomic_op/4]).
+-export([set_versionstamped_key/3, set_versionstamped_value/3, set_versionstamped_key_value/3, get_next_tx_id/1]).
 -export([watch/3, has_watches/1]).
 -export([commit/1, reset/1, cancel/1, on_error/2]).
 -export([get_read_version/1, set_read_version/2, get_committed_version/1, get_versionstamp/1]).
@@ -59,12 +65,23 @@
 %% The changes of a transaction at the start of a range read. The read
 %% returns these changes, and not a later change of the transaction.
 -record(view, {
-    %% The keys that the transaction has set, in the order of the keys.
-    sets :: [{redwall:key(), redwall:value()}],
-    %% The keys that the transaction has set or cleared.
+    %% The keys that the transaction has written, in the order of the keys.
+    changes :: [{redwall:key(), change()}],
+    %% The keys of `changes'.
     written :: gb_sets:set(redwall:key()),
-    cleared :: [{redwall:key(), redwall:key()}]
+    cleared :: [{redwall:key(), redwall:key()}],
+    %% The key ranges that the transaction cannot read, with both keys. See
+    %% "Reads after a versionstamped write" in `redwall'.
+    unreadable :: [{redwall:key(), redwall:key()}]
 }).
+
+%% The change of a written key. The atomic operations are in the reverse
+%% order.
+-type change() ::
+    {set, redwall:value()}
+    | clear
+    | {atomic, [{redwall:key(), redwall_atomic:op(), redwall_atomic:param()}]}
+    | unreadable.
 
 %% The first backoff and the highest backoff, in milliseconds. See "Profiles"
 %% in `redwall'.
@@ -80,6 +97,7 @@
 -define(COMMIT_UNKNOWN_RESULT, 1021).
 -define(COMMIT_UNKNOWN_RESULT_FATAL, 1022).
 -define(TRANSACTION_CANCELLED, 1025).
+-define(ACCESSED_UNREADABLE, 1036).
 -define(PROCESS_BEHIND, 1037).
 
 -spec create(redwall:database()) -> transaction().
@@ -140,22 +158,45 @@ get(TxOrSnapshot, Key) ->
 %% read from a StorageServer adds a read conflict key at its start.
 read_own(Table, Key, AddsConflict) ->
     ok = check_key(Table, Key),
-    case ets:lookup(Table, {w, Key}) of
-        [{_, {set, Value}}] ->
+    case change_of_key(Table, Key) of
+        {set, Value} ->
             {done, {ok, Value}};
-        [{_, clear}] ->
+        clear ->
             {done, not_found};
-        [] ->
-            read_unwritten(Table, Key, AddsConflict)
-    end.
-
-read_unwritten(Table, Key, AddsConflict) ->
-    case is_cleared(Table, Key) of
-        true ->
-            {done, not_found};
-        false ->
+        unreadable ->
+            error({redwall_error, ?ACCESSED_UNREADABLE});
+        {atomic, Operations} ->
+            redwall_future:then(read_stored(Table, Key, AddsConflict), fun(Stored) ->
+                {done, apply_operations(Operations, Stored)}
+            end);
+        none ->
             read_stored(Table, Key, AddsConflict)
     end.
+
+%% The change of the key in this transaction, or `none'.
+-spec change_of_key(ets:tid(), key()) -> change() | none.
+change_of_key(Table, Key) ->
+    case ets:lookup(Table, {w, Key}) of
+        [{_, Change}] ->
+            Change;
+        [] ->
+            change_of_unwritten(Table, Key)
+    end.
+
+change_of_unwritten(Table, Key) ->
+    case {is_in_versionstamped_range(Table, Key), is_cleared(Table, Key)} of
+        {true, _} -> unreadable;
+        {false, true} -> clear;
+        {false, false} -> none
+    end.
+
+%% The value of a key after the atomic operations of the transaction.
+apply_operations(Operations, Stored) ->
+    lists:foldr(
+        fun({_Key, Op, Param}, Existing) -> redwall_atomic:apply(Op, Existing, Param) end,
+        Stored,
+        Operations
+    ).
 
 read_stored(Table, Key, AddsConflict) ->
     Read = read_from_storage(Table, {key, Key}),
@@ -233,12 +274,22 @@ view_of_space(Table) ->
 view(Table, Low, High) ->
     WriteGuards = [{'>=', '$1', {const, Low}}, {'=<', '$1', {const, High}}],
     ClearGuards = [{'=<', '$1', {const, High}}, {'<', {const, Low}, '$2'}],
-    Writes = ets:select(Table, [{{{w, '$1'}, '$2'}, WriteGuards, [{{'$1', '$2'}}]}]),
+    StampGuards = [{'=<', '$1', {const, High}}, {'>=', '$2', {const, Low}}],
+    Changes = ets:select(Table, [{{{w, '$1'}, '$2'}, WriteGuards, [{{'$1', '$2'}}]}]),
+    Versionstamped = ets:select(Table, [{{{vs, '_'}, '$1', '$2'}, StampGuards, [{{'$1', '$2'}}]}]),
     #view{
-        sets = [{Key, Value} || {Key, {set, Value}} <- Writes],
-        written = gb_sets:from_ordset([Key || {Key, _Change} <- Writes]),
-        cleared = ets:select(Table, [{{{cr, '_'}, '$1', '$2'}, ClearGuards, [{{'$1', '$2'}}]}])
+        changes = Changes,
+        written = gb_sets:from_ordset([Key || {Key, _Change} <- Changes]),
+        cleared = ets:select(Table, [{{{cr, '_'}, '$1', '$2'}, ClearGuards, [{{'$1', '$2'}}]}]),
+        unreadable = [{Key, Key} || {Key, unreadable} <- Changes] ++ Versionstamped
     }.
+
+%% Raises 1036 if the range between the bounds has an unreadable key.
+check_readable(#view{unreadable = Unreadable}, {Lower, Upper}) ->
+    case not is_empty(Lower, Upper) andalso lists:any(fun({Low, High}) -> is_above(High, Lower) andalso is_below(Low, Upper) end, Unreadable) of
+        true -> error({redwall_error, ?ACCESSED_UNREADABLE});
+        false -> ok
+    end.
 
 %% With a limit that the result reaches, the read conflict range ends at
 %% the last key of the result, as in FoundationDB.
@@ -325,8 +376,10 @@ add_conflict_below(Table, Found, Key, false) ->
 
 %% The keys between the bounds `Lower' and `Upper' with their values, as
 %% this transaction reads them: the stored keys at the read version that
-%% the transaction has not written and not cleared, and the keys that the
-%% transaction has set. `View' has the changes of the transaction. The
+%% the transaction has not written and not cleared, and the keys with a
+%% value that the transaction has written. `View' has the changes of the
+%% transaction. The operation raises 1036 if the read needs an unreadable
+%% key. A read with a limit does not need the keys after its last key. The
 %% result of the operation is in the order of the keys, or in the reverse
 %% order with `Reverse', and has at most `Limit' keys.
 %%
@@ -335,10 +388,10 @@ add_conflict_below(Table, Found, Key, false) ->
 merged_rows(_Table, _View, {_, Low}, {_, High}, _Reverse, _Limit) when Low > High ->
     {done, []};
 merged_rows(Table, View, Lower, Upper, Reverse, infinity) ->
+    ok = check_readable(View, {Lower, Upper}),
     Read = read_from_storage(Table, {scan, Lower, Upper, #{}}),
     redwall_future:then(Read, fun({ok, Rows}) ->
-        Merged = merge_by_key(own_sets(View, Lower, Upper), unchanged_rows(View, Rows)),
-        {done, in_read_order(Merged, Reverse)}
+        {done, in_read_order(with_changes(View, {Lower, Upper}, Rows), Reverse)}
     end);
 merged_rows(Table, View, Lower, Upper, Reverse, Limit) ->
     case has_change_between(View, Lower, Upper) of
@@ -352,9 +405,11 @@ merged_rows(Table, View, Lower, Upper, Reverse, Limit) ->
     end.
 
 %% The transaction has written or cleared a key between the keys of the
-%% bounds, or one of the two keys.
-has_change_between(#view{written = Written, cleared = Cleared}, {_, Low}, {_, High}) ->
+%% bounds, or one of the two keys. A versionstamped key can also be
+%% there.
+has_change_between(#view{written = Written, cleared = Cleared, unreadable = Unreadable}, {_, Low}, {_, High}) ->
     has_written_between(gb_sets:next(gb_sets:iterator_from(Low, Written)), High) orelse
+        lists:any(fun({First, Last}) -> First =< High andalso Low =< Last end, Unreadable) orelse
         lists:any(fun({Begin, End}) -> Begin =< High andalso Low < End end, Cleared).
 
 has_written_between(none, _High) ->
@@ -363,7 +418,7 @@ has_written_between({Key, _Iterator}, High) ->
     Key =< High.
 
 %% Reads the stored keys in parts, in the order of the read, and merges
-%% each part with the sets of the transaction between the bounds of the
+%% each part with the changes of the transaction between the bounds of the
 %% part, until the result has `Left' keys or the range has no more stored
 %% key. A stored key can be a key that the transaction cleared, so a part
 %% can give fewer keys than the part has.
@@ -373,14 +428,15 @@ merged_parts(Table, View, {Lower, Upper}, Reverse, Left, Merged) ->
     Size = max(2 * Left, 16),
     Scan = {scan, Lower, Upper, #{limit => Size, reverse => Reverse}},
     redwall_future:then(read_from_storage(Table, Scan), fun({ok, Rows}) ->
-        {{PartLower, PartUpper}, Rest} = part_and_rest(Rows, Size, {Lower, Upper}, Reverse),
-        OwnRows = own_sets(View, PartLower, PartUpper),
-        StoredRows = unchanged_rows(View, sort_by_key(Rows)),
-        Part = in_read_order(merge_by_key(OwnRows, StoredRows), Reverse),
+        {PartBounds, Rest} = part_and_rest(Rows, Size, {Lower, Upper}, Reverse),
+        Part = in_read_order(with_changes(View, PartBounds, sort_by_key(Rows)), Reverse),
         case length(Part) >= Left of
             true ->
-                {done, Merged ++ lists:sublist(Part, Left)};
+                Last = lists:sublist(Part, Left),
+                ok = check_readable(View, bounds_to_last(Last, PartBounds, Reverse)),
+                {done, Merged ++ Last};
             false ->
+                ok = check_readable(View, PartBounds),
                 merged_parts(Table, View, Rest, Reverse, Left - length(Part), Merged ++ Part)
         end
     end).
@@ -396,12 +452,63 @@ part_and_rest(Rows, _Size, {Lower, Upper}, true) ->
     {Last, _Value, _Written} = lists:last(Rows),
     {{{incl, Last}, Upper}, {Lower, {excl, Last}}}.
 
+%% No key is between the bounds.
+is_empty({incl, Low}, {incl, High}) ->
+    Low > High;
+is_empty({_, Low}, {_, High}) ->
+    Low >= High.
+
+%% The bounds from the start of a read to its last row.
+bounds_to_last(Rows, {Lower, Upper}, Reverse) ->
+    {Last, _Value} = lists:last(Rows),
+    case Reverse of
+        false -> {Lower, {incl, Last}};
+        true -> {{incl, Last}, Upper}
+    end.
+
 sort_by_key(Rows) ->
     lists:keysort(1, Rows).
 
-%% The stored rows that the transaction has not written and not cleared.
-unchanged_rows(View, Rows) ->
-    [{Key, Value} || {Key, Value, _Written} <- Rows, not is_changed(View, Key)].
+%% The rows between the bounds after the changes of the transaction. `Rows'
+%% has the stored rows in the order of the keys. A key that is unreadable
+%% gives no row, and the caller calls `check_readable/2'.
+with_changes(View = #view{cleared = Cleared}, Bounds, Rows) ->
+    Stored = [{Key, Value} || {Key, Value, _Written} <- Rows, not is_in_ranges(Key, Cleared)],
+    merge_changes(changes_between(View, Bounds), Stored).
+
+merge_changes([], Stored) ->
+    Stored;
+merge_changes([{Key, Change} | Changes], [Row = {Other, _Value} | Stored]) when Other < Key ->
+    [Row | merge_changes([{Key, Change} | Changes], Stored)];
+merge_changes([{Key, Change} | Changes], [Row = {Same, _Value} | Stored]) when Same == Key ->
+    changed_row(Key, Change, Row) ++ merge_changes(Changes, Stored);
+merge_changes([{Key, Change} | Changes], Stored) ->
+    changed_row(Key, Change, none) ++ merge_changes(Changes, Stored).
+
+%% The row of a key after its change, as a list with at most one row. An
+%% atomic operation that does not change the value does not change the
+%% stored form of the key either, for example `1' and `1.0'.
+changed_row(Key, {set, Value}, _Stored) ->
+    [{Key, Value}];
+changed_row(_Key, {atomic, Operations}, Stored) ->
+    case lists:foldr(fun apply_to_row/2, Stored, Operations) of
+        none -> [];
+        Row -> [Row]
+    end;
+changed_row(_Key, _ClearOrUnreadable, _Stored) ->
+    [].
+
+apply_to_row({Key, Op, Param}, Row) ->
+    Existing =
+        case Row of
+            none -> not_found;
+            {_Key, Value} -> {ok, Value}
+        end,
+    case redwall_atomic:apply(Op, Existing, Param) of
+        Existing -> Row;
+        not_found -> none;
+        {ok, New} -> {Key, New}
+    end.
 
 is_changed(#view{written = Written, cleared = Cleared}, Key) ->
     gb_sets:is_element(Key, Written) orelse is_in_ranges(Key, Cleared).
@@ -409,10 +516,9 @@ is_changed(#view{written = Written, cleared = Cleared}, Key) ->
 is_in_ranges(Key, Ranges) ->
     lists:any(fun({Begin, End}) -> Begin =< Key andalso Key < End end, Ranges).
 
-%% The keys that the transaction has set between the bounds, in the order
-%% of the keys.
-own_sets(#view{sets = Sets}, Lower, Upper) ->
-    [Row || Row = {Key, _Value} <- Sets, is_above(Key, Lower), is_below(Key, Upper)].
+%% The changes of the keys between the bounds, in the order of the keys.
+changes_between(#view{changes = Changes}, {Lower, Upper}) ->
+    [Change || Change = {Key, _} <- Changes, is_above(Key, Lower), is_below(Key, Upper)].
 
 is_above(Key, {incl, Bound}) ->
     Key >= Bound;
@@ -443,16 +549,38 @@ select(TxOrSnapshot, Begin, End, MatchSpec, Options) ->
     ok = check_bounds(Table, Begin, End),
     Limit = proplists:get_value(limit, Options, infinity),
     View = view(Table, Begin, End),
-    OwnResults = redwall_storage:select_rows(own_sets(View, {incl, Begin}, {excl, End}), MatchSpec),
+    Bounds = {{incl, Begin}, {excl, End}},
+    ok = check_readable(View, Bounds),
     StorageLimit = select_storage_limit(has_change_in_range(Table, Begin, End), Limit),
-    Stored = read_from_storage(Table, {select, Begin, End, MatchSpec, StorageLimit}),
-    Read = redwall_future:then(Stored, fun({ok, Rows}) ->
-        StoredResults = [Row || Row = {Key, _Result} <- Rows, not is_changed(View, Key)],
-        _ = AddsConflict andalso ets:insert(Table, {{rr, next_seq(Table)}, Begin, End}),
-        Results = [Result || {_Key, Result} <- merge_by_key(OwnResults, StoredResults)],
-        {done, limited(Results, Limit)}
+    OwnRows = read_changed_rows(Table, changes_between(View, Bounds), []),
+    Read = redwall_future:then(OwnRows, fun(Own) ->
+        OwnResults = redwall_storage:select_rows(Own, MatchSpec),
+        Stored = read_from_storage(Table, {select, Begin, End, MatchSpec, StorageLimit}),
+        redwall_future:then(Stored, fun({ok, Rows}) ->
+            StoredResults = [Row || Row = {Key, _Result} <- Rows, not is_changed(View, Key)],
+            _ = AddsConflict andalso ets:insert(Table, {{rr, next_seq(Table)}, Begin, End}),
+            Results = [Result || {_Key, Result} <- merge_by_key(OwnResults, StoredResults)],
+            {done, limited(Results, Limit)}
+        end)
     end),
     finish(Table, Read, Options).
+
+%% An operation with the rows of the changed keys. The operation reads the
+%% stored value of each key with atomic operations, because the
+%% StorageServer evaluates the match spec on the stored values only.
+read_changed_rows(_Table, [], Rows) ->
+    {done, lists:reverse(Rows)};
+read_changed_rows(Table, [{Key, Change = {atomic, _Operations}} | Changes], Rows) ->
+    redwall_future:then(read_from_storage(Table, {key, Key}), fun(Found) ->
+        Stored =
+            case Found of
+                {ok, Value, _Written} -> {Key, Value};
+                not_found -> none
+            end,
+        read_changed_rows(Table, Changes, changed_row(Key, Change, Stored) ++ Rows)
+    end);
+read_changed_rows(Table, [{Key, Change} | Changes], Rows) ->
+    read_changed_rows(Table, Changes, changed_row(Key, Change, none) ++ Rows).
 
 limited(Results, infinity) ->
     Results;
@@ -479,31 +607,123 @@ clear(Tx, Key) ->
     true = ets:insert(Table, [{{w, Key}, clear}, {{m, next_seq(Table)}, {clear, Key}}]),
     fire_watches_of_key(Table, Key, not_found).
 
+%% @doc Adds an atomic operation. The transaction computes the value at
+%% once if it knows the value before the operation. Otherwise a read of the key
+%% reads the stored value and applies the operations.
+-spec atomic_op(transaction(), key(), redwall_atomic:param(), redwall_atomic:op()) -> ok.
+atomic_op(Tx, Key, Param, Op) ->
+    Table = open_table(Tx),
+    ok = check_key(Table, Key),
+    ok = redwall_atomic:check(Op, Param),
+    Before = change_of_key(Table, Key),
+    Written =
+        case atomic_change(Before, Key, Op, Param) of
+            Before -> [];
+            Change -> [{{w, Key}, Change}]
+        end,
+    true = ets:insert(Table, [{{m, next_seq(Table)}, {atomic, Key, Op, Param}} | Written]),
+    change_watches(Table, [{'==', '$2', {const, Key}}], fun(Value) -> redwall_atomic:apply(Op, Value, Param) end).
+
+atomic_change({set, Value}, _Key, Op, Param) ->
+    change_to(redwall_atomic:apply(Op, {ok, Value}, Param));
+atomic_change(clear, _Key, Op, Param) ->
+    change_to(redwall_atomic:apply(Op, not_found, Param));
+atomic_change({atomic, Operations}, Key, Op, Param) ->
+    {atomic, [{Key, Op, Param} | Operations]};
+atomic_change(unreadable, _Key, _Op, _Param) ->
+    unreadable;
+atomic_change(none, Key, Op, Param) ->
+    {atomic, [{Key, Op, Param}]}.
+
+change_to({ok, Value}) ->
+    {set, Value};
+change_to(not_found) ->
+    clear.
+
+-spec set_versionstamped_key(transaction(), key(), value()) -> ok.
+set_versionstamped_key(Tx, Key, Value) ->
+    set_stamped_key(Tx, Key, {none, Value}).
+
+-spec set_versionstamped_key_value(transaction(), key(), value()) -> ok.
+set_versionstamped_key_value(Tx, Key, Value) ->
+    set_stamped_key(Tx, Key, redwall_versionstamp:template(Value)).
+
+%% The key is not known before the commit. The transaction cannot read a key
+%% that the versionstamped key can become. The commit version is above the read
+%% version.
+set_stamped_key(Tx, Key, ValueTemplate) ->
+    Table = open_table(Tx),
+    KeyTemplate = redwall_versionstamp:template(Key),
+    {Low, High} = redwall_versionstamp:bounds(KeyTemplate, lowest_commit_version(Table)),
+    ok = check_key(Table, Low),
+    Guards = [{'>=', '$1', {const, Low}}, {'=<', '$1', {const, High}}],
+    Written = ets:select(Table, [{{{w, '$1'}, '_'}, Guards, ['$1']}]),
+    Seq = next_seq(Table),
+    true = ets:insert(Table, [
+        {{vs, Seq}, Low, High},
+        {{m, Seq}, {set_versionstamped, KeyTemplate, ValueTemplate}}
+        | [{{w, Same}, unreadable} || Same <- Written]
+    ]),
+    ok.
+
+lowest_commit_version(Table) ->
+    case ets:lookup(Table, read_version) of
+        [{_, Version}] -> Version + 1;
+        [] -> 0
+    end.
+
+%% No stored value has the versionstamp of this transaction, so each watch of
+%% the transaction on the key is ready.
+-spec set_versionstamped_value(transaction(), key(), value()) -> ok.
+set_versionstamped_value(Tx, Key, Value) ->
+    Table = open_table(Tx),
+    ok = check_key(Table, Key),
+    Mutation = {set_versionstamped, {none, Key}, redwall_versionstamp:template(Value)},
+    true = ets:insert(Table, [{{w, Key}, unreadable}, {{m, next_seq(Table)}, Mutation}]),
+    change_watches(Table, [{'==', '$2', {const, Key}}], fun(_Value) -> unreadable end).
+
+-spec get_next_tx_id(transaction()) -> 0..65535.
+get_next_tx_id(Tx) ->
+    Table = open_table(Tx),
+    case ets:update_counter(Table, tx_id, 1, {tx_id, -1}) of
+        Id when Id =< 16#ffff -> Id;
+        _ -> error(badarg)
+    end.
+
 %% A watch of the transaction on `Key' with a value other than `New' is
 %% ready.
 fire_watches_of_key(Table, Key, New) ->
-    change_watches(Table, [{'==', '$2', {const, Key}}, {'=/=', '$3', {const, New}}], New).
+    Guards = [{'==', '$2', {const, Key}}, {'=/=', '$3', {const, New}}],
+    change_watches(Table, Guards, fun(_Value) -> New end).
 
 %% The transaction has given the keys of the selected watches another value.
+%% `Change' returns the new value for the value of the watch.
 %% A watch whose value is not known is also selected. The function then waits
 %% for the value, because the watch is ready only if the value differs.
-change_watches(Table, Guards, New) ->
+change_watches(Table, Guards, Change) ->
     Row = {{watch, '$1'}, '$2', '$3', '$4'},
     Watches = ets:select(Table, [{Row, Guards, [{{'$1', '$3', '$4'}}]}]),
-    fire_watches([{MsgRef, Pid} || {MsgRef, Value, Pid} <- Watches, known_value(Value) =/= New], Table).
+    fire_watches([{MsgRef, Pid} || {MsgRef, Value, Pid} <- Watches, is_changed_by(Change, known_value(Value))], Table).
+
+is_changed_by(Change, Value) ->
+    Change(Value) =/= Value.
 
 known_value({pending, Future}) ->
     redwall_future:wait(Future, infinity);
 known_value(Value) ->
     Value.
 
-%% The cleared range replaces the earlier writes of the keys of the range.
+%% The cleared range replaces the earlier writes of the keys of the range. The
+%% keys of a versionstamped key stay unreadable if the cleared range does not
+%% have all of them.
 -spec clear_range(transaction(), key(), key()) -> ok.
 clear_range(Tx, Begin, End) ->
     Table = open_table(Tx),
     ok = check_bounds(Table, Begin, End),
     Guards = [{'>=', '$1', {const, Begin}}, {'<', '$1', {const, End}}],
     _ = ets:select_delete(Table, [{{{w, '$1'}, '_'}, Guards, [true]}]),
+    StampGuards = [{'>=', '$1', {const, Begin}}, {'<', '$2', {const, End}}],
+    _ = ets:select_delete(Table, [{{{vs, '_'}, '$1', '$2'}, StampGuards, [true]}]),
     Seq = next_seq(Table),
     true = ets:insert(Table, [{{cr, Seq}, Begin, End}, {{m, Seq}, {clear_range, Begin, End}}]),
     fire_watches_in_range(Table, Begin, End).
@@ -511,7 +731,7 @@ clear_range(Tx, Begin, End) ->
 %% A watch of the transaction on a key of the range with a value is ready.
 fire_watches_in_range(Table, Begin, End) ->
     Guards = [{'>=', '$2', {const, Begin}}, {'<', '$2', {const, End}}, {'=/=', '$3', not_found}],
-    change_watches(Table, Guards, not_found).
+    change_watches(Table, Guards, fun(_Value) -> not_found end).
 
 %% The function does not wait for the value of the key. `commit/1' waits for
 %% it, and a later change of the key in the transaction waits for it too,
@@ -1048,6 +1268,11 @@ has_change_in_range(Table, Begin, End) ->
 is_cleared(Table, Key) ->
     Guards = [{'=<', '$1', {const, Key}}, {'<', {const, Key}, '$2'}],
     ets:select_count(Table, [{{{cr, '_'}, '$1', '$2'}, Guards, [true]}]) > 0.
+
+%% A versionstamped key of the transaction can become the key.
+is_in_versionstamped_range(Table, Key) ->
+    Guards = [{'=<', '$1', {const, Key}}, {'=<', {const, Key}, '$2'}],
+    ets:select_count(Table, [{{{vs, '_'}, '$1', '$2'}, Guards, [true]}]) > 0.
 
 limit_option(Options) ->
     case proplists:get_value(limit, Options, 0) of

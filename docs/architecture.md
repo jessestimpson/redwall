@@ -140,5 +140,5 @@ FoundationDB source.
 | Topic | redwall | FoundationDB |
 |---|---|---|
 | Key | An Erlang term, in the order of Erlang terms | A byte string |
-| Mutations | The set of a key, the clear of a key and the clear of a key range | More mutations, for example atomic operations and versionstamps |
+| Mutations | The set of a key, the clear of a key, the clear of a key range, the atomic operations, and a set with a versionstamp in the key, in the value or in both | The same mutations, except the set with a versionstamp in both |
 | StorageServer of a read | A hash of the read version selects the first one | A model of the latency of each one selects it. The client sends a second request to another one when the first is slow |

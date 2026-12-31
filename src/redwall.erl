@@ -28,8 +28,8 @@
 %%   on.</li>
 %% <li>`{{r, Key}}' and `{{rr, N}, Begin, End}': the read conflict keys and
 %%   the read conflict ranges.</li>
-%% <li>`{{w, Key}, {set, Value} | clear}': the last write of each key, for
-%%   the reads of the same transaction.</li>
+%% <li>`{{w, Key}, Change}': the change of each written key, for the reads of
+%%   the same transaction.</li>
 %% <li>`{{cr, N}, Begin, End}': the cleared key ranges.</li>
 %% <li>`{{m, N}, Mutation}': the mutations in their order.</li>
 %% </ul>
@@ -51,6 +51,89 @@
 %% <li>A read that waits for a process returns a future. See "Futures"
 %%   below.</li>
 %% </ul>
+%%
+%% == Atomic operations ==
+%%
+%% An atomic operation changes the value of a key without a read of the key by
+%% the client. The transaction gets no read conflict key, so two transactions
+%% with an atomic operation on one key do not conflict with each other. The
+%% operation is a write of the key, so a transaction that reads the key conflicts
+%% with it.
+%%
+%% ```
+%% ok = redwall:add(Tx, [counter], 1),
+%% ok = redwall:add(Tx, [fdb_counter], <<1:64/little>>)
+%% '''
+%%
+%% `add/3', `bit_and/3', `bit_or/3', `bit_xor/3', `min/3' and `max/3' take an
+%% integer or a binary. `byte_min/3' and `byte_max/3' take a binary.
+%% `atomic_op/4' also has the operations `append_if_fits' and
+%% `compare_and_clear'. {@link redwall_atomic} describes each operation.
+%%
+%% <ul>
+%% <li>With a binary, the operation gives the result of FoundationDB.</li>
+%% <li>With an integer, the value of the key is an Erlang integer. This is a
+%%   difference from erlfdb, which encodes the integer as a binary of 8
+%%   bytes.</li>
+%% <li>An operation does not change a value of another type, for example a
+%%   binary value with an integer argument. The client gets no error.</li>
+%% <li>A read after the operation in the same transaction returns the value with
+%%   the operation. The read can need the stored value. It then adds a read
+%%   conflict key as another read does. A read of a snapshot adds none.</li>
+%% <li>A transaction that is committed and gets the error 1021 can be applied
+%%   twice by `transactional/2'. An `add' is then applied twice. An idempotency
+%%   id prevents this. See "Idempotency".</li>
+%% </ul>
+%%
+%% == Versionstamps ==
+%%
+%% The versionstamp of a transaction is its commit version and its index in the
+%% batch. No other transaction has the same versionstamp, and the versionstamps
+%% are in the order of the commits. The database puts the versionstamp in the key
+%% or in the value at the commit:
+%%
+%% ```
+%% Stamp = redwall_versionstamp:incomplete(),
+%% ok = redwall:set_versionstamped_key(Tx, [log, Stamp], Entry),
+%% ok = redwall:set_versionstamped_value(Tx, [last_change], Stamp),
+%% ok = redwall:set_versionstamped_key_value(Tx, [queue, Stamp], {job, Stamp})
+%% '''
+%%
+%% The committed term has `{versionstamp, CommitVersion, Index}' in the place of
+%% `Stamp'. `set_versionstamped_key_value/3' puts one versionstamp in the key and
+%% in the value of one mutation. FoundationDB has no such operation. A template is
+%% a term with one incomplete versionstamp, or a binary in the format of
+%% FoundationDB. See {@link redwall_versionstamp}.
+%%
+%% <ul>
+%% <li>Two versionstamped keys of one transaction have the same versionstamp. If
+%%   the other elements of the keys are also the same, the second key replaces the
+%%   first one. `redwall_versionstamp:incomplete/1' with `get_next_tx_id/1' gives
+%%   different keys.</li>
+%% <li>The order of the versionstamps ends at a reset of the database (see
+%%   {@link redwall_recovery}). A reset removes every key, and the later commit
+%%   versions can be below the earlier ones.</li>
+%% </ul>
+%%
+%% == Reads after a versionstamped write ==
+%%
+%% The client does not know the versionstamp before the commit. A read in the
+%% same transaction raises 1036, `accessed_unreadable', as in FoundationDB, if it
+%% needs one of these keys:
+%%
+%% <ul>
+%% <li>The key of `set_versionstamped_value/3', until the transaction sets or
+%%   clears the key.</li>
+%% <li>A key that a versionstamped key of the transaction can become. These are
+%%   the keys from the template with the version after the read version to the
+%%   template with the highest version. If the read version is not known at the
+%%   time of the write, the keys start at version 0. A `clear_range/3' of all of
+%%   these keys makes them readable.</li>
+%% </ul>
+%%
+%% A range read with a limit does not need the keys after its last key. A read of
+%% a snapshot also raises the error. FoundationDB has transaction options that
+%% turn the error off, and redwall has none.
 %%
 %% == Futures ==
 %%
@@ -277,6 +360,8 @@
 %% <li>1025, `transaction_cancelled'.</li>
 %% <li>1032, `too_many_watches', and 1101, `operation_cancelled', for a
 %%   cancelled future.</li>
+%% <li>1036, `accessed_unreadable': a read needs a key with a versionstamp of
+%%   the same transaction. `on_error/2' raises it again.</li>
 %% <li>1037, `process_behind': the Proxy does not answer, or no
 %%   StorageServer is alive. The
 %%   transaction is not committed. FoundationDB has this code for a StorageServer that is
@@ -376,8 +461,7 @@
 %% <li>`get_range/4' has the options `limit', `reverse' and `snapshot'
 %%   of erlfdb. A database with the kind `any' has no key selectors. See
 %%   the documentation of `get_range/4' and of `get_key/2'.</li>
-%% <li>The module has no atomic operations, no versionstamped keys and
-%%   values, no tenants and no `get_last_error/0'. The only transaction
+%% <li>The module has no tenants and no `get_last_error/0'. The only transaction
 %%   option is `automatic_idempotency'.</li>
 %% <li>A database is a Proxy and a list of StorageServers that the caller
 %%   names. redwall has no process that tells a client which Proxy and
@@ -407,6 +491,8 @@
 -export([open/0, open/1, profile/1, create_transaction/1, transactional/2, snapshot/1]).
 -export([get/2, get_range/3, get_range/4, get_key/2, select/4, select/5]).
 -export([set/3, clear/2, clear_range/3]).
+-export([add/3, bit_and/3, bit_or/3, bit_xor/3, min/3, max/3, byte_min/3, byte_max/3, atomic_op/4]).
+-export([set_versionstamped_key/3, set_versionstamped_value/3, set_versionstamped_key_value/3, get_next_tx_id/1]).
 -export([get_range_startswith/2, get_range_startswith/3, clear_range_startswith/2]).
 -export([commit/1, reset/1, cancel/1, cancel/2, on_error/2, wait/1, wait/2, set_option/2]).
 -export([watch/2, watch/3, get_and_watch/2, set_and_watch/3, clear_and_watch/2, has_watches/1]).
@@ -958,8 +1044,7 @@ get_range(TxOrSnapshot, Begin, End) ->
 %% with the kind `any', a tuple is a key.
 %%
 %% <ul>
-%% <li>The function returns the sets and the clears of this
-%%   transaction.</li>
+%% <li>The function returns the changes of this transaction.</li>
 %% <li>The StorageServer reads only the keys of the result, and the key
 %%   after them: it applies the limit and the order. If the transaction
 %%   has changed a key of the range, the client reads the stored keys in
@@ -1001,8 +1086,7 @@ get_range(TxOrSnapshot, Begin, End, Options) when is_list(Options) ->
 %%   lowest bound of the kind: `[]' or `<<>>'. A key selector that names
 %%   a key after the last key gives the highest bound: `<<>>' for the
 %%   kind `list', and `<<255>>' for the kind `binary'.</li>
-%% <li>The function sees the sets and the clears of this
-%%   transaction.</li>
+%% <li>The function sees the changes of this transaction.</li>
 %% <li>A transaction gets a read conflict range for the keys between the
 %%   key of the selector and the result, with both keys. A snapshot gets
 %%   none.</li>
@@ -1058,7 +1142,9 @@ select(TxOrSnapshot, Begin, End, MatchSpec) ->
 %%   `get_range/3' does. A write of another transaction to a key of the
 %%   range that does not match is a conflict too, because the write can
 %%   make the key match.</li>
-%% <li>The function sees the sets and the clears of this transaction.</li>
+%% <li>The function sees the changes of this transaction. It reads the stored
+%%   value of each key of the range with an atomic operation of this transaction,
+%%   one key after the other.</li>
 %% <li>`Options' is a list. `{limit, N}' returns the first `N' results. To
 %%   continue, a caller starts the next call at the last key, and
 %%   excludes that key with a guard of the match spec. With `{wait,
@@ -1089,6 +1175,101 @@ clear(?IS_TX = Tx, Key) ->
 -spec clear_range(transaction(), key(), key()) -> ok.
 clear_range(?IS_TX = Tx, Begin, End) ->
     redwall_tx:clear_range(Tx, Begin, End).
+
+%% @doc Adds an integer to the value. See "Atomic operations"
+%% in the module documentation.
+-spec add(transaction(), key(), integer() | binary()) -> ok.
+add(Tx, Key, Param) ->
+    atomic_op(Tx, Key, Param, add).
+
+%% @doc Performs a bitwise AND on the value. See "Atomic operations"
+%% in the module documentation.
+-spec bit_and(transaction(), key(), integer() | binary()) -> ok.
+bit_and(Tx, Key, Param) ->
+    atomic_op(Tx, Key, Param, bit_and).
+
+%% @doc Performs a bitwise OR on the value. See "Atomic operations"
+%% in the module documentation.
+-spec bit_or(transaction(), key(), integer() | binary()) -> ok.
+bit_or(Tx, Key, Param) ->
+    atomic_op(Tx, Key, Param, bit_or).
+
+%% @doc Performs a bitwise XOR on the value. See "Atomic operations"
+%% in the module documentation.
+-spec bit_xor(transaction(), key(), integer() | binary()) -> ok.
+bit_xor(Tx, Key, Param) ->
+    atomic_op(Tx, Key, Param, bit_xor).
+
+%% @doc Stores the lower of the value and `Param', as integers. See "Atomic operations"
+%% in the module documentation.
+-spec min(transaction(), key(), integer() | binary()) -> ok.
+min(Tx, Key, Param) ->
+    atomic_op(Tx, Key, Param, min).
+
+%% @doc Stores the higher of the value and `Param', as integers. See "Atomic operations"
+%% in the module documentation.
+-spec max(transaction(), key(), integer() | binary()) -> ok.
+max(Tx, Key, Param) ->
+    atomic_op(Tx, Key, Param, max).
+
+%% @doc Stores the lower of two binaries, in the order of the bytes. See "Atomic operations"
+%% in the module documentation.
+-spec byte_min(transaction(), key(), binary()) -> ok.
+byte_min(Tx, Key, Param) ->
+    atomic_op(Tx, Key, Param, byte_min).
+
+%% @doc Stores the higher of two binaries, in the order of the bytes. See "Atomic operations"
+%% in the module documentation.
+-spec byte_max(transaction(), key(), binary()) -> ok.
+byte_max(Tx, Key, Param) ->
+    atomic_op(Tx, Key, Param, byte_max).
+
+%% @doc Performs the atomic operation `Op' on the value of `Key'. See "Atomic
+%% operations" in the module documentation. The function raises `badarg' if
+%% the operation does not accept `Param'. `set_versionstamped_key' and
+%% `set_versionstamped_value' are also operations, as in erlfdb.
+-spec atomic_op(
+    transaction(),
+    key(),
+    redwall_atomic:param(),
+    redwall_atomic:op() | set_versionstamped_key | set_versionstamped_value
+) -> ok.
+atomic_op(?IS_TX = Tx, Key, Param, set_versionstamped_key) ->
+    set_versionstamped_key(Tx, Key, Param);
+atomic_op(?IS_TX = Tx, Key, Param, set_versionstamped_value) ->
+    set_versionstamped_value(Tx, Key, Param);
+atomic_op(?IS_TX = Tx, Key, Param, Op) ->
+    redwall_tx:atomic_op(Tx, Key, Param, Op).
+
+%% @doc Sets a key with the versionstamp of the transaction. `Key' is a template
+%% with one incomplete versionstamp. See "Versionstamps" in the module
+%% documentation. The function raises `badarg' if `Key' is not a template.
+-spec set_versionstamped_key(transaction(), key(), value()) -> ok.
+set_versionstamped_key(?IS_TX = Tx, Key, Value) ->
+    redwall_tx:set_versionstamped_key(Tx, Key, Value).
+
+%% @doc Sets `Key' to a value with the versionstamp of the transaction. `Value'
+%% is a template with one incomplete versionstamp.
+-spec set_versionstamped_value(transaction(), key(), value()) -> ok.
+set_versionstamped_value(?IS_TX = Tx, Key, Value) ->
+    redwall_tx:set_versionstamped_value(Tx, Key, Value).
+
+%% @doc Sets a key with the versionstamp of the transaction to a value with the
+%% same versionstamp. `Key' and `Value' are templates with one incomplete
+%% versionstamp each. FoundationDB and erlfdb have no such function: an
+%% operation of FoundationDB puts the versionstamp in the key or in the value.
+-spec set_versionstamped_key_value(transaction(), key(), value()) -> ok.
+set_versionstamped_key_value(?IS_TX = Tx, Key, Value) ->
+    redwall_tx:set_versionstamped_key_value(Tx, Key, Value).
+
+%% @doc Returns 0 at the first call in the transaction, and the next integer at
+%% each later call. The call number 65,537 raises `badarg'. A transaction with
+%% several versionstamped keys uses the result as the last element of
+%% `redwall_versionstamp:incomplete/1', so that the keys differ. The numbers
+%% start at 0 again after `reset/1'.
+-spec get_next_tx_id(transaction()) -> 0..65535.
+get_next_tx_id(?IS_TX = Tx) ->
+    redwall_tx:get_next_tx_id(Tx).
 
 %% @doc Commits the transaction. A transaction without a mutation sends no
 %% message, and its committed version is -1, as in FoundationDB. The

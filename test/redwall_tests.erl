@@ -37,7 +37,14 @@ client_test_() ->
         fun(Db) -> {timeout, 30, fun() -> futures_after_the_end(Db) end} end,
         fun(Db) -> {timeout, 30, fun() -> futures_next_storage(Db) end} end,
         fun(Db) -> {timeout, 30, fun() -> futures_of_a_watch(Db) end} end,
-        fun(Db) -> {timeout, 60, fun() -> futures_random(Db) end} end
+        fun(Db) -> {timeout, 60, fun() -> futures_random(Db) end} end,
+        fun(Db) -> {timeout, 30, fun() -> atomic_operations(Db) end} end,
+        fun(Db) -> {timeout, 30, fun() -> atomic_conflicts(Db) end} end,
+        fun(Db) -> {timeout, 30, fun() -> versionstamps(Db) end} end,
+        fun(Db) -> {timeout, 30, fun() -> versionstamps_in_a_batch(Db) end} end,
+        fun(Db) -> {timeout, 30, fun() -> unreadable(Db) end} end,
+        fun(Db) -> {timeout, 30, fun() -> watches_of_atomic_operations(Db) end} end,
+        fun(Db) -> {timeout, 60, fun() -> atomic_random(Db) end} end
     ]}.
 
 setup() ->
@@ -1535,6 +1542,436 @@ futures_of_a_watch(Db = {redwall_database, Servers = #{storage := Storage}}) ->
     ?assertEqual(Kept, redwall:wait_for_any([Same, Kept], [{timeout, 5000}])),
     ok = redwall:cancel(Same, [{flush, true}]).
 
+%% Each atomic operation, in the transaction and after the commit.
+atomic_operations(Db) ->
+    Cases = [
+        {fun redwall:add/3, 5, 3, 8},
+        {fun redwall:bit_and/3, 6, 3, 2},
+        {fun redwall:bit_or/3, 6, 3, 7},
+        {fun redwall:bit_xor/3, 6, 3, 5},
+        {fun redwall:min/3, 6, 3, 3},
+        {fun redwall:max/3, 6, 3, 6},
+        {fun redwall:byte_min/3, <<"b">>, <<"ab">>, <<"ab">>},
+        {fun redwall:byte_max/3, <<"b">>, <<"ab">>, <<"b">>},
+        {fun(Tx, Key, Param) -> redwall:atomic_op(Tx, Key, Param, append_if_fits) end, <<"b">>, <<"ab">>, <<"bab">>},
+        {fun(Tx, Key, Param) -> redwall:atomic_op(Tx, Key, Param, compare_and_clear) end, {a, 1}, {a, 1}, not_found}
+    ],
+    lists:foreach(
+        fun({Op, Before, Param, After}) ->
+            ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, k, Before) end),
+            redwall:transactional(Db, fun(Tx) ->
+                ok = Op(Tx, k, Param),
+                ?assertEqual(After, redwall:wait(redwall:get(Tx, k)))
+            end),
+            ?assertEqual(After, redwall:transactional(Db, fun(Tx) -> redwall:wait(redwall:get(Tx, k)) end))
+        end,
+        Cases
+    ),
+    %% An operation after a set, after a clear and after another operation.
+    redwall:transactional(Db, fun(Tx) ->
+        ok = redwall:set(Tx, a, 1),
+        ok = redwall:add(Tx, a, 1),
+        ok = redwall:clear(Tx, b),
+        ok = redwall:add(Tx, b, 5),
+        ok = redwall:add(Tx, c, 7),
+        ok = redwall:add(Tx, c, 7),
+        ?assertEqual([{a, 2}, {b, 5}, {c, 14}], redwall:get_range(Tx, a, d))
+    end),
+    ?assertEqual([{a, 2}, {b, 5}, {c, 14}], redwall:transactional(Db, fun(Tx) -> redwall:get_range(Tx, a, d) end)),
+    Tx = redwall:create_transaction(Db),
+    ?assertError(badarg, redwall:add(Tx, k, 1.5)),
+    ?assertError(badarg, redwall:byte_min(Tx, k, 1)),
+    ?assertError(badarg, redwall:atomic_op(Tx, k, 1, unknown)),
+    ?assert(redwall:is_read_only(Tx)).
+
+%% Two transactions with an operation on one key commit. A transaction that
+%% reads the key conflicts with an operation. A read after an operation of the
+%% same transaction adds a conflict, and a read of a snapshot does not.
+atomic_conflicts(Db) ->
+    ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, k, 0) end),
+    Open = fun(Fun) ->
+        Tx = redwall:create_transaction(Db),
+        _ = redwall:wait(redwall:get_read_version(Tx)),
+        ok = redwall:add(Tx, k, 1),
+        _ = Fun(Tx),
+        Tx
+    end,
+    Blind = [Open(fun(_) -> ok end) || _ <- [1, 2, 3]],
+    Snapshot = Open(fun(Tx) -> 1 = redwall:wait(redwall:get(redwall:snapshot(Tx), k)) end),
+    Reader = Open(fun(Tx) -> 1 = redwall:wait(redwall:get(Tx, k)) end),
+    [ok = redwall:wait(redwall:commit(Tx)) || Tx <- Blind ++ [Snapshot]],
+    ?assertError({redwall_error, 1020}, redwall:wait(redwall:commit(Reader))),
+    ?assertEqual(4, redwall:transactional(Db, fun(Tx) -> redwall:wait(redwall:get(Tx, k)) end)).
+
+%% The versionstamp of a key and of a value is the versionstamp of the
+%% transaction.
+versionstamps({redwall_database, Servers}) ->
+    Db = redwall:open(Servers#{keys => list}),
+    Stamp = redwall_versionstamp:incomplete(),
+    Tx = redwall:create_transaction(Db),
+    ok = redwall:set_versionstamped_key(Tx, [a, Stamp], v),
+    ok = redwall:set_versionstamped_value(Tx, [b], {v, Stamp}),
+    ok = redwall:set_versionstamped_key_value(Tx, [c, Stamp], {v, Stamp}),
+    [ok = redwall:set_versionstamped_key(Tx, [d, redwall_versionstamp:incomplete(redwall:get_next_tx_id(Tx))], I) || I <- [x, y]],
+    ok = redwall:set_versionstamped_key_value(Tx, [e, <<"k">>, Stamp], <<"v", 0:80, 1:32/little>>),
+    ok = redwall:wait(redwall:commit(Tx)),
+    <<Version:64, Index:16>> = redwall:get_versionstamp(Tx),
+    ?assertEqual(Version, redwall:get_committed_version(Tx)),
+    Complete = {versionstamp, Version, Index},
+    ?assertEqual(
+        [
+            {[a, Complete], v},
+            {[b], {v, Complete}},
+            {[c, Complete], {v, Complete}},
+            {[d, {versionstamp, Version, Index, 0}], x},
+            {[d, {versionstamp, Version, Index, 1}], y},
+            {[e, <<"k">>, Complete], <<"v", Version:64, Index:16>>}
+        ],
+        redwall:transactional(Db, fun(T) -> redwall:get_range(T, [], <<>>) end)
+    ),
+    %% A key and a value in the format of FoundationDB, and the operations of
+    %% `atomic_op/4'.
+    Binaries = redwall:open(Servers#{keys => binary}),
+    Tx2 = redwall:create_transaction(Binaries),
+    ok = redwall:atomic_op(Tx2, <<"k", 0:80, 1:32/little>>, v, set_versionstamped_key),
+    ok = redwall:atomic_op(Tx2, <<"z">>, <<0:80, 0:32>>, set_versionstamped_value),
+    ?assertError(badarg, redwall:set_versionstamped_key(Tx2, [Stamp], v)),
+    ?assertError(badarg, redwall:set_versionstamped_key(Tx2, <<"k">>, v)),
+    ?assertError(badarg, redwall:set_versionstamped_value(Tx2, <<"k">>, v)),
+    ?assertError(badarg, redwall:set_versionstamped_key_value(Tx2, <<"k", 0:80, 1:32/little>>, v)),
+    ok = redwall:wait(redwall:commit(Tx2)),
+    Second = redwall:get_versionstamp(Tx2),
+    ?assertEqual(
+        [{<<"k", Second/binary>>, v}, {<<"z">>, Second}],
+        redwall:transactional(Binaries, fun(T) -> redwall:get_range(T, <<>>, <<255>>) end)
+    ),
+    %% A write of a versionstamped key conflicts with a read of its range.
+    Reader = redwall:create_transaction(Db),
+    _ = redwall:get_range_startswith(Reader, [a]),
+    ok = redwall:set(Reader, [r], 1),
+    ok = redwall:transactional(Db, fun(T) -> redwall:set_versionstamped_key(T, [a, Stamp], w) end),
+    ?assertError({redwall_error, 1020}, redwall:wait(redwall:commit(Reader))).
+
+%% 200 processes commit at the same time, so a batch has several
+%% transactions. Each key and value have the versionstamp that
+%% `get_versionstamp/1' returns.
+versionstamps_in_a_batch(Db) ->
+    Stamp = redwall_versionstamp:incomplete(),
+    Self = self(),
+    Pids = [
+        spawn_link(fun() ->
+            receive
+                go -> ok
+            end,
+            Tx = redwall:create_transaction(Db),
+            ok = redwall:set_versionstamped_key_value(Tx, [log, Stamp], {I, Stamp}),
+            ok = redwall:wait(redwall:commit(Tx)),
+            <<Version:64, Index:16>> = redwall:get_versionstamp(Tx),
+            Self ! {self(), {[log, {versionstamp, Version, Index}], {I, {versionstamp, Version, Index}}}}
+        end)
+     || I <- lists:seq(1, 200)
+    ],
+    [Pid ! go || Pid <- Pids],
+    Rows = [
+        receive
+            {Pid, Row} -> Row
+        end
+     || Pid <- Pids
+    ],
+    ?assertEqual(200, length(lists:usort([Key || {Key, _} <- Rows]))),
+    ?assertEqual(lists:sort(Rows), redwall:transactional(Db, fun(Tx) -> redwall:get_range(Tx, [log], [log | <<>>]) end)),
+    ?assert(lists:any(fun({[log, {versionstamp, _, Index}], _}) -> Index > 0 end, Rows)).
+
+%% The reads that raise 1036 after a versionstamped write.
+unreadable({redwall_database, Servers}) ->
+    Db = redwall:open(Servers#{keys => list}),
+    ok = redwall:transactional(Db, fun(T) -> [redwall:set(T, [I], I) || I <- [1, 2, 3, 4]], ok end),
+    Stamp = redwall_versionstamp:incomplete(),
+    Tx = redwall:create_transaction(Db),
+    Version = redwall:wait(redwall:get_read_version(Tx)),
+    ok = redwall:set_versionstamped_value(Tx, [3], Stamp),
+    Get = fun(Key) -> redwall:wait(redwall:get(Tx, Key)) end,
+    ?assertError({redwall_error, 1036}, Get([3])),
+    ?assertError({redwall_error, 1036}, redwall:wait(redwall:get(redwall:snapshot(Tx), [3]))),
+    ?assertError({redwall_error, 1036}, redwall:get_range(Tx, [], <<>>)),
+    ?assertError({redwall_error, 1036}, redwall:select(Tx, [], <<>>, [{{'$1', '_'}, [], ['$1']}])),
+    ?assertError({redwall_error, 1036}, redwall:watch(Tx, [3])),
+    ?assertEqual([{[1], 1}, {[2], 2}], redwall:get_range(Tx, [], <<>>, [{limit, 2}])),
+    ?assertError({redwall_error, 1036}, redwall:get_range(Tx, [], <<>>, [{limit, 3}])),
+    ?assertEqual([{[4], 4}], redwall:get_range(Tx, [], <<>>, [{limit, 1}, {reverse, true}])),
+    ok = redwall:add(Tx, [3], 1),
+    ?assertError({redwall_error, 1036}, Get([3])),
+    ok = redwall:clear(Tx, [3]),
+    ?assertEqual(not_found, Get([3])),
+    %% The keys that a versionstamped key can become.
+    ok = redwall:set_versionstamped_key(Tx, [2, Stamp], v),
+    ?assertEqual(not_found, Get([2, {versionstamp, Version, 0}])),
+    ?assertError({redwall_error, 1036}, Get([2, {versionstamp, Version + 1, 0}])),
+    ?assertError({redwall_error, 1036}, redwall:get_range(Tx, [2], [3])),
+    ?assertEqual([{[3], 3}], redwall:transactional(Db, fun(T) -> redwall:get_range(T, [3], [4]) end)),
+    ok = redwall:clear_range(Tx, [2], [3]),
+    ?assertEqual([], redwall:get_range(Tx, [2], [3])),
+    ?assertError({redwall_error, 1036}, redwall:on_error(Tx, 1036)).
+
+%% A watch of the transaction is ready after an operation that changes its
+%% value, and a watch of another transaction is ready after the commit.
+watches_of_atomic_operations(Db) ->
+    ok = redwall:transactional(Db, fun(Tx) -> [redwall:set(Tx, K, 1) || K <- [a, b, c]], ok end),
+    Other = redwall:transactional(Db, fun(Tx) -> redwall:watch(Tx, a) end),
+    Tx = redwall:create_transaction(Db),
+    [Same, Changed, Stamped] = [redwall:watch(Tx, K) || K <- [a, b, c]],
+    ok = redwall:max(Tx, a, 1),
+    ok = redwall:add(Tx, b, 1),
+    ok = redwall:set_versionstamped_value(Tx, c, redwall_versionstamp:incomplete()),
+    ok = redwall:wait(Changed, [{timeout, 5000}]),
+    ok = redwall:wait(Stamped, [{timeout, 5000}]),
+    ?assertNot(redwall:is_ready(Same)),
+    ok = redwall:wait(redwall:commit(Tx)),
+    ?assertError({timeout, _}, redwall:wait(Other, [{timeout, 200}])),
+    ok = redwall:transactional(Db, fun(T) -> redwall:add(T, a, 1) end),
+    ok = redwall:wait(Other, [{timeout, 5000}]),
+    ok = redwall:wait(Same, [{timeout, 5000}]).
+
+%% 1,000 random transactions with sets, clears, atomic operations and
+%% versionstamped writes. Each read must give the result of the read on a model
+%% of the keys, or raise 1036 if the model has an unreadable key that the read
+%% needs. After the commit, the keys must be the result of the mutations with
+%% the versionstamp of the transaction.
+%%
+%% The model is `{Rows, Unreadable}'. `Rows' has the readable keys, and
+%% `Unreadable' has pairs of a lowest and a highest key.
+atomic_random({redwall_database, Servers}) ->
+    Db = {redwall_database, Servers#{keys => list}},
+    Message = {redwall_database, Servers#{keys => list, direct => false}},
+    _ = rand:seed(exsss, {10, 11, 12}),
+    Raised = lists:sum([atomic_round(lists:nth(Round rem 2 + 1, [Db, Message]), Round) || Round <- lists:seq(1, 1000)]),
+    %% The reads have both results.
+    ?assert(Raised > 1000 andalso Raised < 6000, Raised).
+
+atomic_round(Db, Round) ->
+    Stored = maps:from_list([{atomic_key(), atomic_value()} || _ <- lists:seq(1, 10)]),
+    ok = redwall:transactional(Db, fun(Tx) ->
+        ok = redwall:clear_range(Tx, [], <<>>),
+        maps:foreach(fun(Key, Value) -> redwall:set(Tx, Key, Value) end, Stored)
+    end),
+    Tx = redwall:create_transaction(Db),
+    %% In half of the rounds, the first changes come before the read version.
+    Blind = atomic_changes(Tx, rand:uniform(4) - 1, 0, {{Stored, []}, []}, Round rem 4 < 2),
+    Low = redwall:wait(redwall:get_read_version(Tx)) + 1,
+    {{_Model, Mutations}, Raised} = lists:foldl(
+        fun(_, {State = {Model, _}, Count}) ->
+            case rand:uniform(2) of
+                1 -> {atomic_changes(Tx, 1, Low, State, true), Count};
+                2 -> {State, Count + atomic_read(Tx, Model, Round)}
+            end
+        end,
+        {Blind, 0},
+        lists:seq(1, 16)
+    ),
+    case Mutations of
+        [] ->
+            ok;
+        _ ->
+            ok = redwall:wait(redwall:commit(Tx)),
+            <<Version:64, Index:16>> = redwall:get_versionstamp(Tx),
+            Final = lists:foldr(fun(Mutation, Rows) -> atomic_apply(Mutation, {Version, Index}, Rows) end, Stored, Mutations),
+            ?assertEqual(
+                lists:sort(maps:to_list(Final)),
+                redwall:transactional(Db, fun(T) -> redwall:get_range(T, [], <<>>) end),
+                {Round, Mutations}
+            )
+    end,
+    true = redwall_tx:delete(Tx),
+    Raised.
+
+%% A versionstamped key is `[k, I, Versionstamp]'. The keys with the versions 1
+%% and 1 bsl 60 are below and above the read version.
+atomic_key() ->
+    I = rand:uniform(6),
+    lists:nth(rand:uniform(4), [[k, I], [k, I], [k, I, {versionstamp, 1, 0}], [k, I, {versionstamp, 1 bsl 60, 0}]]).
+
+atomic_value() ->
+    case rand:uniform(2) of
+        1 -> rand:uniform(8);
+        2 -> <<(rand:uniform(8)):8, (rand:uniform(3)):8>>
+    end.
+
+atomic_changes(_Tx, _Count, _Low, State, false) ->
+    State;
+atomic_changes(Tx, Count, Low, State, true) ->
+    lists:foldl(
+        fun(_, {Model, Mutations}) ->
+            Mutation = atomic_mutation(),
+            ok = atomic_perform(Tx, Mutation),
+            {atomic_model(Mutation, Low, Model), [Mutation | Mutations]}
+        end,
+        State,
+        lists:seq(1, Count)
+    ).
+
+atomic_mutation() ->
+    Stamp = redwall_versionstamp:incomplete(),
+    StampedKey = [k, rand:uniform(6), Stamp],
+    case rand:uniform(12) of
+        N when N =< 2 ->
+            {set, atomic_key(), atomic_value()};
+        3 ->
+            {clear, atomic_key()};
+        4 ->
+            [Begin, End] = lists:sort([atomic_key(), atomic_key()]),
+            {clear_range, Begin, End};
+        5 ->
+            {stamped_value, atomic_key(), {v, Stamp}};
+        6 ->
+            {stamped_key, StampedKey, rand:uniform(9)};
+        7 ->
+            {stamped_both, StampedKey, {v, Stamp}};
+        8 ->
+            {atomic, atomic_key(), compare_and_clear, atomic_value()};
+        9 ->
+            {atomic, atomic_key(), append_if_fits, <<"x">>};
+        _ ->
+            Op = lists:nth(rand:uniform(6), [add, bit_and, bit_or, bit_xor, min, max]),
+            {atomic, atomic_key(), Op, atomic_value()}
+    end.
+
+atomic_perform(Tx, {set, Key, Value}) -> redwall:set(Tx, Key, Value);
+atomic_perform(Tx, {clear, Key}) -> redwall:clear(Tx, Key);
+atomic_perform(Tx, {clear_range, Begin, End}) -> redwall:clear_range(Tx, Begin, End);
+atomic_perform(Tx, {atomic, Key, Op, Param}) -> redwall:atomic_op(Tx, Key, Param, Op);
+atomic_perform(Tx, {stamped_value, Key, Value}) -> redwall:set_versionstamped_value(Tx, Key, Value);
+atomic_perform(Tx, {stamped_key, Key, Value}) -> redwall:set_versionstamped_key(Tx, Key, Value);
+atomic_perform(Tx, {stamped_both, Key, Value}) -> redwall:set_versionstamped_key_value(Tx, Key, Value).
+
+%% The keys after the mutation of a committed transaction.
+atomic_apply({set, Key, Value}, _Stamp, Rows) ->
+    Rows#{Key => Value};
+atomic_apply({clear, Key}, _Stamp, Rows) ->
+    maps:remove(Key, Rows);
+atomic_apply({clear_range, Begin, End}, _Stamp, Rows) ->
+    maps:filter(fun(Key, _) -> Key < Begin orelse Key >= End end, Rows);
+atomic_apply({atomic, Key, Op, Param}, _Stamp, Rows) ->
+    Existing =
+        case Rows of
+            #{Key := Value} -> {ok, Value};
+            _ -> not_found
+        end,
+    case redwall_atomic:apply(Op, Existing, Param) of
+        {ok, New} -> Rows#{Key => New};
+        not_found -> maps:remove(Key, Rows)
+    end;
+atomic_apply({stamped_value, Key, {v, _}}, {Version, Index}, Rows) ->
+    Rows#{Key => {v, {versionstamp, Version, Index}}};
+atomic_apply({stamped_key, [k, I, _], Value}, {Version, Index}, Rows) ->
+    Rows#{[k, I, {versionstamp, Version, Index}] => Value};
+atomic_apply({stamped_both, [k, I, _], {v, _}}, {Version, Index}, Rows) ->
+    Rows#{[k, I, {versionstamp, Version, Index}] => {v, {versionstamp, Version, Index}}}.
+
+%% The keys as the transaction reads them after the mutation. A set or a clear
+%% of a key in a range of `Unreadable' makes only that key readable. The model
+%% keeps such a key in `Rows', as `cleared' without a value.
+atomic_model({stamped_value, Key, _}, _Low, {Rows, Unreadable}) ->
+    {maps:remove(Key, Rows), [{Key, Key} | Unreadable]};
+atomic_model({Stamped, [k, I, _], _}, Low, {Rows, Unreadable}) when Stamped =:= stamped_key; Stamped =:= stamped_both ->
+    First = [k, I, {versionstamp, Low, 0}],
+    Last = [k, I, {versionstamp, 16#ffffffffffffffff, 16#ffff}],
+    {maps:filter(fun(Key, _) -> Key < First orelse Key > Last end, Rows), [{First, Last} | Unreadable]};
+atomic_model({clear_range, Begin, End}, _Low, {Rows, Unreadable}) ->
+    Left = [Range || Range = {First, Last} <- Unreadable, First < Begin orelse Last >= End],
+    {maps:filter(fun(Key, _) -> Key < Begin orelse Key >= End end, Rows), Left};
+atomic_model({set, Key, Value}, _Low, {Rows, Unreadable}) ->
+    {Rows#{Key => Value}, Unreadable -- [{Key, Key} || _ <- Unreadable]};
+atomic_model({clear, Key}, _Low, {Rows, Unreadable}) ->
+    {Rows#{Key => cleared}, Unreadable -- [{Key, Key} || _ <- Unreadable]};
+atomic_model(Mutation = {atomic, Key, _, _}, _Low, Model = {Rows, Unreadable}) ->
+    case atomic_get(Key, Model) of
+        unreadable ->
+            Model;
+        not_found ->
+            New = atomic_apply(Mutation, none, maps:remove(Key, Rows)),
+            {maps:merge(#{Key => cleared}, New), Unreadable};
+        _ ->
+            New = atomic_apply(Mutation, none, Rows),
+            {maps:merge(#{Key => cleared}, New), Unreadable}
+    end.
+
+atomic_get(Key, {Rows, Unreadable}) ->
+    case Rows of
+        #{Key := cleared} ->
+            not_found;
+        #{Key := Value} ->
+            Value;
+        _ ->
+            case lists:any(fun({First, Last}) -> First =< Key andalso Key =< Last end, Unreadable) of
+                true -> unreadable;
+                false -> not_found
+            end
+    end.
+
+%% Performs a read. Returns 1 if the read raises 1036, and 0 otherwise.
+atomic_read(Tx, Model = {Rows, _Unreadable}, Round) ->
+    [First, Second] = atomic_bounds(),
+    Limit = rand:uniform(4),
+    Reverse = rand:uniform(2) =:= 1,
+    Readable = [Row || Row = {_, Value} <- lists:sort(maps:to_list(Rows)), Value =/= cleared],
+    InRange = [Row || Row = {Key, _} <- Readable, First =< Key, Key < Second],
+    Ordered =
+        case Reverse of
+            true -> lists:reverse(InRange);
+            false -> InRange
+        end,
+    {Read, Expected, Fun} =
+        case rand:uniform(5) of
+            1 ->
+                {{get, First}, atomic_get(First, Model), fun() -> redwall:wait(redwall:get(Tx, First)) end};
+            2 ->
+                {{get_range, First, Second}, atomic_covered(InRange, First, Second, Model), fun() -> redwall:get_range(Tx, First, Second) end};
+            3 ->
+                Found = lists:sublist(Ordered, Limit),
+                {Begin, End} =
+                    case {length(Found) =:= Limit, Reverse} of
+                        {false, _} -> {First, Second};
+                        {true, false} -> {First, element(1, lists:last(Found))};
+                        {true, true} -> {element(1, lists:last(Found)), Second}
+                    end,
+                Options = [{limit, Limit}, {reverse, Reverse}],
+                {{get_range, First, Second, Options}, atomic_covered(Found, Begin, End, Model), fun() -> redwall:get_range(Tx, First, Second, Options) end};
+            4 ->
+                {Key, _} = hd([Row || Row = {K, _} <- Readable, K >= First] ++ [{<<>>, none}]),
+                {{get_key, First}, atomic_covered(Key, First, Key, Model), fun() -> redwall:wait(redwall:get_key(Tx, redwall_key:first_greater_or_equal(First))) end};
+            5 ->
+                Spec = [{{'$1', '$2'}, [{is_integer, '$2'}], ['$_']}],
+                Results = lists:sublist([Row || Row = {_, Value} <- InRange, is_integer(Value)], Limit),
+                {{select, First, Second, Limit}, atomic_covered(Results, First, Second, Model), fun() -> redwall:select(Tx, First, Second, Spec, [{limit, Limit}]) end}
+        end,
+    Result =
+        try
+            Fun()
+        catch
+            error:{redwall_error, 1036} -> unreadable
+        end,
+    ?assertEqual(Expected, Result, {Round, Read, Model}),
+    case Expected of
+        unreadable -> 1;
+        _ -> 0
+    end.
+
+%% Two keys in their order.
+atomic_bounds() ->
+    case lists:sort([atomic_key(), atomic_key()]) of
+        [Same, Same] -> atomic_bounds();
+        Bounds -> Bounds
+    end.
+
+%% `Result', or `unreadable' if a range of the model has a key from `Begin' to
+%% `End'. No key of the test is the first key of the range of a versionstamped
+%% key.
+atomic_covered(Result, Begin, End, {_Rows, Unreadable}) ->
+    case lists:any(fun({First, Last}) -> First < End andalso Begin =< Last end, Unreadable) of
+        true -> unreadable;
+        false -> Result
+    end.
+
 %% Random transactions that start reads, and write between the starts of the
 %% reads. The transaction then waits for the reads in a random order. Each
 %% result must be the result of the read on a model of the keys at the start
@@ -1573,7 +2010,15 @@ futures_random({redwall_database, Servers}) ->
 
 random_change(Tx, Model) ->
     Key = [k, rand:uniform(20)],
-    case rand:uniform(3) of
+    case rand:uniform(4) of
+        4 ->
+            Param = rand:uniform(1000),
+            ok = redwall:add(Tx, Key, Param),
+            case Model of
+                #{Key := Value} when is_integer(Value) -> Model#{Key => Value + Param};
+                #{Key := _Unchanged} -> Model;
+                _ -> Model#{Key => Param}
+            end;
         1 ->
             Value = {own, rand:uniform(1000)},
             ok = redwall:set(Tx, Key, Value),

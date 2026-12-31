@@ -33,8 +33,8 @@
 %% The body of a record of a Proxy is `{batch, Entries}', with one entry for
 %% each transaction of the batch, in the order of the batch. The entry of a
 %% transaction is a list of mutations (`redwall_epoch:mutation()'): `{set,
-%% Key, Value}', `{clear, Key}' and `{clear_range, Begin, End}'. Another
-%% entry, and a record with another body, contain no mutation. The
+%% Key, Value}', `{clear, Key}', `{clear_range, Begin, End}' and
+%% `{atomic, Key, Op, Param}'. Another entry, and a record with another body, contain no mutation. The
 %% StorageServer applies the mutations of an entry in their order. A clear
 %% adds a version without a value to each key that has a value. A clear of a
 %% range examines the keys of the range. The StorageServer applies the entries
@@ -452,6 +452,8 @@
     wait => boolean(),
     copy_rows => boolean(),
     history_first => boolean(),
+    %% `atomic_base => false' plants a defect. See `redwall_storage_ets'.
+    atomic_base => boolean(),
     rows_first => boolean(),
     %% The time after which the StorageServer answers `timed_out' to a
     %% watch, and the highest number of watches. See "Watches" in the
@@ -1250,7 +1252,7 @@ without_clears(Body, _State) ->
     Body.
 
 sets_of_entry(Entry) when is_list(Entry) ->
-    [Mutation || Mutation <- Entry, element(1, Mutation) =:= set];
+    [Mutation || Mutation <- Entry, not lists:member(element(1, Mutation), [clear, clear_range])];
 sets_of_entry(NoTransaction) ->
     NoTransaction.
 

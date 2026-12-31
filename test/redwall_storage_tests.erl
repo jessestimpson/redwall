@@ -54,7 +54,7 @@ versions_of_equal_keys_test() ->
 %% each change since the call before, and 99 for the rest of a row.
 removal_limit_test() ->
     Store = redwall_storage_ets:new(#{remove_changes => 100}),
-    {store, Data, History, Changes, _, _, _} = Store,
+    {store, Data, History, Changes, _, _, _, _} = Store,
     Write = fun(LSN, Keys) -> redwall_storage_ets:write(Store, LSN, [{set, K, LSN} || K <- Keys]) end,
     Keys = lists:seq(1, 250),
     [ok = Write(LSN, Keys) || LSN <- lists:seq(1, 20)],
@@ -95,7 +95,7 @@ removal_model_test_() ->
 removal_model(Seed) ->
     _ = rand:seed(exsss, Seed),
     Store = redwall_storage_ets:new(#{remove_changes => 1}),
-    {store, Data, History, Changes, _, _, _} = Store,
+    {store, Data, History, Changes, _, _, _, _} = Store,
     Step = fun(_, {LSN, Oldest, Model, Waited}) ->
         case rand:uniform(20) of
             1 ->
@@ -289,7 +289,7 @@ many_versions(Servers) ->
     %% The store of the engine `ets' is a record with its three tables, the
     %% flag of the planted defect `history_first', its counters and the
     %% limit of a removal.
-    Info = #{engine := redwall_storage_ets, durability := memory, store := {store, Data, History, _Changes, true, _Counters, _RemoveChanges}} = redwall_storage:info(Storage),
+    Info = #{engine := redwall_storage_ets, durability := memory, store := {store, Data, History, _Changes, true, _Counters, _RemoveChanges, true}} = redwall_storage:info(Storage),
     ?assertEqual([{a, 2, {set, first}}, {x, 302, {set, 302}}], ets:tab2list(Data)),
     ?assertEqual(299, ets:info(History, size)),
     ?assertEqual([{V, case V rem 10 of 0 -> clear; _ -> {set, V} end} || V <- lists:seq(302, 3, -1)], maps:get(x, redwall_storage:versions(Info))),
@@ -648,7 +648,7 @@ removal_after_window(Servers) ->
         LSN
     end,
     [Commit(lists:seq(1, 1000)) || _ <- lists:seq(1, 4)],
-    #{store := {store, _Data, History, _, _, _, _}} = redwall_storage:info(Storage),
+    #{store := {store, _Data, History, _, _, _, _, _}} = redwall_storage:info(Storage),
     ?assertEqual(3000, ets:info(History, size)),
     Last = lists:last([Commit([0]) || _ <- lists:seq(1, 12)]),
     ?assertMatch(#{oldest := Oldest} when Oldest >= 5, redwall_storage:info(Storage)),

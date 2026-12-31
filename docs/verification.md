@@ -175,6 +175,8 @@ The harness checks these invariants after every step:
 | `range_options_agree` | A `redwall:get_range/4` of a client with the options `reverse` and `limit` returns the rows of `get_range/3` at the same read version in the reverse order, the first rows, and the last rows. `redwall:get_key/2` returns the first key at or above the start of the range, and the last key below its end |
 | `own_writes` | Before the commit, the reads of a transaction return its sets and its clears. After a failed commit, `on_error/2` leaves a transaction without a read version and without a mutation |
 | `coordinators_agree` | In a run with a peace cluster, no two servers have two states of the coordinated state for one index of the log of peace |
+| `atomic_own_write` | In a run with atomic operations, a read of a transaction after its atomic operations returns the value with these operations |
+| `atomic_state` | In a run with atomic operations, the keys of an audit agree with each other and with what the clients observed. See "Runs with atomic operations" |
 | `watch_change` | In a run with watches, the read of a client after a ready future returns another value than the value of the watch |
 | `watch_error` | In a run with watches, the future of a watch whose commit failed has the error of the commit, and the future of a watch whose commit succeeded has no error |
 | `kcv_below_version` | The highest Known Committed Version of a StorageServer that runs is at or below the last version that each member of the current epoch has stored |
@@ -182,7 +184,7 @@ The harness checks these invariants after every step:
 
 ### Results of the simulation
 
-Results of `make dst` on 2026-12-31. The 111 tests pass in 823 s, with 8 tests at
+Results of `make dst` on 2026-12-31. The 119 tests pass in 809 s, with 8 tests at
 the same time. "Simulation runs" in [VERIFIED.md](../VERIFIED.md) lists the number
 of runs of each kind. No run without a planted defect violated an invariant.
 
@@ -747,6 +749,54 @@ The simulation of `layers/redwall_registry` starts its clusters with
 `redwall:start_cluster/2`, so its runs have the read version batcher under the
 supervisor of the cluster.
 
+### Runs with atomic operations
+
+With the config `atomics => true`, 7 operations in 20 are transactions with atomic
+operations and versionstamps, and 1 operation in 10 is an audit. The other
+operations are the operations of the other runs. The client `C` performs one
+transaction:
+
+1. The client adds `4^C` to the key `[atomic, sum]`. The digit `C` of the sum in
+   base 4 is the number of times that the database has applied the operation.
+2. The client appends its number to the key `[atomic, log]` with `append_if_fits`.
+3. The client sets the key `[atomic, row, Versionstamp]` to `{C, Versionstamp}` with
+   `redwall:set_versionstamped_key_value/3`.
+
+1 client in 4 reads the sum and the log before these steps, and 1 client in 4 reads
+them after these steps. An audit reads all of the keys at one read version. The
+invariant `atomic_state` has these statements:
+
+- The versionstamp of each key is the versionstamp of its value.
+- The log has the clients in the order of their versionstamps, each client once.
+- The sum has each client of the log once, and no other client.
+- An acknowledged client has the versionstamp that `redwall:get_versionstamp/1`
+  returned. The client is in the keys if and only if its commit version is at or
+  below the read version of the audit.
+- A client that was acknowledged before the start of the audit is in the keys.
+- A client with the error 1020 or 1007 is not in the keys.
+- A client that read the sum and the log has read the clients before it in the log,
+  and no other client.
+
+At the end of a run with ClusterControllers, `atomic_final` checks that an audit
+has succeeded after the last operation.
+
+Results of `make dst` on 2026-12-31:
+
+| Test | Runs | Result |
+|---|---|---|
+| `atomics_calm_test_` | 60 seeds without faults, 160 operations | No violation. 1,775 acknowledged clients, 388 of them with an index above 0, 586 of them with a read, and 754 audits |
+| `atomics_faults_test_` | 100 seeds with faults, 160 operations | No violation. 1,355 acknowledged clients, 136 of them with an index above 0, 390 of them with a read, and 583 audits |
+| `atomics_controller_test_` | 60 seeds with ClusterControllers and faults, 120 operations | No violation. 465 acknowledged clients, 43 of them with an index above 0, 124 of them with a read, and 273 audits |
+| `atomics_storage_kills_test_` | 60 seeds with ClusterControllers and kills of StorageServers, 120 operations | No violation. 1,439 acknowledged clients, 170 of them with an index above 0, 618 of them with a read, and 614 audits. 421 kills and 245 copies |
+| `atomics_determinism_test_` | 4 seeds with faults and 4 seeds with ClusterControllers and faults, 3 runs each | Pass |
+| Planted defect `atomic_no_base`: a StorageServer computes each atomic operation as for a key without a value | Seeds from 1, runs without faults | Found at seed 1, `atomic_state`. The same seed passes without the defect |
+| Planted defect `stamp_index_zero`: each versionstamp has the index 0 | Seeds from 1, runs without faults | Found at seed 1, `atomic_state`. The same seed passes without the defect |
+| Planted defect `no_check`: the Resolver admits every transaction | Seeds from 1, runs without faults | Found by `atomic_state` at seed 11. `no_conflict` finds the defect in the other clients at lower seeds |
+
+On 2026-12-31, one more defect was planted in the source, and is not in the
+repository: the Resolver did not receive the key of an atomic operation as a written
+key. `atomic_state` found it at seed 1 of the runs without faults.
+
 ### Wider sweep of 2026-12-14
 
 A sweep outside `make dst` ran each test without a planted defect with 10
@@ -804,7 +854,7 @@ The workflow [nightly.yml](../.github/workflows/nightly.yml) runs
 each runner. Each night uses seeds that no earlier night used. A manual start
 of the workflow can set the time and select one workload.
 
-The sweep has 51 workloads without a planted defect: 40 of `make dst`, 7 of
+The sweep has 55 workloads without a planted defect: 44 of `make dst`, 7 of
 `make etx-dst` and 4 of `make registry-dst`. `workloads/0` in
 [dst/redwall_dst_sweep.erl](../dst/redwall_dst_sweep.erl) lists them. A new
 workload of a suite is added to that list by hand.
@@ -1050,14 +1100,14 @@ The unit tests are of two kinds, in the terms of the
 
 | Kind | Tests | Supports an entry of VERIFIED.md |
 |---|---|---|
-| Generated | `random_test`, `random_window_test`, `random_backlog_test_` and `random_batch_test` in `test/redwall_resolver_tests.erl`. `select_random`, `range_options_random` and `futures_random` in `test/redwall_tests.erl`. `random_test` in `test/redwall_version_batcher_tests.erl`. | Yes: `T3`, `C1`, `C2`, `C5`, `X2` and `X4`, with the method `GEN` |
+| Generated | `random_test`, `random_window_test`, `random_backlog_test_` and `random_batch_test` in `test/redwall_resolver_tests.erl`. `select_random`, `range_options_random`, `futures_random` and `atomic_random` in `test/redwall_tests.erl`. `binary_random_test` and `template_random_test` in `test/redwall_atomic_tests.erl`. `random_test` in `test/redwall_version_batcher_tests.erl`. | Yes: `T3`, `C1`, `C2`, `C5` to `C8`, `X2` and `X4`, with the method `GEN` |
 | Generated | `removal_model_test_` in `test/redwall_storage_tests.erl`: 40 seeds of 300 random steps on the tables of a StorageServer | No. No entry names this test, and `test/mutations.sh` has no mutation for it |
 | Example-based | Every other test in `test/`, and every test in `coordinators/` | No |
 
 `make mutations` shows that each test of the method `GEN` can fail.
 [test/mutations.sh](../test/mutations.sh) changes one place of the source in
 a copy of the repository, and the test must fail with the change. The script
-has 10 mutations and takes about 80 seconds.
+has 16 mutations and takes about 2 minutes.
 
 ### Example-based tests
 
@@ -1082,6 +1132,7 @@ VERIFIED.md before the convention excluded example-based tests.
 | A second application of a value of the coordinated state | `U5` | The second application of a value of the coordinated state gives the same reply. It does not change the state for the values `lock`, `write`, `elect`, `storage`, `forget_storage` and `coordinators`. For the value `reset`, it raises the generation again and changes nothing else. | `values_are_idempotent_test`, `elect_is_compare_and_set_test`, `coordinators_is_compare_and_set_test` and `second_application_test` in `test/redwall_cstate_tests.erl`, on the function `redwall_cstate:transition/2`. |
 | `redwall_peace:change/2` and `redwall_peace:replace/2` | `U6` | `redwall_peace:change/2` changes the coordinators from c1, c2 and c3 to c2, c3 and c4. After the change, the peace cluster has the new members, the coordinated state has the new list, and the `persistent_term` of the caller has the new list. The term of another process learns the list with its next read, and a lower number of changes does not replace a higher one. A process that names c1, c2 and c3 reads the coordinated state while c1 runs and after c1 stops. A list without a coordinator of the present list is refused. A second call with the same list changes nothing. A call after a change that stopped between the change of the members of peace and the write of the list completes the change. `redwall_peace:replace/2` makes a coordinator that lost its directory a member again. | `change_test_` and `learn_test` in `coordinators/redwall_peace/test/redwall_peace_tests.erl`: two changes, 3 to 3 coordinators and 3 to 2 coordinators, on a peace cluster of 3 servers on one Erlang node, without faults. The reads of the test are repeated until they succeed. |
 | Futures | None | On one Erlang node with reads by message: the operations that start before the read version use one request to the Proxy, and their reads are at the StorageServer together. The functions for futures return a result, a timeout, 2015 for a future that is not ready, 1101 after a cancel, and 1025 after a reset, a cancel or the end of the transaction. No answer is in the mailbox after the end of a transaction. A read continues with the next StorageServer after a kill of the first one. `watch/2` does not wait for the value. A commit has the read conflict of a `get/2` without a `wait/1`. | `test/redwall_tests.erl`: `futures`, `futures_after_the_end`, `futures_next_storage` and `futures_of_a_watch`. |
+| Atomic operations and versionstamps | None | Each atomic operation gives its result in the transaction and after the commit. Three transactions with an `add` of one key commit at the same time, and a transaction that read the key gets 1020. The three functions for versionstamps write the versionstamp of `get_versionstamp/1`, with templates that are terms and templates that are binaries. 200 processes that commit at the same time get different versionstamps. A read of an unreadable key raises 1036. A watch is ready after an atomic operation that changes the value, and stays after an operation that does not. The result of `redwall_tuple:pack_vs/1,2` with a versionstamp is the encoding of the tuple with the versionstamp. | `atomic_operations`, `atomic_conflicts`, `versionstamps`, `versionstamps_in_a_batch`, `unreadable` and `watches_of_atomic_operations` in `test/redwall_tests.erl`, `test/redwall_atomic_tests.erl`, and `pack_vs_with_redwall_test` in `layers/redwall_tuple/test/redwall_tuple_tests.erl`: one Erlang node. |
 | The read version batcher | None | The transactions that wait while `depth` requests are in progress share the next request. An error of the Proxy goes to each transaction of the request. After the stop of a Proxy, its transactions get an error, and the transactions of another Proxy do not. After a kill of the process, a transaction that waits gets an error. Without the process, the request goes to the Proxy. A cluster on one node starts the process, and its database uses the process. Transactions commit after a kill of the process, and in a cluster with `version_batcher => false`. | `test/redwall_version_batcher_tests.erl`: one Erlang node. |
 | Two clusters on one node | `U7` | The application starts two clusters on one node, `a` with the engine `ets` and `b` with `redwall_storage_test_engine`. Each cluster has its worker and StorageServer under the names of `redwall_cluster`. A write to one cluster is not visible in the other. `redwall_status:status/1` reports the engine and the durability of each cluster. A recovery of one cluster does not change the epoch of the other. `redwall:open/0` raises `{several_clusters, [a, b]}`. After `redwall:stop_cluster(a)`, cluster `b` keeps its epoch and its data, and `redwall:open/0` opens cluster `b`. | `two_clusters_test_` in `test/redwall_cluster_controller_tests.erl`: one Erlang node, each cluster with a `redwall_cstate_local` process as its coordinated state. |
 | The coordinator of the node with `redwall_peace` | `U8` | With `redwall_peace`, `redwall:start_cluster/2` puts the `id` of the key `coordinator` first in the list of the coordinators, also when the key `coordinators` does not have it. With the list `[Down]`, where `Down` is a server on a node that does not run, the list of the node is `[Id, Down]`, and a read of the coordinated state succeeds and replaces the list with the list of the coordinated state. A read through `[Down, Id]` succeeds, and a read through `[Down]` returns `{error, nodedown}`. | `local_coordinator_test_` in `coordinators/redwall_peace/test/redwall_peace_tests.erl`: one Erlang node, a peace cluster of 1 server. The test fails when `start_cluster/2` does not add the coordinator of the node. |
@@ -1134,6 +1185,16 @@ invariants of the simulation find these two defects. No
 check examines a history of real nodes.
 
 **`redwall:transactional/2` in the simulation.** Unit tests cover it.
+
+**Atomic operations and versionstamps outside the bounds of `X7` and `X8`.** The
+transactions of these runs are in no history of Porcupine. No model has an atomic
+operation. The runs have no watches, no sessions, no mixed keys, no peace cluster and
+no preemption points. The simulation uses the operations `add` and `append_if_fits`
+only.
+
+**The atomic operations against FoundationDB.** `C7` compares the operations with a
+model that was written from `fdbclient/Atomic.h`. No test compares redwall with a
+FoundationDB cluster.
 
 **Mixed keys with watches, and keys that are lists or maps.** See `X5`.
 
