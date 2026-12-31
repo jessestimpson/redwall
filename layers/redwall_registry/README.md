@@ -223,7 +223,7 @@ The tests of the simulation suite, with the results of one run on 2026-12-25:
 | Runs with kills of one node, restarts and partitions | 40 | Passed. 90 kills, 90 restarts, 111 partitions, and 273 registrations that returned `yes` |
 | Runs that end with the killed node stopped | 20 | Passed. 57 kills, and 160 registrations that returned `yes` |
 | Runs in which a partition prevents the formation of the coordinators until the last operation | 2 | Passed on 2026-12-26 |
-| Runs in which the current epoch has its only member on the killed node after the last operation | 5 | Passed on 2026-12-30 |
+| Runs in which the current epoch has its only member on the killed node after the last operation | 5 | Passed on 2026-12-31 |
 | Runs in which the lease of a node with registered processes ends | 20 | Passed. 45 kills, 71 partitions, and 172 registrations that returned `yes` |
 | Runs with faults and kills of `redwall_registry_monitor` and `redwall_registry_lease` | 40 | Passed. 363 kills of the two processes, 73 kills of a node, 90 partitions, and 232 registrations that returned `yes` |
 | Planted defect: a registration reads and writes in two transactions | 20 | The harness reported `unique` |

@@ -66,10 +66,12 @@
     cleared :: [{redwall:key(), redwall:key()}]
 }).
 
-%% DEFAULT_BACKOFF, DEFAULT_MAX_BACKOFF and FUTURE_VERSION_RETRY_DELAY of
-%% `fdbclient/ClientKnobs.cpp', in milliseconds.
--define(BACKOFF_MS, 10).
--define(MAX_BACKOFF_MS, 1000).
+%% The first backoff and the highest backoff, in milliseconds. See "Profiles"
+%% in `redwall'.
+-define(BACKOFF_MS, 1).
+-define(MAX_BACKOFF_MS, 100).
+%% FUTURE_VERSION_RETRY_DELAY of `fdbclient/ClientKnobs.cpp', in
+%% milliseconds.
 -define(FUTURE_VERSION_RETRY_DELAY_MS, 10).
 
 -define(TRANSACTION_TOO_OLD, 1007).

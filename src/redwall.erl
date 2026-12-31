@@ -289,8 +289,8 @@
 %%
 %% <ul>
 %% <li>For 1020, 1021 and 1037 it resets the transaction and waits for a
-%%   random part of the backoff. The backoff starts at 10 ms, doubles with
-%%   each error and is at most 1 s. The options `retry_delay_ms' and
+%%   random part of the backoff. The backoff starts at 1 ms, doubles with
+%%   each error and is at most 100 ms. The options `retry_delay_ms' and
 %%   `max_retry_delay_ms' of `open/1' change the two values.</li>
 %% <li>For 1007 and 1009 it resets the transaction and waits for 10
 %%   ms.</li>
@@ -351,14 +351,11 @@
 %% returns its options. An option of `open/1' replaces the option of the
 %% profile.
 %%
-%% <ul>
-%% <li>`default': the values of FoundationDB. The first backoff after a
-%%   conflict is 10 ms and the highest backoff is 1,000 ms.</li>
-%% <li>`ets': for the StorageServer of redwall, which keeps the data in
-%%   ETS tables in memory. A commit takes about 0.2 ms with this
-%%   StorageServer, so the first backoff is 1 ms and the highest backoff
-%%   is 100 ms. The values are from the benchmark of 2026-11-23.</li>
-%% </ul>
+%% The only profile is `default'. The StorageServer of redwall keeps the data
+%% in ETS tables in memory, and a commit takes about 0.2 ms with it. The first
+%% backoff after a conflict is therefore 1 ms, and the highest backoff is
+%% 100 ms. The values are from the benchmark of 2026-11-23. The values of
+%% FoundationDB are 10 ms and 1,000 ms.
 %%
 %% A StorageServer with another store can need other values, and gets a
 %% profile of its own. A profile is not taken from FoundationDB. This part
@@ -463,7 +460,7 @@
     watch_count => atomics:atomics_ref()
 }.
 
--type profile() :: default | ets.
+-type profile() :: default.
 
 -type database() :: {redwall_database, servers()}.
 -type transaction() :: {redwall_transaction, ets:tid()}.
@@ -479,10 +476,10 @@
 %% `wait_for_any/2' with futures of other operations.
 -define(MIXED_WAIT_MS, 10).
 
-%% DEFAULT_BACKOFF and DEFAULT_MAX_BACKOFF of `fdbclient/ClientKnobs.cpp',
-%% in milliseconds.
--define(BACKOFF_MS, 10).
--define(MAX_BACKOFF_MS, 1000).
+%% The first backoff and the highest backoff of the profile `default', in
+%% milliseconds.
+-define(BACKOFF_MS, 1).
+-define(MAX_BACKOFF_MS, 100).
 
 -define(UNSUPPORTED_OPERATION, 2108).
 
@@ -533,18 +530,19 @@ stop_cluster(Name) ->
 %% `direct => false', no read uses the ETS table of a StorageServer.
 %%
 %% `retry_delay_ms' is the first backoff of `on_error/2' after a conflict,
-%% in milliseconds. The default is 10, which is `DEFAULT_BACKOFF' of
-%% FoundationDB. `max_retry_delay_ms' is the highest backoff. The default
-%% is 1,000. FoundationDB has the transaction option `max_retry_delay' for
-%% it. FoundationDB has no option for the first backoff.
+%% in milliseconds. The default is 1. `DEFAULT_BACKOFF' of FoundationDB is 10.
+%% `max_retry_delay_ms' is the highest backoff. The default is 100.
+%% `DEFAULT_MAX_BACKOFF' of FoundationDB is 1,000. A longer backoff delays the
+%% client after a recovery. FoundationDB has the transaction option
+%% `max_retry_delay' for the highest backoff, and no option for the first one.
 %%
 %% `version_batcher' is a process of {@link redwall_version_batcher} on this
 %% node, which asks the Proxy for the read versions. A database of a cluster
 %% uses the process of the cluster on this node. Without the option, each
 %% transaction of a database with the option `proxy' asks the Proxy itself.
 %%
-%% `profile' is `default' or `ets'. See "Profiles" in the module
-%% documentation. The default is `default'. Each option above replaces the
+%% `profile' is `default', which is also the default. See "Profiles" in the
+%% module documentation. Each option above replaces the
 %% option of the profile.
 %%
 %% `max_watches' is the highest number of watches of the database whose
@@ -620,9 +618,7 @@ local_storages(Worker) ->
 -spec profile(profile()) ->
     #{direct := boolean(), retry_delay_ms := number(), max_retry_delay_ms := number()}.
 profile(default) ->
-    #{direct => true, retry_delay_ms => ?BACKOFF_MS, max_retry_delay_ms => ?MAX_BACKOFF_MS};
-profile(ets) ->
-    #{direct => true, retry_delay_ms => 1, max_retry_delay_ms => 100}.
+    #{direct => true, retry_delay_ms => ?BACKOFF_MS, max_retry_delay_ms => ?MAX_BACKOFF_MS}.
 
 -spec create_transaction(database()) -> transaction().
 create_transaction(?IS_DB = Db) ->

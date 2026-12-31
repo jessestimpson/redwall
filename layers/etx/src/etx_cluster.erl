@@ -308,8 +308,7 @@ open_database(Name, Options) ->
         proxy => fun() -> ?MODULE:proxy(Name) end,
         storage => fun() -> ?MODULE:storages(Name) end,
         automatic_idempotency => maps:get(automatic_idempotency, Options),
-        keys => list,
-        profile => ets
+        keys => list
     }).
 
 %% @private

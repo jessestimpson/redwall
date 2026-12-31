@@ -77,7 +77,8 @@
 %% The leader monitors the process of the epoch, and the members after the
 %% recovery. When one of them stops, or the connection to its node ends, or
 %% the recovery fails, the leader abandons the attempt and recruits again
-%% after `retry_ms' (default 500 ms).
+%% after `retry_ms' (default 35 ms). FoundationDB waits for the same time
+%% (`ATTEMPT_RECRUITMENT_DELAY').
 %%
 %% The leader also compares the recovery count of the coordinated state
 %% with its epoch at every read. If the count is above the epoch, the
@@ -242,6 +243,10 @@
     proxy => map(),
     poll_ms => pos_integer(),
     retry_ms => non_neg_integer(),
+    %% The time limit of a recovery in milliseconds. The default is 5,000.
+    %% A recovery in which every operation on the coordinated state and every
+    %% request to the members takes its whole default time limit takes about
+    %% 4 s.
     recovery_timeout_ms => pos_integer(),
     cstate_timeout_ms => pos_integer(),
     notify => fun((event()) -> term()),
@@ -1007,7 +1012,7 @@ recruit(Controller, Attempt, Plan, Options = #{coordinators := Coordinators}) ->
     end.
 
 await_recovery(Proxy, Controller, Attempt, Options) ->
-    try redwall_epoch:recovered(Proxy, maps:get(recovery_timeout_ms, Options, 10000)) of
+    try redwall_epoch:recovered(Proxy, maps:get(recovery_timeout_ms, Options, 5000)) of
         {ok, Result} ->
             Controller ! {recovered, Attempt, Result, Proxy}
     catch
@@ -1049,7 +1054,7 @@ demonitor_recruiter(undefined) ->
 retry(State = #state{waiting = true}) ->
     State;
 retry(State = #state{options = Options}) ->
-    _ = erlang:send_after(maps:get(retry_ms, Options, 500), self(), recruit),
+    _ = erlang:send_after(maps:get(retry_ms, Options, 35), self(), recruit),
     State#state{waiting = true}.
 
 %% Answers the registrations with an open session, and starts a

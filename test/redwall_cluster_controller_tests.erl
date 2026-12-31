@@ -706,7 +706,7 @@ application_test_() ->
             ok = redwall:transactional(Db, fun(Tx) -> redwall:set(Tx, a, 2) end),
             ?assertEqual(2, redwall:transactional(Db, fun(Tx) -> redwall:wait(redwall:get(Tx, a)) end)),
             %% An option of `open/1' replaces a default.
-            ?assertMatch({redwall_database, #{direct := false, retry_delay_ms := 1}}, redwall:open(#{direct => false, profile => ets})),
+            ?assertMatch({redwall_database, #{direct := false, retry_delay_ms := 3}}, redwall:open(#{direct => false, retry_delay_ms => 3})),
             %% `stop_cluster/1' stops the worker, the candidate and the
             %% StorageServer of the cluster.
             #{candidate := Candidate} = redwall_worker:info(Worker),

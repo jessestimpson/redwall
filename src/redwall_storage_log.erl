@@ -99,8 +99,8 @@
 %% <li>The member keeps the records above the version of the last request in
 %%   its log.</li>
 %% <li>The two rules end when an answer has the last record of the log, or
-%%   500 ms after the last request. A follower that has stopped therefore
-%%   delays a commit by at most 500 ms.</li>
+%%   250 ms after the last request. A follower that has stopped therefore
+%%   delays a commit by at most 250 ms.</li>
 %% </ul>
 %%
 %% This part is not in the paper.
@@ -163,7 +163,7 @@
 %% The time in milliseconds after which a follower that is behind no longer
 %% limits the member. The value is below the default of `push_timeout_ms'
 %% (`redwall_epoch').
--define(BEHIND_MS, 500).
+-define(BEHIND_MS, 250).
 
 %% @doc Sends the record `LSN' to a member. `Prev' is the previous LSN and
 %% `KCV' is the Known Committed Version of the Proxy. The result `{ok, LSN}'
@@ -378,7 +378,7 @@ forget_follower(Follower, State = #state{behind = Behind}) ->
     end.
 
 %% @private
-%% The follower has sent no request for 500 ms. A timer that ended before
+%% The follower has sent no request for 250 ms. A timer that ended before
 %% its cancellation is not the timer of the entry.
 follower_expired(Follower, Timer, State = #state{behind = Behind}) ->
     case Behind of

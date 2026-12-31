@@ -30,13 +30,32 @@ record.
 
 | Rule | In redwall | In the FoundationDB source |
 |---|---|---|
-| A batch closes when no earlier batch is in progress | Yes, with `batch_idle` (default `true`) and `batch_depth` (default 1). A transaction at an idle Proxy does not wait, and the next batch has the transactions that arrive while a batch is in progress | No. This part is not in the paper |
+| A batch closes when fewer than `batch_depth` earlier batches are in progress | Yes, with `batch_idle` (default `true`). The default of `batch_depth` is 4. A transaction at an idle Proxy does not wait, and the next batch has the transactions that arrive while `batch_depth` batches are in progress | No. This part is not in the paper |
 | A batch closes after a time | `batch_ms`, default 1 ms, fixed. With the rule above, this time is an upper limit | A time that changes with the load (`commitBatcher` in `fdbserver/CommitProxyServer.actor.cpp`) |
 | A batch closes at a number of transactions | `batch_max`, default 1,000 | `COMMIT_TRANSACTION_BATCH_COUNT_MAX` |
 | A batch closes at a number of bytes | No limit | A limit that depends on the number of CommitProxies |
 | One commit version for each batch | Yes | Yes (`preresolutionProcessing`) |
 | The Resolver checks a transaction against the earlier admitted transactions of its batch | Yes | Yes (`checkIntraBatchConflicts` in `fdbserver/SkipList.cpp`) |
 | The writes of a rejected transaction give no conflict | Yes | Yes |
+
+**`batch_depth`.** With a `batch_depth` of 1, a transaction that arrives during
+a batch waits for the end of that batch, and then for its own batch. A higher
+value shortens this wait, which matters most between nodes with a network
+between them. A higher value also gives smaller batches and more messages. The
+table has the commits per second and the median latency of the Proxy with 3
+members. The harness delayed each record by 1 ms on its way to a member. It was
+measured on 2026-12-31 on one computer.
+
+| `batch_depth` | 16 clients (commits per second) | 16 clients, median (us) | 256 clients (commits per second) | 256 clients, median (us) |
+|---|---|---|---|---|
+| 1 | 7,832 | 2,043 | 102,014 | 2,536 |
+| 2 | 10,240 | 1,563 | 133,235 | 1,913 |
+| 4 | 12,279 | 1,199 | 162,614 | 1,539 |
+| 8 | 13,704 | 1,100 | 169,695 | 1,467 |
+
+Without the delay, 4 gave 11% fewer commits than 1 with 16 clients, 14% more
+with 64 clients and 4% more with 256 clients. 8 gave 23% fewer with 16 clients
+and 16% fewer with 64 clients.
 
 **Overload.** The Proxy acknowledges a commit after every member has stored the
 record. A transaction that arrives while an earlier batch is in progress waits
@@ -69,7 +88,7 @@ way at its next commit.
 
 The Proxy also stops in this way when a member has not answered a
 record `push_timeout_ms` after the Proxy sent it. The default is
-1,000 ms. The reason is `{shutdown, {member, LSN, push_timeout}}`.
+500 ms. The reason is `{shutdown, {member, LSN, push_timeout}}`.
 
 - A member stores a record only after the record with the previous
   LSN. A member that did not receive one record therefore stops

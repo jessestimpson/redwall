@@ -600,7 +600,7 @@ small_tail_answers(Servers) ->
 
 %% A member accepts half as many bytes as it has sent to a follower that is
 %% behind, and keeps the records above the version of the last request. The
-%% limit ends 500 ms after the last request, and at an answer with the last
+%% limit ends 250 ms after the last request, and at an answer with the last
 %% record. The test sends the requests of the follower. All records have the
 %% same size.
 follower_behind(Servers) ->
@@ -633,7 +633,7 @@ follower_behind(Servers) ->
     Start = erlang:monotonic_time(millisecond),
     ?assertEqual({reply, {ok, 10, 0}}, Answer(Commit(), 1000)),
     Waited = erlang:monotonic_time(millisecond) - Start,
-    ?assert(Waited >= 300 andalso Waited < 900, Waited),
+    ?assert(Waited >= 150 andalso Waited < 650, Waited),
     ?assertMatch(#{version := 10, floor := 8}, redwall_storage:info(Member)),
     [exit(Pid, kill) || Pid <- [Proxy, Member]].
 

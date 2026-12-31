@@ -101,12 +101,12 @@
 %%
 %% <ul>
 %% <li>Fewer than `batch_depth' earlier batches are in progress, and none
-%%   of them waits for the Resolver. The default of `batch_depth' is 1. A
+%%   of them waits for the Resolver. The default of `batch_depth' is 4. A
 %%   transaction that arrives at an idle Proxy is then a batch of its
-%%   own, and does not wait for a timer. While a batch is in progress,
-%%   the transactions that arrive form the next batch, and the Proxy
-%%   closes that batch when the members have stored the earlier
-%%   one. The option `batch_idle => false' removes this case.</li>
+%%   own, and does not wait for a timer. While `batch_depth' batches are
+%%   in progress, the transactions that arrive form the next batch, and
+%%   the Proxy closes that batch when the members have stored one of
+%%   the earlier batches. The option `batch_idle => false' removes this case.</li>
 %% <li>`batch_ms' milliseconds have passed since the first transaction of
 %%   the batch arrived. The default is 1 ms. With 0, the batch has the
 %%   transactions that are in the message queue of the Proxy at that
@@ -186,7 +186,7 @@
 %% If a member has not answered a record `push_timeout_ms'
 %% milliseconds after the process sent it, the process stops in the same
 %% way, with the reason `{shutdown, {member, LSN, push_timeout}}'. The default
-%% is 1,000 ms. A member stores a record only after the record with the
+%% is 500 ms. A member stores a record only after the record with the
 %% previous LSN. A member that did not receive one record, or that
 %% does not answer, therefore stops every later commit of the epoch. The
 %% ClusterController then recruits a new epoch, and the recovery decides
@@ -258,7 +258,7 @@
     batch_max => pos_integer(),
     %% Whether the Proxy closes a batch at once when fewer than
     %% `batch_depth' batches are in progress. The defaults are `true' and
-    %% 1.
+    %% 4.
     batch_idle => boolean(),
     batch_depth => pos_integer(),
     %% Whether the requests for a read version that arrive during a
@@ -266,7 +266,7 @@
     read_version_share => boolean(),
     %% The time in milliseconds that the process waits for every
     %% member to answer a record, or to confirm a read version, before
-    %% it stops. The default is 1,000. See "Failure".
+    %% it stops. The default is 500. See "Failure".
     push_timeout_ms => pos_integer()
 }.
 
@@ -366,13 +366,13 @@
     commits = #{} :: #{version() => #commit{}},
     batch_ms = 1 :: non_neg_integer(),
     batch_max = 1000 :: pos_integer(),
-    push_timeout_ms = 1000 :: pos_integer(),
+    push_timeout_ms = 500 :: pos_integer(),
     %% The open batch: the client, the part for the Resolver and the entry
     %% of each transaction, with the last transaction first.
     batch = [] :: [item()],
     batch_timer :: reference() | undefined,
     batch_idle = true :: boolean(),
-    batch_depth = 1 :: pos_integer(),
+    batch_depth = 4 :: pos_integer(),
     %% The keys of the records of idempotency ids that clients do not
     %% need, and the time of the last removal of old records, in
     %% milliseconds.
@@ -543,9 +543,9 @@ init(Options) ->
         confirm = maps:get(confirm, Options, true),
         batch_ms = maps:get(batch_ms, Options, 1),
         batch_max = maps:get(batch_max, Options, 1000),
-        push_timeout_ms = maps:get(push_timeout_ms, Options, 1000),
+        push_timeout_ms = maps:get(push_timeout_ms, Options, 500),
         batch_idle = maps:get(batch_idle, Options, true),
-        batch_depth = maps:get(batch_depth, Options, 1),
+        batch_depth = maps:get(batch_depth, Options, 4),
         read_version_share = maps:get(read_version_share, Options, true),
         requests = gen_server:reqids_new()
     },

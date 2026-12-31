@@ -812,19 +812,18 @@ retry_delay_test() ->
     %% Without a backoff, 50 errors take no wait.
     ?assert(Elapsed(#{retry_delay_ms => 0}, 50) < 50),
     %% The backoff starts at 1 ms and stays at or below 2 ms. With the
-    %% default of 1,000 ms for the highest backoff, 30 errors wait for
-    %% several seconds.
+    %% default of 100 ms for the highest backoff, 30 errors wait for more
+    %% than 1 s.
     ?assert(Elapsed(#{retry_delay_ms => 1, max_retry_delay_ms => 2}, 30) < 150),
-    %% The default of the first backoff is 10 ms. 6 errors have backoffs of
-    %% 10 ms to 320 ms, and the client waits for a random part of each.
-    Default = Elapsed(#{}, 6),
+    %% The default of the first backoff is 1 ms. 10 errors have backoffs of
+    %% 1 ms to 100 ms, 327 ms in total, and the client waits for a random part of each.
+    Default = Elapsed(#{}, 10),
     ?assert(Default > 20, Default).
 
 %% A profile is a set of client options. `open/1' takes the options of the
 %% profile, and an option of `open/1' replaces the option of the profile.
 profile_test() ->
-    ?assertEqual(#{direct => true, retry_delay_ms => 10, max_retry_delay_ms => 1000}, redwall:profile(default)),
-    ?assertEqual(#{direct => true, retry_delay_ms => 1, max_retry_delay_ms => 100}, redwall:profile(ets)),
+    ?assertEqual(#{direct => true, retry_delay_ms => 1, max_retry_delay_ms => 100}, redwall:profile(default)),
     Servers = #{proxy => self(), storage => self()},
     %% A database also has the counter of its watches.
     Open = fun(Map) ->
@@ -832,13 +831,13 @@ profile_test() ->
         maps:remove(watch_count, Opened)
     end,
     ?assertEqual(maps:merge(redwall:profile(default), Servers), Open(Servers)),
-    ?assertEqual(maps:merge(redwall:profile(ets), Servers), Open(Servers#{profile => ets})),
-    Options = Open(Servers#{profile => ets, retry_delay_ms => 3, direct => false}),
+    ?assertEqual(maps:merge(redwall:profile(default), Servers), Open(Servers#{profile => default})),
+    Options = Open(Servers#{profile => default, retry_delay_ms => 3, direct => false}),
     ?assertEqual(#{proxy => self(), storage => self(), direct => false, retry_delay_ms => 3, max_retry_delay_ms => 100}, Options),
     ?assertError(function_clause, redwall:open(Servers#{profile => unknown})),
-    %% With the profile `ets', 30 errors wait for at most 100 ms each, and
+    %% With the profile `default', 30 errors wait for at most 100 ms each, and
     %% for a random part of it.
-    Tx = redwall:create_transaction(redwall:open(Servers#{profile => ets})),
+    Tx = redwall:create_transaction(redwall:open(Servers)),
     Start = erlang:monotonic_time(millisecond),
     [ok = redwall:wait(redwall:on_error(Tx, 1020)) || _ <- lists:seq(1, 30)],
     ?assert(erlang:monotonic_time(millisecond) - Start < 3100).

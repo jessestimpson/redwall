@@ -181,7 +181,12 @@
     candidate := pid() | undefined
 }.
 
--define(ROLE_TIMEOUT_MS, 5000).
+%% The time limit for the start of a role. The worker starts the process and
+%% does not wait for its recovery, so an answer needs one round trip. A
+%% worker on a frozen node stays registered until its connection ends, and
+%% the leader can select it. The leader then selects another worker after
+%% this time.
+-define(ROLE_TIMEOUT_MS, 500).
 %% The first time between two polls while no ClusterController has
 %% answered. The time doubles with each poll, up to `poll_ms'.
 -define(FAST_MS, 10).

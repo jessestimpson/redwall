@@ -122,19 +122,10 @@ main(Options) ->
         [row(filter_direct, N, erpc:call(StorageNode, ?MODULE, run, [filter, Direct, N, Ms], infinity)) || N <- [1, 2]],
         breakdown(Writes, Versions),
         pauses(Cluster),
-        io:format("~nThe default options of the ClusterController (`retry_ms` 500, `poll_ms` 1000):~n~n"),
+        io:format("~nThe default options of the ClusterController (`retry_ms` 35, `poll_ms` 1000):~n~n"),
         failures(Cluster)
     after
         stop_cluster(Cluster)
-    end,
-    %% A second cluster, whose ClusterController recruits 35 ms after a
-    %% failure. FoundationDB waits 35 ms (`ATTEMPT_RECRUITMENT_DELAY').
-    Fast = start_cluster(#{retry_ms => 35}),
-    try
-        io:format("~n`retry_ms` 35:~n~n"),
-        failures(Fast)
-    after
-        stop_cluster(Fast)
     end.
 
 %% Starts the read version batcher of a node with clients. Without the
