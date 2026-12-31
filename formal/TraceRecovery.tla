@@ -44,6 +44,13 @@ Step(t) ==
       [] t.act = "Follow"      -> Follow(t.s, t.e)
       [] t.act = "Tail"        -> Tail(t.s, t.q)
       [] t.act = "Copy"        -> Copy(t.s, t.q)
+      [] t.act = "StartAdd"     -> StartAdd(t.e, t.s)
+      [] t.act = "SendAdd"      -> SendAdd(t.e)
+      [] t.act = "AbortAdd"     -> AbortAdd(t.e)
+      [] t.act = "StartRemove"  -> StartRemove(t.e, t.s)
+      [] t.act = "WriteMembers" -> WriteMembers(t.e)
+      [] t.act = "EndChange"    -> EndChange(t.e)
+      [] t.act = "StepDown"     -> StepDown(t.s)
       \* The trace compares the state and has no action of the model.
       [] t.act = "Check"       -> UNCHANGED vars
       [] OTHER                 -> FALSE
@@ -54,6 +61,10 @@ Holds(c) ==
     CASE c[1] = "csCount" -> csCount' = c[5]
       [] c[1] = "csCur"   -> csCur' = c[5]
       [] c[1] = "csEnd"   -> csEnd'[c[2]] = c[5]
+      \* The StorageServer c[3] is a member of the epoch c[2] in the
+      \* coordinated state, and in the process of the epoch.
+      [] c[1] = "csMem"   -> (c[3] \in csMem'[c[2]]) = c[5]
+      [] c[1] = "mem"     -> (c[3] \in mem'[c[2]]) = c[5]
       [] c[1] = "rv"      -> rv'[c[2]] = c[5]
       [] c[1] = "first"   -> first'[c[2]] = c[5]
       [] c[1] = "last"    -> last'[c[2]] = c[5]

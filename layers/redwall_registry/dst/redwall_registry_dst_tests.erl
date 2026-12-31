@@ -119,7 +119,7 @@ node_stays_down_test_() ->
 %% reach this state. The seeds are from a search on 2026-12-31.
 not_formed_test_() ->
     {timeout, ?TIMEOUT, fun() ->
-        Stats = sweep("not formed", [1, 35], #{restart_at_end => false}),
+        Stats = sweep("not formed", [5, 23], #{restart_at_end => false}),
         ?assertEqual(2, maps:get(not_formed, Stats, 0), Stats)
     end}.
 
@@ -127,11 +127,11 @@ not_formed_test_() ->
 %% last operation. The victim then runs at the end of the run. Before
 %% 2026-12-30 the harness stopped the victim for the rest of the run, and such
 %% a run violated `final'. The nightly sweep of 2026-12-30 found the defect. The
-%% seeds are from a search of the seeds 1 to 2,000 on 2026-12-31. A change of the processes of a cluster changes the seeds that reach
+%% seeds are from a search of the seeds 1 to 1,000 on 2026-12-31. A change of the processes of a cluster changes the seeds that reach
 %% this state.
 only_member_test_() ->
     {timeout, ?TIMEOUT, fun() ->
-        Stats = sweep("only member", [323, 387, 445, 467, 1217], #{restart_at_end => false}),
+        Stats = sweep("only member", [77, 315, 401, 586, 622], #{restart_at_end => false}),
         ?assertEqual(5, maps:get(only_member, Stats, 0), Stats)
     end}.
 
@@ -141,7 +141,7 @@ only_member_test_() ->
 %% to 600 did. A change of the processes of a cluster changes these seeds.
 lease_ends_test_() ->
     {timeout, ?TIMEOUT, fun() ->
-        sweep("lease ends", [51, 70, 75, 121, 128, 133, 144, 155, 156, 166, 207, 219, 252, 255, 268, 405, 421, 422, 430, 444, 445, 454, 487, 501, 546, 565], #{})
+        sweep("lease ends", [36, 44, 59, 79, 84, 92, 101, 103, 120, 123, 137, 151, 178, 216, 231, 233, 243, 334, 359, 414, 419, 442, 454, 463, 480, 494, 503, 536, 542, 597], #{})
     end}.
 
 %% Runs with faults and kills of `redwall_registry_monitor' and

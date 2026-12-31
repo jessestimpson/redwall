@@ -20,7 +20,13 @@ epoch_test_() ->
         fun(Servers) -> {timeout, 30, fun() -> read_version_with_log_down(Servers) end} end,
         fun(Servers) -> {timeout, 30, fun() -> read_version_with_log_suspended(Servers) end} end,
         fun(Servers) -> {timeout, 30, fun() -> idle_batches(Servers) end} end,
-        fun(Servers) -> {timeout, 30, fun() -> shared_read_versions(Servers) end} end
+        fun(Servers) -> {timeout, 30, fun() -> shared_read_versions(Servers) end} end,
+        fun(Servers) -> {timeout, 30, fun() -> add_member(Servers) end} end,
+        fun(Servers) -> {timeout, 30, fun() -> add_silent_member(Servers) end} end,
+        fun(Servers) -> {timeout, 30, fun() -> add_member_behind(Servers) end} end,
+        fun(Servers) -> {timeout, 30, fun() -> remove_member(Servers) end} end,
+        fun(Servers) -> {timeout, 30, fun() -> member_write_without_answer(Servers) end} end,
+        fun(Servers) -> {timeout, 30, fun() -> member_change_superseded(Servers) end} end
     ]}.
 
 setup() ->
@@ -74,7 +80,7 @@ commit(Servers) ->
     ?assertEqual({ok, 2}, redwall_epoch:commit(Proxy, a)),
     ?assertEqual({ok, 3}, redwall_epoch:commit(Proxy, b)),
     ?assertEqual({ok, 4}, redwall_epoch:commit(Proxy, c)),
-    ?assertEqual(#{epoch => 1, kcv => 4, waiting => 0}, maps:remove(stats, redwall_epoch:info(Proxy))),
+    ?assertEqual(#{epoch => 1, kcv => 4, waiting => 0}, maps:without([stats, members], redwall_epoch:info(Proxy))),
     %% Every member has every LSN. The record 4 carried the KCV 3.
     [?assertMatch(#{version := 4, kcv := 3}, info(L)) || L <- Logs],
     [?assertEqual([{1, recovery_transaction}, {2, a}, {3, b}, {4, c}], bodies(L)) || L <- Logs].
@@ -245,7 +251,7 @@ recovery_keeps_commits(Servers) ->
     ?assertEqual({error, commit_unknown_result}, redwall_epoch:commit(P1, {one, 5})),
     ?assertEqual({shutdown, {member, 5, stopped}}, await_down(Monitor)),
     ?assertEqual({ok, 1005}, redwall_epoch:commit(P2, {two, 1005})),
-    ?assertEqual(#{epoch => 2, kcv => 1005, waiting => 0}, maps:remove(stats, redwall_epoch:info(P2))).
+    ?assertEqual(#{epoch => 2, kcv => 1005, waiting => 0}, maps:without([stats, members], redwall_epoch:info(P2))).
 
 %% One member is not alive. The Proxy cannot acknowledge a commit.
 log_down(Servers) ->
@@ -301,7 +307,7 @@ transactions(Servers) ->
         redwall_epoch:commit(Proxy, #{read_version => 4, read_ranges => [{a, z}], writes => [{w, 5}]})
     ),
     {ok, 7} = redwall_epoch:commit(Proxy, #{read_version => 5, read_ranges => [{a, z}], writes => [{w, 5}]}),
-    ?assertEqual(#{epoch => 1, kcv => 7, waiting => 0}, maps:remove(stats, redwall_epoch:info(Proxy))),
+    ?assertEqual(#{epoch => 1, kcv => 7, waiting => 0}, maps:without([stats, members], redwall_epoch:info(Proxy))),
     [?assertMatch(#{version := 7}, info(L)) || L <- Logs],
     %% The records 4 and 6 have no transaction. Each member has every
     %% body.
@@ -374,3 +380,160 @@ read_version_with_log_suspended(Servers) ->
     ?assertMatch({error, _}, redwall_epoch:read_version(Proxy)),
     ?assertEqual({shutdown, {member, read_version, confirm_timeout}}, await_down(Monitor)),
     ok = sys:resume(L1).
+
+%% ---------------------------------------------------------------------------
+%% Changes of the members
+%% ---------------------------------------------------------------------------
+
+%% Starts `Count' processes that commit without a pause until `stop_writers/1'.
+start_writers(Proxy, Count) ->
+    [spawn_monitor(fun() -> write(Proxy, []) end) || _ <- lists:seq(1, Count)].
+
+write(Proxy, Acks) ->
+    receive
+        stop -> exit({acks, Acks})
+    after 0 ->
+        {ok, LSN} = redwall_epoch:commit(Proxy, #{writes => [{self(), length(Acks)}]}),
+        write(Proxy, [LSN | Acks])
+    end.
+
+%% The LSNs that the writers have an acknowledgement for.
+stop_writers(Writers) ->
+    _ = [Pid ! stop || {Pid, _Monitor} <- Writers],
+    lists:usort(
+        lists:append([
+            begin
+                {acks, Acks} = await_down(Monitor),
+                Acks
+            end
+         || {_Pid, Monitor} <- Writers
+        ])
+    ).
+
+members(Servers) ->
+    {ok, #{current := #{members := Members}}} = redwall_cstate:read(Servers),
+    Members.
+
+lsns(Log) ->
+    [LSN || {LSN, _Body} <- bodies(Log)].
+
+await(_Fun, 0) ->
+    error(timeout);
+await(Fun, Tries) ->
+    case Fun() of
+        true ->
+            ok;
+        false ->
+            timer:sleep(5),
+            await(Fun, Tries - 1)
+    end.
+
+%% A follower becomes a member while 4 clients commit. The next recovery has the
+%% answer of the added member only, and keeps every acknowledged record.
+add_member(Servers) ->
+    [A, B, C] = redwall_test_members:members(Servers),
+    {_, Proxy, [A]} = epoch(Servers, #{candidates => [A]}),
+    ok = await(fun() -> maps:get(version, info(B)) >= 1 end, 1000),
+    Writers = start_writers(Proxy, 4),
+    timer:sleep(20),
+    ?assertEqual({ok, [A, B]}, redwall_epoch:add_member(Proxy, B, 5000)),
+    ?assertEqual({ok, [A, B]}, redwall_epoch:add_member(Proxy, B, 5000)),
+    ?assertEqual([A, B], members(Servers)),
+    ?assertMatch(#{members := [A, B], epoch := 1}, redwall_epoch:info(Proxy)),
+    timer:sleep(20),
+    Acks = stop_writers(Writers),
+    ?assertEqual([], Acks -- lsns(B)),
+    %% The added StorageServer reads the coordinated state, and is a member.
+    ok = await(fun() -> maps:get(member, info(B)) end, 1000),
+    exit(A, kill),
+    {_, _, Members} = epoch(Servers, #{candidates => [B, C]}),
+    ?assert(lists:member(B, Members)),
+    ?assertEqual([], Acks -- lsns(B)).
+
+%% The process abandons the addition of a StorageServer that does not answer. A
+%% commit continues, and the epoch does not end.
+add_silent_member(Servers) ->
+    [A, B, _C] = redwall_test_members:members(Servers),
+    {_, Proxy, [A]} = epoch(Servers, #{candidates => [A]}),
+    ok = await(fun() -> maps:get(version, info(B)) >= 1 end, 1000),
+    ok = sys:suspend(B),
+    ?assertMatch({error, {not_added, timeout}}, redwall_epoch:add_member(Proxy, B, 5000)),
+    ?assertMatch({ok, _}, redwall_epoch:commit(Proxy, a)),
+    ok = sys:resume(B),
+    ?assertEqual({ok, [A, B]}, redwall_epoch:add_member(Proxy, B, 5000)),
+    ?assertMatch({ok, _}, redwall_epoch:commit(Proxy, b)),
+    ?assertEqual([], lsns(A) -- lsns(B)),
+    %% A StorageServer that does not run.
+    {ok, D} = redwall_storage:start(#{coordinators => Servers}),
+    exit(D, kill),
+    ?assertMatch({error, {not_added, _}}, redwall_epoch:add_member(Proxy, D, 5000)),
+    ?assertMatch({ok, _}, redwall_epoch:commit(Proxy, c)).
+
+%% A StorageServer joins the epoch without the last records. The member does not answer
+%% it, so it does not receive them, and the process abandons the addition. The epoch
+%% continues.
+add_member_behind(Servers) ->
+    [A, B, _C] = redwall_test_members:members(Servers),
+    {_, Proxy, [A]} = epoch(Servers, #{candidates => [A]}),
+    ok = await(fun() -> maps:get(version, info(B)) >= 1 end, 1000),
+    ok = sys:suspend(B),
+    [{ok, _} = redwall_epoch:commit(Proxy, N) || N <- [1, 2, 3]],
+    ok = sys:suspend(A),
+    ok = sys:resume(B),
+    ?assertMatch({error, {not_added, timeout}}, redwall_epoch:add_member(Proxy, B, 5000)),
+    ?assertMatch(#{members := [A]}, redwall_epoch:info(Proxy)),
+    ok = sys:resume(A),
+    ?assertEqual([A], members(Servers)),
+    ?assertMatch({ok, _}, redwall_epoch:commit(Proxy, 4)),
+    ?assertEqual({ok, [A, B]}, redwall_epoch:add_member(Proxy, B, 5000)),
+    ?assertEqual([], lsns(A) -- lsns(B)).
+
+%% A member leaves while 4 clients commit, and then stops. Every commit succeeds.
+%% A follower that read the records from the removed member continues.
+remove_member(Servers) ->
+    [A, B, C] = redwall_test_members:members(Servers),
+    {_, Proxy, [A, B]} = epoch(Servers, #{candidates => [A, B]}),
+    Writers = start_writers(Proxy, 4),
+    timer:sleep(20),
+    ?assertEqual({ok, [B]}, redwall_epoch:remove_member(Proxy, A, 5000)),
+    ?assertEqual({ok, [B]}, redwall_epoch:remove_member(Proxy, A, 5000)),
+    ?assertEqual([B], members(Servers)),
+    exit(A, kill),
+    ?assertEqual({error, last_member}, redwall_epoch:remove_member(Proxy, B, 5000)),
+    timer:sleep(20),
+    Acks = stop_writers(Writers),
+    ?assertEqual([], Acks -- lsns(B)),
+    Last = lists:last(Acks),
+    ok = await(fun() -> maps:get(version, info(C)) >= Last end, 1000),
+    ?assertMatch(#{members := [B], epoch := 1}, redwall_epoch:info(Proxy)).
+
+%% The coordinated state does not answer. The process repeats the write, and
+%% commits need the members of both sets in that time.
+member_write_without_answer(Servers = {local, CState}) ->
+    [A, B, _C] = redwall_test_members:members(Servers),
+    {_, Proxy, [A, B]} = epoch(Servers, #{candidates => [A, B], cstate_timeout_ms => 50}),
+    ok = sys:suspend(CState),
+    Self = self(),
+    _ = spawn_link(fun() -> Self ! {removed, redwall_epoch:remove_member(Proxy, A, 5000)} end),
+    timer:sleep(200),
+    ?assertMatch({ok, _}, redwall_epoch:commit(Proxy, a)),
+    ?assertEqual(lsns(A), lsns(B)),
+    ?assertMatch(#{members := [A, B]}, redwall_epoch:info(Proxy)),
+    ?assertEqual({error, busy}, redwall_epoch:remove_member(Proxy, B, 5000)),
+    ok = sys:resume(CState),
+    receive
+        {removed, Result} -> ?assertEqual({ok, [B]}, Result)
+    after 5000 -> error(no_answer)
+    end,
+    ?assertEqual([B], members(Servers)).
+
+%% Another Sequencer has locked the coordinated state. The process changes no
+%% member, and continues to wait for the members of both sets.
+member_change_superseded(Servers) ->
+    [A, B, _C] = redwall_test_members:members(Servers),
+    {_, Proxy, [A, B]} = epoch(Servers, #{candidates => [A, B]}),
+    {ok, 2, _} = redwall_cstate:lock(Servers, 1, other),
+    ?assertEqual({error, superseded}, redwall_epoch:remove_member(Proxy, A, 5000)),
+    ?assertEqual({error, superseded}, redwall_epoch:remove_member(Proxy, B, 5000)),
+    ?assertEqual([A, B], members(Servers)),
+    ?assertMatch(#{members := [A, B]}, redwall_epoch:info(Proxy)).

@@ -8,6 +8,7 @@
 
 -include("redwall_eta.hrl").
 
+-export([change_member/3, add_behind/6, leave/4]).
 -export([recover/4, await_proxy/1, transaction/5, write/4, watch/3, late_watch/3, late_change/4, watch_key/1, join/2]).
 -export([worker/5, worker_name/0, force_recovery/1, worker_node/1]).
 -export([sequencer_node/1, storage_node/1, keys/0, canon/1]).
@@ -138,6 +139,7 @@ with_candidate(Options, true, Tab, Node, Mode) ->
             notify => fun(Event) -> event(Tab, Node, Event) end,
             %% The planted defects of the ClusterController.
             monitor_roles => Mode =/= no_monitor_roles,
+            leave => Mode =/= leave_not_removed,
             step_down => Mode =/= no_step_down andalso Mode =/= session_no_fence
         }
     }.
@@ -925,7 +927,8 @@ event(Tab, _Node, {superseded, Epoch, _Count}) ->
 event(Tab, _Node, {widening, _Copies, _Allowed}) ->
     Count = ets:update_counter(Tab, events, 1, {events, 0}),
     ets:insert(Tab, {{widening, Count}, true});
-event(Tab, _Node, {role_failed, Role, _Pid}) ->
+event(Tab, _Node, {role_failed, Role, Pid}) ->
+    true = ets:insert(Tab, {{role_failed_pid, Pid}, true}),
     Count = ets:update_counter(Tab, events, 1, {events, 0}),
     ets:insert(Tab, {{role_failed, Count}, Role});
 event(Tab, _Node, {sessions, #{ends := Ends, before := Before, open := Open}}) ->
@@ -972,6 +975,11 @@ proxy_options(Count, Mode) ->
         check_write_ranges => Mode =/= no_write_range,
         equal_keys => Mode =/= no_equal_keys,
         stamp_index => Mode =/= stamp_index_zero,
+        member_change =>
+            case lists:member(Mode, [early_remove, late_add, missing_records]) of
+                true -> Mode;
+                false -> correct
+            end,
         batch_ms => lists:nth(Count rem 3 + 1, [0, 5, 50]),
         batch_idle => Count rem 2 =:= 0,
         read_version_share => Count div 2 rem 2 =:= 0,
@@ -982,6 +990,85 @@ proxy_options(Count, Mode) ->
         %% Recovery Version plus 1, inside the MVCC window.
         no_gap -> Options#{epoch_gap => 1};
         _ -> Options
+    end.
+
+%% Adds a StorageServer to the highest epoch that runs, or removes one. `N' is the
+%% number of the operation. See "Runs with changes of the members" in
+%% `redwall_dst'.
+%%
+%% The row `{removing, N}' has the StorageServer during a removal. The client
+%% deletes the row if the removal has ended, or if the process of the epoch has
+%% not started it. After another result, the removal can still reach the coordinated
+%% state.
+change_member(Tab, N, R) ->
+    ?ETA_LABEL({change_member, N}),
+    ok = join(Tab, correct),
+    Epochs = lists:sort([{Epoch, Pid} || [Pid, Epoch] <- ets:match(Tab, {{proxy, '_'}, '$1', '$2'}), is_process_alive(Pid)]),
+    Storages = [Pid || [_Slot, Pid] <- lists:sort(ets:match(Tab, {{storage, '$1'}, '$2', '_', '_'})), is_process_alive(Pid)],
+    case {Epochs, Storages} of
+        {[_ | _], [_ | _]} ->
+            {_Epoch, Proxy} = lists:last(Epochs),
+            Storage = lists:nth(R rem length(Storages) + 1, Storages),
+            Result =
+                try
+                    #{members := Members} = redwall_epoch:info(Proxy),
+                    case lists:member(Storage, Members) of
+                        true -> remove_member(Tab, N, Proxy, Storage);
+                        false -> {members_added, redwall_epoch:add_member(Proxy, Storage, 5000)}
+                    end
+                catch
+                    exit:{Reason, _Call} -> {failed, {error, reason(Reason)}}
+                end,
+            Stat =
+                case Result of
+                    {Changed, {ok, _}} -> Changed;
+                    {_, {error, Error}} -> {member_change_failed, Error}
+                end,
+            true = ets:insert(Tab, {{member_change, N}, Stat});
+        _ ->
+            true
+    end.
+
+%% Commits a transaction that the follower `Storage' does not receive, and adds the
+%% follower to the epoch.
+add_behind(Tab, N, {Proxy, Epoch}, Storage, Cuts, R) ->
+    ok = join(Tab, correct),
+    _ = write(Tab, N, {Proxy, Epoch}, R),
+    Stat =
+        try redwall_epoch:add_member(Proxy, Storage, 5000) of
+            {ok, _} -> members_added;
+            {error, Error} -> {member_change_failed, Error}
+        catch
+            exit:{Reason, _Call} -> {member_change_failed, reason(Reason)}
+        end,
+    true = ets:insert(Tab, {{member_change, N}, Stat}),
+    lists:foreach(fun({A, B}) -> ok = eta_net:heal_partition(A, B) end, Cuts).
+
+remove_member(Tab, N, Proxy, Storage) ->
+    true = ets:insert(Tab, {{removing, N}, Storage}),
+    Result = redwall_epoch:remove_member(Proxy, Storage, 5000),
+    _ =
+        case Result of
+            {ok, _} -> ets:delete(Tab, {removing, N});
+            {error, Reason} when Reason =:= busy; Reason =:= last_member -> ets:delete(Tab, {removing, N});
+            {error, _} -> true
+        end,
+    {members_removed, Result}.
+
+%% The planned stop of the node `Node' with the StorageServer `Storage'. The harness
+%% kills the node after the row `{left, Node}'.
+leave(Tab, N, Node, Storage) ->
+    ?ETA_LABEL({leave, N}),
+    true = ets:insert(Tab, {{removing, N}, Storage}),
+    case redwall_leave:leave(#{worker => worker_name(), storage => Storage, timeout_ms => 1000}) of
+        ok ->
+            true = ets:delete(Tab, {removing, N}),
+            true = ets:insert(Tab, [{{has_left, Storage}, true}, {{left, Node}, Storage}, {{member_change, N}, leaves}]);
+        {error, _} ->
+            %% The node stops after the time limit also without the removal. An
+            %% earlier request can have started a removal, so the row `removing'
+            %% stays.
+            true = ets:insert(Tab, [{{left, Node}, Storage}, {{member_change, N}, leaves_failed}])
     end.
 
 %% Records the node of the caller in the table of the run. The workload

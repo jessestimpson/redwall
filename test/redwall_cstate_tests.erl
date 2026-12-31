@@ -58,6 +58,25 @@ write_needs_the_owner_test() ->
     {S, {ok, 2, _}} = apply_all([{lock, 0, a}, {write, 1, a, log_system(1), undefined}, {lock, 1, b}]),
     ?assertEqual({S, {error, {count, 2}}}, redwall_cstate:transition({write, 2, x, log_system(2), 7}, S)).
 
+%% The members of a running epoch change only for the owner of the lock, in the
+%% order of the numbers. An old change that is applied again changes nothing.
+members_test() ->
+    Change = fun(N, Members) -> {members, 1, a, N, Members} end,
+    {S1, ok} = apply_all([{lock, 0, a}, {write, 1, a, log_system(1), undefined}, Change(1, [x, y])]),
+    ?assertMatch(#{current := #{epoch := 1, members := [x, y], change := 1}, count := 1}, S1),
+    ?assertEqual({S1, ok}, redwall_cstate:transition(Change(1, [x, y]), S1)),
+    ?assertEqual({S1, {error, {change, 1}}}, redwall_cstate:transition(Change(1, [z]), S1)),
+    ?assertEqual({S1, {error, {change, 1}}}, redwall_cstate:transition(Change(3, [z]), S1)),
+    {S2, ok} = redwall_cstate:transition(Change(2, [y]), S1),
+    ?assertEqual({S2, {error, {change, 2}}}, redwall_cstate:transition(Change(1, [x, y]), S2)),
+    ?assertEqual({S2, {error, {count, 1}}}, redwall_cstate:transition({members, 1, b, 3, [x]}, S2)),
+    {S3, {ok, 2, _}} = redwall_cstate:transition({lock, 1, b}, S2),
+    ?assertEqual({S3, {error, {count, 2}}}, redwall_cstate:transition(Change(3, [x]), S3)),
+    ?assertEqual({S3, {error, {count, 2}}}, redwall_cstate:transition({members, 2, b, 1, [x]}, S3)),
+    %% The recovery ends the epoch with its last members.
+    {S4, ok} = redwall_cstate:transition({write, 2, b, log_system(2), 7}, S3),
+    ?assertMatch(#{old := [#{epoch := 1, members := [y], end_version := 7}]}, S4).
+
 %% A value that is proposed again after a timeout is applied twice. The
 %% second application gives the same reply and does not change the state.
 values_are_idempotent_test() ->

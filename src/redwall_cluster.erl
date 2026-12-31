@@ -49,6 +49,10 @@
     %% `#{depth => 1}'. With `false', the node has no such process. See
     %% `redwall_version_batcher'.
     version_batcher => redwall_version_batcher:options() | false,
+    %% The time limit in milliseconds for the removal of the StorageServer of this
+    %% node from its epoch at a planned stop. The default is 1000. With 0, the node
+    %% stops without the removal. See `redwall_leave'.
+    leave_timeout_ms => non_neg_integer(),
     %% The sessions of the workers. See `redwall_session'.
     sessions => redwall_session:options()
 }.

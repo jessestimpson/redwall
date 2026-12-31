@@ -55,9 +55,8 @@
 %% whose stop alone leaves the cluster available.
 %%
 %% The problem `{copies, Copies, Allowed}' means that followers have caught
-%% up, and that the next epoch can have more members than the epoch has. The
-%% ClusterController then recruits a new epoch after `widen_ms' (see
-%% "Widening" in `redwall_cluster_controller').
+%% up and are not members of the epoch. The ClusterController adds them to the
+%% members after `widen_ms' (see "Widening" in `redwall_cluster_controller').
 %%
 %% `healthy' is `true' if the cluster has an epoch that its
 %% ClusterController has given to the workers, every coordinator, every

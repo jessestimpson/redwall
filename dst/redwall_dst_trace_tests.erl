@@ -12,6 +12,9 @@
 
 -define(TIMEOUT, 1800).
 
+%% The actions of a change of the members.
+-define(CHANGES, ["StartAdd", "SendAdd", "AbortAdd", "StartRemove", "WriteMembers", "EndChange", "StepDown"]).
+
 %% Runs the simulation with the options `Opts', writes the trace of the
 %% run to `_build/traces/Name' and runs TLC on the trace. Returns
 %% `{accepted | rejected | empty | error, Outcome, Counts, Output}'.
@@ -91,6 +94,23 @@ controller_faults_test_() ->
         exercised(sweep("controller-faults", lists:seq(1, 40), Opts))
     end}.
 
+%% StorageServers join and leave running epochs. 60 seeds with faults, 40 seeds
+%% without, and 40 seeds with ClusterControllers and planned stops.
+member_changes_faults_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        exercised(sweep("member-changes", lists:seq(1, 60), fun(Seed) -> redwall_dst_tests:member_changes(Seed, correct) end), [], ?CHANGES)
+    end}.
+
+member_changes_calm_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        exercised(sweep("member-changes-calm", lists:seq(1, 40), fun redwall_dst_tests:member_changes_calm/1), ["Copy", "AbortAdd"], ?CHANGES)
+    end}.
+
+planned_stops_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        exercised(sweep("planned-stops", lists:seq(1, 40), fun(Seed) -> redwall_dst_tests:planned_stops(Seed, true, correct) end), ["AbortAdd"], ?CHANGES)
+    end}.
+
 %% A peace cluster holds the coordinated state, with faults and kills of
 %% coordinators.
 peace_faults_test_() ->
@@ -129,6 +149,16 @@ no_confirm_is_rejected_test_() ->
 no_rollback_is_rejected_test_() ->
     {timeout, ?TIMEOUT, fun() -> rejected("no-rollback", no_rollback, "\"has\"") end}.
 
+%% The planted defects of the changes of the members.
+early_remove_is_rejected_test_() ->
+    {timeout, ?TIMEOUT, fun() -> rejected("early-remove", fun redwall_dst_tests:member_changes/2, early_remove, "") end}.
+
+late_add_is_rejected_test_() ->
+    {timeout, ?TIMEOUT, fun() -> rejected("late-add", fun redwall_dst_tests:member_changes/2, late_add, "\"SendAdd\"") end}.
+
+missing_records_is_rejected_test_() ->
+    {timeout, ?TIMEOUT, fun() -> rejected("missing-records", fun redwall_dst_tests:member_changes/2, missing_records, "\"SendAdd\"") end}.
+
 %% TLC rejects a trace with the planted defect `Mode', at an action whose
 %% description contains `Action'. TLC accepts the trace of the same seed
 %% without the defect.
@@ -147,6 +177,9 @@ exercised(Counts) ->
     exercised(Counts, []).
 
 exercised(Counts, Rare) ->
+    exercised(Counts, Rare, []).
+
+exercised(Counts, Rare, More) ->
     ?debugFmt("actions: ~0p", [Counts]),
     Actions = [
         "LockCState",
@@ -167,7 +200,7 @@ exercised(Counts, Rare) ->
         "Follow",
         "Copy"
     ],
-    ?assertEqual([], [Action || Action <- Actions -- Rare, maps:get(Action, Counts, 0) < 5], Counts).
+    ?assertEqual([], [Action || Action <- (Actions ++ More) -- Rare, maps:get(Action, Counts, 0) < 5], Counts).
 
 verdict(ok) -> ok;
 verdict(Outcome) -> element(1, Outcome).

@@ -54,4 +54,45 @@ NeverReadSecondEpoch ==
 NeverFollowSecondEpoch ==
     ~(\E s \in Stores \ mem[2], v \in Versions : <<2, v>> \in has[s] /\ v > first[2])
 
+\* Reachability of the changes of the members.
+
+\* An epoch replaces a member: it adds a StorageServer, removes another member,
+\* and acknowledges an LSN that the removed member does not have. No recovery
+\* has started.
+NeverReplace ==
+    ~(\E e \in Epochs, s, t \in Stores, v \in Versions :
+        /\ csCount = e
+        /\ {<<e, "add", s>>, <<e, "remove", t>>} \subseteq changes
+        /\ s \in csMem[e] /\ t \notin csMem[e]
+        /\ target[e] = {}
+        /\ <<e, v>> \in acked
+        /\ ver[t] < v)
+
+\* A recovery uses the answer of an added member only, and the epoch before has
+\* acknowledged an LSN.
+NeverRecoverFromAdded ==
+    ~(\E n \in Epochs \ {1}, s \in Stores :
+        /\ phase[n] = "accepting"
+        /\ replied[n] = {s}
+        /\ <<old[n], "add", s>> \in changes
+        /\ \E a \in acked : a[1] = old[n])
+
+\* A recovery starts before the coordinated state takes a set of members, and
+\* the new epoch accepts commits.
+NeverWriteRefused ==
+    ~(\E e \in Epochs :
+        /\ e \in csEnded
+        /\ phase[csCur] = "accepting"
+        /\ target[e] # {}
+        /\ csMem[e] # target[e])
+
+\* The epoch ends after the coordinated state has taken a set of members and
+\* before the Sequencer has learned it.
+NeverUnknownWrite ==
+    ~(\E e \in Epochs :
+        /\ e \in csEnded
+        /\ phase[csCur] = "accepting"
+        /\ target[e] # {}
+        /\ csMem[e] = target[e])
+
 =============================================================================

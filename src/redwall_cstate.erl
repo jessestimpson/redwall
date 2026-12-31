@@ -53,6 +53,15 @@
 %%   system to `old' with `EndVersion'. The reply is `ok'. If the count is
 %%   not `Epoch', or `Owner' is not the owner, the reply is
 %%   `{error, {count, Actual}}' and the state does not change.</li>
+%% <li>`{members, Epoch, Owner, Change, Members}' replaces the members of the
+%%   current log system of `Epoch'. `Change' is the number of the change: 1 for
+%%   the first change of the epoch, and 1 more for each later change. The
+%%   reply is `ok'. If the count is not `Epoch', `Owner' is not the owner, or
+%%   the current log system is not the one of `Epoch', the reply is
+%%   `{error, {count, Actual}}' and the state does not change. If `Change'
+%%   does not follow the last change, the reply is `{error, {change, Last}}'
+%%   and the state does not change. See "Changes of the members" in
+%%   {@link redwall_epoch}.</li>
 %% <li>`{elect, Term, Pid}' makes `Pid' the ClusterController and raises
 %%   the term from `Term' to `Term + 1'. The reply is `{ok, Term + 1}'. If
 %%   the term is not `Term', the reply is `{error, {term, Actual, Current}}'
@@ -72,6 +81,12 @@
 %% `formal/Recovery.tla' models these two operations as `LockCState' and
 %% `WriteCState'. The config `RecoveryNoCas' shows that a write without the
 %% comparison lets two epochs acknowledge the same version.
+%%
+%% The value `members' is a compare-and-set operation on the recovery count and
+%% on the number of the change. The model has it as `WriteMembers'. A backend can
+%% apply a value again after a later value. The number prevents that an old set
+%% of members replaces a later one. The config `RecoveryChangeRepeatedWrite' of
+%% the model shows that a write without the number loses an acknowledged record.
 %%
 %% Each value can be proposed again after a timeout. A value that is
 %% applied a second time for the same owner gives the same reply. The
@@ -97,7 +112,7 @@
 -include("redwall_eta.hrl").
 
 -export([read/1, read/2, lock/3, lock/4, write/5, write/6, elect/3, elect/4]).
--export([storage/4, forget_storage/3, reset/4]).
+-export([members/6, storage/4, forget_storage/3, reset/4]).
 -export([coordinator_list/1]).
 -export([initial/0, transition/2]).
 
@@ -118,14 +133,18 @@
 %% each record from the Proxy. This module does not interpret `members'. A log
 %% system of an earlier version of redwall has the key `logs' and no key
 %% `members'. See "Epochs of an earlier version" in {@link redwall_recovery}.
+%% `change' is the number of the last change of the members. The key is absent
+%% before the first change.
 -type log_system() :: #{
     epoch := epoch(),
-    members := [pid()]
+    members := [pid()],
+    change => pos_integer()
 }.
 
 -type old_log_system() :: #{
     epoch := epoch(),
     members := [pid()],
+    change => pos_integer(),
     end_version := version()
 }.
 
@@ -205,6 +224,16 @@ write(Servers, Epoch, Owner, LogSystem, EndVersion) ->
     ok | {error, {count, non_neg_integer()}} | {error, term()}.
 write(Servers, Epoch, Owner, LogSystem, EndVersion, Timeout) ->
     propose(Servers, {write, Epoch, Owner, LogSystem, EndVersion}, Timeout).
+
+%% @doc Replaces the members of the log system of `Epoch', as the change number
+%% `Change' of the epoch. The caller is the owner of the lock of `Epoch'.
+-spec members(servers(), epoch(), owner(), pos_integer(), [pid(), ...], timeout()) ->
+    ok
+    | {error, {count, non_neg_integer()}}
+    | {error, {change, non_neg_integer()}}
+    | {error, term()}.
+members(Servers, Epoch, Owner, Change, Members, Timeout) ->
+    propose(Servers, {members, Epoch, Owner, Change, Members}, Timeout).
 
 %% @equiv elect(Servers, Term, Pid, 5000)
 -spec elect(servers(), non_neg_integer(), pid()) ->
@@ -300,6 +329,13 @@ transition(
     write_log_system(Epoch, LogSystem, EndVersion, State);
 transition({write, _Epoch, _Owner, _LogSystem, _EndVersion}, State = #{count := Actual}) ->
     {State, {error, {count, Actual}}};
+transition(
+    {members, Epoch, Owner, Change, Members},
+    State = #{count := Actual, owner := Current, current := LogSystem = #{epoch := LogEpoch}}
+) when Actual =:= Epoch, Current =:= Owner, LogEpoch =:= Epoch, is_integer(Change), is_list(Members), Members =/= [] ->
+    change_members(Change, Members, LogSystem, State);
+transition({members, _Epoch, _Owner, _Change, _Members}, State = #{count := Actual}) ->
+    {State, {error, {count, Actual}}};
 transition({elect, Term, Pid}, State = #{controller := {Actual, _Previous}})
         when Actual =:= Term, is_pid(Pid) ->
     {State#{controller := {Term + 1, Pid}}, {ok, Term + 1}};
@@ -331,6 +367,17 @@ transition({coordinators, _Change, Servers}, State = #{coordinators := {Actual, 
     {State, {error, {change, Actual, Current}}};
 transition(_Other, State) ->
     {State, {error, badarg}}.
+
+%% The second clause answers the second application of a change.
+change_members(Change, Members, LogSystem, State) ->
+    case {maps:get(change, LogSystem, 0), LogSystem} of
+        {Last, _} when Change =:= Last + 1 ->
+            {State#{current := LogSystem#{members := Members, change => Change}}, ok};
+        {Last, #{members := Members}} when Change =:= Last ->
+            {State, ok};
+        {Last, _} ->
+            {State, {error, {change, Last}}}
+    end.
 
 %% Makes `LogSystem' the current log system. The Sequencer of the epoch
 %% `Epoch' has the lock. The reply is `{error, badarg}' if `LogSystem' is

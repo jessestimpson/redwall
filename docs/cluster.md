@@ -51,17 +51,49 @@ Recruitment:
 
 ### Widening of an epoch
 
-The members of an epoch do not change. A StorageServer that registers after the
-recruitment is a follower until the next epoch.
+A StorageServer that registers after the recruitment is a follower. When a
+follower has caught up with the epoch, the leader waits for `widen_ms` (default
+1,000 ms) and adds the follower to the members of the running epoch. The
+addition is not a recovery, and commits continue. The leader adds several
+followers one after another. With `widen_ms => infinity`, the leader does not
+widen an epoch.
 
-The leader recruits a new epoch when a follower has caught up with the epoch.
-The follower is then a member. The leader waits for `widen_ms` (default
-1,000 ms) before the recruitment, so several followers that catch up in that
-time cause one recovery. Commits wait during that recovery. With
-`widen_ms => infinity`, the leader does not widen an epoch.
+An addition can fail, for example when the follower does not have the last records
+after half of `push_timeout_ms`. The epoch then continues without the follower, and
+the leader tries again after `widen_ms`. "Changes of the members" in
+[redwall_epoch](../src/redwall_epoch.erl) has the steps of an addition.
 
 While a follower catches up, its member limits the commits. See "Followers that
 are behind" in [storage-server.md](storage-server.md#followers-that-are-behind).
+
+### Planned stop of a node
+
+A node leaves the epoch before it stops. The stop of the application `redwall`,
+`redwall:stop_cluster/1` and `init:stop/0` are planned stops. The end of the
+Erlang VM by a signal such as `SIGKILL`, and the loss of power, are not.
+
+1. The process `redwall_leave` of the node asks the leader to remove the
+   StorageServer of the node from the members of the epoch.
+2. The process of the epoch confirms that every other member answers, and writes
+   the smaller set of members to the coordinated state. Commits continue.
+3. The leader answers. The node then stops its StorageServer, its worker and its
+   coordinator. The stop of the StorageServer causes no recovery.
+
+The node repeats the request after an error, for at most `leave_timeout_ms`
+(default 1,000 ms). The node then stops without the removal, and the leader starts a
+recovery, as after a failure. With `leave_timeout_ms => 0`, the node does not
+send the request.
+
+A planned stop still causes a recovery in these cases:
+
+- The node has the process of the epoch.
+- The node has the leader of the ClusterControllers.
+- The StorageServer of the node is the only member of the epoch.
+
+A removal reduces the number of copies. After the removal of one of two members, one
+member has the data, and a failure of that member loses the data. The
+function [`redwall_status:status/1`](#status) reports the nodes whose
+stop keeps the cluster available.
 
 ### Copies of the data
 
@@ -187,6 +219,7 @@ The configuration of one cluster has these keys. Each key is optional.
 | `version_batcher` | A map with `depth`, the highest number of requests to one Proxy in progress (default 4), or `false`. See [Read version batcher](transactions.md#read-version-batcher) | The read version batcher of the cluster on the node. The supervisor starts it if the configuration has the key `worker`. With `false`, the supervisor does not start it |
 | `storage_engine` | `ets` (the default), or a module with the behaviour `redwall_storage_engine`. Every node of a cluster has the same value. Two clusters can have two engines. See [The storage engine](storage-server.md#the-storage-engine) | None. The supervisor gives the value to the StorageServer of the cluster |
 | `sessions` | A map with `timeout_ms` (default 5,000), `grace_ms` (default 10,000) and `cleanup_batch` (default 100). `grace_ms` must be above `timeout_ms`. Every node of a cluster has the same value. See [Sessions](#sessions) | None. The supervisor gives the worker the option `session`, and the candidate of the worker the option `sessions` |
+| `leave_timeout_ms` | The time limit in milliseconds for the removal of the StorageServer of the node from its epoch at a planned stop (default 1,000). With 0, the node stops without the removal. See [Planned stop of a node](#planned-stop-of-a-node) | `redwall_leave`, which the supervisor starts if the configuration has the keys `worker` and `storage` |
 | `coordinator` | With `redwall_peace`, the options of the coordinator on the node, for `redwall_peace:start_link/1`: `id` and `dir`, both required. With `redwall_postgres`, the options of the connection of the node (`redwall_postgres:options()`), required on each node with `worker` or `storage`. With `redwall_erlfdb`, the option `cluster_file`. Not allowed with `redwall_ra` | With `redwall_peace`, one server of the peace cluster with the coordinated state. With `redwall_postgres`, the connection to PostgreSQL. With `redwall_erlfdb`, none. The supervisor starts the process before the worker and the StorageServer |
 
 The application has one supervisor for each cluster that runs. The

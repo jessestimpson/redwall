@@ -205,8 +205,9 @@ rotation_test_() ->
 %% ---------------------------------------------------------------------------
 
 %% The first epoch has one member. The StorageServers of two more workers
-%% catch up within `widen_ms'. The leader recruits one epoch with 3 copies, and
-%% the epoch has the records of the first epoch.
+%% catch up within `widen_ms'. The leader adds both to the epoch without a
+%% recovery. After the loss of the first member, the next epoch has the records of
+%% the first epoch.
 widening_test_() ->
     {timeout, 60, fun() ->
         with_controller(#{widen_ms => 1000}, fun(Controller, CState) ->
@@ -221,16 +222,47 @@ widening_test_() ->
             #{problems := Problems} = redwall_status:status(#{coordinators => {local, CState}}),
             ?assert(lists:member({copies, 1, 3}, Problems)),
             ?assertEqual({widening, 1, 3}, next(widening)),
-            {recruiting, 2, _} = next(recruiting),
-            {recovered, #{epoch := 2, reset := false, recovery_version := RV}} = next(recovered),
-            ?assert(RV >= Committed),
+            {members, add, [_, _]} = next(members),
+            {members, add, [_, _, _]} = next(members),
+            ?assertMatch(#{db_info := #{epoch := 1}}, redwall_cluster_controller:info(Controller)),
             ?assertEqual(lists:sort([storage(W) || W <- [W1, W2, W3]]), lists:sort(member_pids({local, CState}))),
             ?assertMatch(#{copies := 3, allowed_copies := 3}, redwall_cluster_controller:info(Controller)),
             #{problems := Later} = redwall_status:status(#{coordinators => {local, CState}}),
             ?assertEqual([], [P || P = {copies, _, _} <- Later]),
             timer:sleep(1200),
             ?assertEqual(none, peek(widening)),
-            ?assertEqual(none, peek(recruiting))
+            ?assertEqual(none, peek(recruiting)),
+            %% The leader monitors the added members and the first member.
+            Lost = storage(W1),
+            exit(Lost, kill),
+            {role_failed, member, Lost} = next(role_failed),
+            {recovered, #{epoch := 2, reset := false, recovery_version := RV}} = next(recovered),
+            ?assert(RV >= Committed)
+        end)
+    end}.
+
+%% A StorageServer leaves the epoch and stops. The leader starts no recovery. The
+%% leader does not add the StorageServer again while it runs, and the last member does
+%% not leave.
+leave_test_() ->
+    {timeout, 60, fun() ->
+        with_controller(#{widen_ms => 50, min_workers => 2}, fun(Controller, CState) ->
+            W1 = fake(Controller, w1, unset),
+            W2 = fake(Controller, w2, unset),
+            {recovered, #{epoch := 1, proxy := Proxy}} = next(recovered),
+            [First, Second] = [storage(W) || W <- [W1, W2]],
+            ?assertEqual(ok, redwall_cluster_controller:leave(Controller, First, 5000)),
+            ?assertEqual([Second], member_pids({local, CState})),
+            ?assertEqual({members, remove, [Second]}, next(members)),
+            ?assertEqual(ok, redwall_cluster_controller:leave(Controller, First, 5000)),
+            timer:sleep(300),
+            ?assertEqual(none, peek(widening)),
+            exit(First, kill),
+            ?assertEqual({error, last_member}, redwall_cluster_controller:leave(Controller, Second, 5000)),
+            {ok, _} = redwall_epoch:commit(Proxy, #{mutations => [{set, a, 1}]}),
+            timer:sleep(100),
+            ?assertEqual(none, peek(role_failed)),
+            ?assertMatch(#{copies := 1, db_info := #{epoch := 1}}, redwall_cluster_controller:info(Controller))
         end)
     end}.
 

@@ -53,6 +53,10 @@
     epoch :: redwall_cstate:epoch() | undefined,
     joined :: redwall_cstate:epoch() | undefined,
     promised = 0 :: non_neg_integer(),
+    %% The epoch that the StorageServer has joined while the epoch runs, until
+    %% the coordinated state has the StorageServer as a member. See "Join of
+    %% a running epoch" in `redwall_storage_log'.
+    adding :: redwall_cstate:epoch() | undefined,
     %% The log: the last records that the StorageServer has applied, the
     %% size of their bodies, the highest LSN that is not in the log any
     %% more, and the options `log_bytes', `tail_bytes' and `order'.

@@ -73,6 +73,32 @@
 %% the Recovery Version. Every acknowledged record is at or below that
 %% version, so the next recovery can use the StorageServer.
 %%
+%% == Join of a running epoch ==
+%%
+%% The process of an epoch can add a follower to the members while the epoch runs
+%% ({@link redwall_epoch}, "Changes of the members"). The request is
+%% `{join_running, Epoch, First}'. `First' is the LSN of the recovery transaction
+%% of the epoch.
+%%
+%% <ul>
+%% <li>A StorageServer that knows the epoch and has the record `First' joins the
+%%   epoch, and answers with its version. It answers a second request in the
+%%   same way.</li>
+%% <li>The StorageServer accepts the pushes of the epoch from then on. It also
+%%   continues to read records from a member, because it does not have
+%%   the records between its version and the first push. When it has read the
+%%   record of a push that waits, it answers the push.</li>
+%% <li>When the StorageServer reads from the coordinated state that it is a
+%%   member, it stops reading records from the other member.</li>
+%% <li>If the other member has removed the records that the StorageServer needs, the
+%%   StorageServer is a follower again before it copies the data.</li>
+%% </ul>
+%%
+%% A StorageServer that reads from the coordinated state that it is not a member
+%% any more is a follower again. The answer to a tail is then
+%% `{error, not_member}', and the other StorageServer reads the
+%% coordinated state.
+%%
 %% == Tail ==
 %%
 %% A StorageServer that is not a member of the epoch reads the records with
@@ -134,6 +160,7 @@
 %% The process of the StorageServer.
 -export([new/0, handle/3, add/4, remove_above/2, remove_all/2, trim/1]).
 -export([is_member/1, stop_callers/1, answer_tails/1, follower_expired/3]).
+-export([release/1, leave_running/1, removed/1]).
 
 -export_type([body/0, record/0, join/0]).
 
@@ -251,8 +278,8 @@ new() ->
 
 %% @private
 %% Whether the StorageServer is a member of an epoch that is not locked.
-is_member(#state{joined = Joined, promised = Promised}) ->
-    Joined =/= undefined andalso Joined =:= Promised.
+is_member(#state{joined = Joined, promised = Promised, adding = Adding}) ->
+    Joined =/= undefined andalso Joined =:= Promised andalso Joined =/= Adding.
 
 %% @private
 %% Handles a request for the log.
@@ -265,6 +292,8 @@ handle({lock, Epoch}, _From, State) ->
     handle_lock(Epoch, State);
 handle({join, Join}, _From, State) ->
     handle_join(Join, State);
+handle({join_running, Epoch, First}, _From, State) ->
+    handle_join_running(Epoch, First, State);
 handle({confirm, Epoch}, _From, State) ->
     {reply, is_live(Epoch, State), State};
 handle({peek, After, _UpTo}, _From, State = #state{floor = Floor}) when After < Floor ->
@@ -340,14 +369,26 @@ accept(Prev, LSN, KCV, Body, Callers, State = #state{kcv = Known}) ->
     ),
     redwall_storage:apply_record(LSN, Body, Added#state{kcv = max(Known, KCV), behind = Behind}).
 
-%% Accepts the waiting records whose previous LSN is now the version, until
+%% @private
+%% Answers the pushes of the records that the StorageServer has read from a member.
+%% Then accepts the waiting records whose previous LSN is now the version, until
 %% a follower that is behind limits the member.
-release(State = #state{version = Version, pushes = Pushes}) ->
+release(State = #state{pushes = Pushes}) when map_size(Pushes) =:= 0 ->
+    State;
+release(State = #state{version = Version, pushes = Pushes, kcv = Known}) ->
+    Read = maps:filter(fun(_Prev, {LSN, _KCV, _Body, _Callers}) -> LSN =< Version end, Pushes),
+    maps:foreach(
+        fun(_Prev, {LSN, _KCV, _Body, Callers}) -> reply_to_callers(Callers, {ok, LSN}) end, Read
+    ),
+    Highest = lists:max([Known | [KCV || {_LSN, KCV, _Body, _Callers} <- maps:values(Read)]]),
+    release_next(State#state{pushes = maps:without(maps:keys(Read), Pushes), kcv = Highest}).
+
+release_next(State = #state{version = Version, pushes = Pushes}) ->
     case is_limited(State) of
         false when is_map_key(Version, Pushes) ->
             {{LSN, KCV, Body, Callers}, Others} = maps:take(Version, Pushes),
             Entered = redwall_storage:enter_epoch(State#state{pushes = Others}),
-            release(accept(Version, LSN, KCV, Body, Callers, Entered));
+            release_next(accept(Version, LSN, KCV, Body, Callers, Entered));
         _LimitedOrNoRecord ->
             State
     end.
@@ -400,16 +441,45 @@ handle_lock(Epoch, State) ->
 
 %% @private
 %% Answers the pushes and the requests for records that wait.
-stop_callers(State = #state{pushes = Pushes, tails = Tails}) ->
+stop_callers(State) ->
+    stop_callers({error, stopped}, State).
+
+%% @private
+%% The epoch runs without the StorageServer, so a follower that waits for a
+%% record must use another member.
+removed(State) ->
+    (stop_callers({error, not_member}, State))#state{joined = undefined, caught_up = false}.
+
+stop_callers(Reply, State = #state{pushes = Pushes, tails = Tails}) ->
     maps:foreach(
-        fun(_Prev, {_LSN, _KCV, _Body, Callers}) -> reply_to_callers(Callers, {error, stopped}) end,
+        fun(_Prev, {_LSN, _KCV, _Body, Callers}) -> reply_to_callers(Callers, Reply) end,
         Pushes
     ),
-    maps:foreach(
-        fun(_Caller, {From, _After}) -> gen_server:reply(From, {error, stopped}) end,
-        Tails
-    ),
+    maps:foreach(fun(_Caller, {From, _After}) -> gen_server:reply(From, Reply) end, Tails),
     State#state{pushes = #{}, tails = #{}}.
+
+%% See "Join of a running epoch" in the module documentation.
+%% A StorageServer that the epoch has removed can receive the request before it has
+%% read the smaller set of members.
+handle_join_running(Epoch, _First, State = #state{joined = Epoch, promised = Epoch, version = Version}) ->
+    {reply, {ok, Version}, State#state{adding = Epoch}};
+handle_join_running(_Epoch, _First, State = #state{copy = Copy}) when Copy =/= undefined ->
+    {reply, {error, copying}, State};
+handle_join_running(Epoch, First, State = #state{epoch = Epoch, promised = Epoch, version = Version}) when
+    Version >= First
+->
+    {reply, {ok, Version}, State#state{joined = Epoch, adding = Epoch}};
+handle_join_running(Epoch, _First, State = #state{promised = Promised}) when Epoch < Promised ->
+    {reply, {error, stopped}, State};
+handle_join_running(_Epoch, _First, State = #state{epoch = Known, version = Version}) ->
+    {reply, {error, {behind, Known, Version}}, State}.
+
+%% @private
+%% A StorageServer that joins a running epoch is a follower again.
+leave_running(State = #state{joined = Joined, adding = Joined}) when Joined =/= undefined ->
+    (stop_callers(State))#state{joined = undefined, adding = undefined};
+leave_running(State) ->
+    State.
 
 handle_join(#{epoch := Epoch}, State = #state{promised = Promised, epoch = Known}) when
     Epoch < Promised; is_integer(Known), Epoch =< Known
@@ -479,10 +549,14 @@ joined(#{epoch := Epoch, previous := Previous}, State) ->
     Stopped = stop_callers(State),
     Joined = Stopped#state{
         epoch = Previous,
-        joined = Epoch, promised = Epoch, system = undefined, asked = undefined, caught_up = false
+        joined = Epoch, promised = Epoch, adding = undefined, system = undefined, asked = undefined, caught_up = false
     },
     {reply, ok, redwall_storage:schedule_refresh(redwall_storage:applied(Joined))}.
 
+handle_tail(Epoch, _After, _Wait, _From, State = #state{joined = Joined, promised = Epoch}) when
+    Epoch =/= Joined
+->
+    {reply, {error, not_member}, State};
 handle_tail(Epoch, _After, _Wait, _From, State = #state{joined = Joined, promised = Promised}) when
     Epoch =/= Joined; Epoch =/= Promised
 ->

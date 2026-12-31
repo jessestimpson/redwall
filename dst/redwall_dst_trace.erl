@@ -38,6 +38,13 @@
 %% | A StorageServer knows a later epoch | `Follow(s, n)' |
 %% | The version of a follower rises | `Tail(s, m)' for each record between the two versions |
 %% | A follower has ended a copy | `Copy(s, m)' |
+%% | The process of an epoch has a new member | `StartAdd(e, s)' |
+%% | The process of an epoch has the set of members of an addition for the coordinated state | `SendAdd(e)' |
+%% | The process of an epoch has removed the StorageServer of an addition without this set | `AbortAdd(e)' |
+%% | The process of an epoch has the set of members of a removal for the coordinated state | `StartRemove(e, s)' |
+%% | The members of the current epoch of the coordinated state change | `WriteMembers(e)' |
+%% | The process of an epoch has ended a change of the members | `EndChange(e)' |
+%% | A member is a follower of its epoch | `StepDown(s)' |
 %%
 %% Any other change is `Invalid', which the model never allows. Examples
 %% are a new record of a member that no Sequencer assigned, and a new
@@ -50,6 +57,8 @@
 %% <ul>
 %% <li>the recovery count, the current epoch and the end version of each
 %%   ended epoch of the coordinated state;</li>
+%% <li>the members of an epoch in the coordinated state and in the process of the
+%%   epoch, after a change of the members;</li>
 %% <li>the last LSN, the read version and the Known Committed Version of
 %%   the process of an epoch;</li>
 %% <li>the Recovery Version of a recovery;</li>
@@ -81,6 +90,13 @@
 %% The follower takes no other action between that state and the end of the
 %% change.
 %%
+%% A StorageServer that joins a running epoch answers the process of the epoch some
+%% time before the process handles the answer. The model joins the two steps. The
+%% StorageServer is a follower of the trace until the action `StartAdd'. A record of
+%% an added StorageServer gives `Persist' if the Known Committed Version is that of the
+%% record, and `Tail' otherwise. The action `StepDown' is placed at the last state in
+%% which the coordinated state had the epoch without the StorageServer.
+%%
 %% == Epochs and LSNs ==
 %%
 %% The model starts with the epoch 1 in the coordinated state. The trace
@@ -106,6 +122,9 @@
 %%   the version of the member is below the Recovery Version of the code, the
 %%   Sequencer has not received the answer, and the trace has no `LockMember'
 %%   action.</li>
+%% <li>The model does not have an addition to an epoch by a StorageServer that has
+%%   already joined or followed a later epoch. The trace does not have such an
+%%   addition, because the coordinated state cannot take it.</li>
 %% <li>The model does not have the loss of the answer to a join. If a
 %%   StorageServer joined an epoch before the write of the coordinated state
 %%   and is not a member, the `Join' action is placed after the write.</li>
@@ -118,10 +137,9 @@
 %%   model. The trace does not have the time at which a client sent its
 %%   request. The requests that share a confirmation arrived before its
 %%   start.</li>
-%% <li>The process of an epoch counts the answers of the members to a
-%%   confirmation and does not keep their names. Each `ReadConfirm' action
-%%   is placed at the start of the confirmation, for a member that no
-%%   Sequencer had locked at that point.</li>
+%% <li>Each `ReadConfirm' action is placed at the start of the confirmation, or
+%%   after the `StartAdd' action of the member. A member that is not locked when it
+%%   answers was not locked at the start.</li>
 %% <li>The trace compares the LSNs of the writes of a store with the
 %%   records that the StorageServer of the model has applied. It does not
 %%   compare keys and values. The model has none.</li>
@@ -177,7 +195,7 @@ view(Tab, CState) ->
 %% record of its log. `floor' is the last LSN that the log does not have. An epoch that the StorageServer does not have is 0.
 view_storage(Tab, Pid) ->
     case eta_observe:read(Pid) of
-        State = #{version := Version, oldest := Oldest, rollbacks := Rollbacks, copy := Copy, copies := Copies, engine := Engine, view := View, log := Log, floor := Floor} ->
+        State = #{version := Version, oldest := Oldest, rollbacks := Rollbacks, copy := Copy, copies := Copies, adding := Adding, engine := Engine, view := View, log := Log, floor := Floor} ->
             #{kcv := KCV, epoch := Epoch, joined := Joined, promised := Promised} = State,
             [
                 {Pid, #{
@@ -186,6 +204,7 @@ view_storage(Tab, Pid) ->
                     epoch => epoch_or_0(Epoch),
                     joined => epoch_or_0(Joined),
                     promised => epoch_or_0(Promised),
+                    adding => epoch_or_0(Adding),
                     copying => Copy =/= undefined,
                     copies => Copies,
                     records => records(Log),
@@ -254,15 +273,21 @@ view_cstate(_NoState) ->
 %% The state of the process of an epoch, after its recovery has ended.
 view_epoch(Pid) ->
     case eta_observe:read(Pid) of
-        #{epoch := Epoch, last := Last, live := Live, kcv := KCV, commits := Commits, reads := Reads, next_read := NextRead} when is_integer(Epoch) ->
+        #{epoch := Epoch, last := Last, live := Live, kcv := KCV, commits := Commits, reads := Reads, next_read := NextRead, members := Members, change := Change} when is_integer(Epoch) ->
             [
                 {Epoch, #{
                     last => Last,
                     live => Live,
                     kcv => KCV,
                     commits => #{LSN => element(3, Commit) || LSN := Commit <- Commits, LSN =/= 0},
+                    members => Members,
+                    change =>
+                        case Change of
+                            undefined -> undefined;
+                            #{timer := Timer} -> (maps:with([kind, storage, target], Change))#{id => Timer}
+                        end,
                     %% For each confirmation in progress: the read version
-                    %% and the number of confirmations that the Proxy
+                    %% and the members whose confirmations the Proxy
                     %% still needs (the fields `version' and `needed').
                     reads => #{Id => {element(4, Read), element(5, Read)} || Id := Read <- Reads},
                     next_read => NextRead
@@ -297,17 +322,27 @@ actions(States) ->
         [First = #{cs := #{current := E1}} | Rest] ->
             All = [First | Rest],
             Indexed = maps:from_list(lists:enumerate(All)),
-            Members = maps:from_list([{Epoch, Pids} || #{cs := #{current := Epoch, members := Pids}} <- All]),
-            #{E1 := FirstMembers} = Members,
+            Members = maps:groups_from_list(
+                fun({Epoch, _Pids}) -> Epoch end,
+                fun({_Epoch, Pids}) -> Pids end,
+                [{Epoch, Pids} || #{cs := #{current := Epoch, members := Pids}} <- All]
+            ),
+            #{E1 := [FirstMembers | _]} = Members,
             S0 = #{
                 %% The epoch of the code that is the epoch 1 of the model.
                 e1 => E1,
                 gap => gap(All, E1),
                 %% The kept states, the number of the state that `step/4'
-                %% handles, and the members of each epoch.
+                %% handles, and the sets of members of each epoch in the order
+                %% of the run.
                 states => Indexed,
                 index => 1,
                 members => Members,
+                %% The members that the process of each epoch has after the last
+                %% action, and the epoch of each StorageServer with a `StartAdd'
+                %% action.
+                mem => #{},
+                started => #{},
                 %% The previous LSN of each LSN.
                 prev => previous(All),
                 %% For each epoch: the epoch that the coordinated state had
@@ -333,15 +368,15 @@ actions(States) ->
                 %% the epochs with an `Accept' action.
                 acked => #{},
                 accepted => #{},
+                %% The Known Committed Version that the record of each LSN carries.
+                kcv_of => #{},
                 %% The Known Committed Version of the members of each epoch
                 %% after each LSN. See `step_epoch/4'.
-                kcv_after => kcv_after(All),
+                kcv_after => kcv_after(All, Members),
                 %% The number of the model for each confirmation of the
-                %% process of an epoch. For each number: the members of the
-                %% epoch that no Sequencer had locked at the start, and the
-                %% number of confirmations that the Proxy has counted.
+                %% process of an epoch, and the number and the member of each answer
+                %% that the Proxy has received.
                 rid => #{},
-                cands => #{},
                 filled => #{},
                 %% The number of the model for each StorageServer, and the
                 %% state of each StorageServer after its last change.
@@ -431,7 +466,8 @@ step_cstate(Same, Same, _Next, S) ->
 %% No action of the model lowers the recovery count.
 step_cstate(#{count := C0}, #{count := C1}, _Next, S) when C1 < C0 ->
     add(#{act => "Invalid", what => "lower recovery count"}, S);
-step_cstate(#{count := C0, current := U0, ends := Ends0}, CS = #{count := C1, current := U1, ends := Ends1}, _Next, S0) ->
+step_cstate(CS0 = #{count := C0, current := U0, ends := Ends0}, CS = #{count := C1, current := U1, ends := Ends1}, _Next, S00) ->
+    S0 = write_members(CS0, CS, S00),
     %% The epochs that wrote the coordinated state in this change.
     Ended = lists:sort(maps:keys(Ends1) -- maps:keys(Ends0)),
     Writers =
@@ -465,6 +501,14 @@ step_cstate(#{count := C0, current := U0, ends := Ends0}, CS = #{count := C1, cu
             end
     end.
 
+%% The write of the members of the current epoch.
+write_members(#{current := U, members := Before}, #{current := U, members := After}, S) when U =/= 0, Before =/= After ->
+    E = me(U, S),
+    Checks = [{"csMem", [E, store(Pid, S)], lists:member(Pid, After)} || Pid <- lists:usort(Before ++ After)],
+    add(#{act => "WriteMembers", e => E, chk => Checks}, S);
+write_members(_Before, _After, S) ->
+    S.
+
 %% The write of the epoch `N'.
 write_cstate(N, #{ends := Ends}, S = #{m := M, rv := RVs}) ->
     %% The epoch that this write ended, and its end version.
@@ -488,10 +532,11 @@ step_epoch(Epoch, undefined, View, S0 = #{first := Firsts, rv := RVs}) ->
     case Firsts of
         #{Epoch := First} ->
             S1 = accept(Epoch, S0),
-            Start = #{last => First, live => First, kcv => maps:get(Epoch, RVs, 0), commits => #{}, reads => #{}, next_read => 1},
-            S2 = S1#{assigned := maps:merge(#{Epoch => []}, maps:get(assigned, S1))},
+            Members = first_members(Epoch, S1),
+            Start = #{last => First, live => First, kcv => maps:get(Epoch, RVs, 0), commits => #{}, reads => #{}, next_read => 1, members => Members, change => undefined},
+            S2 = S1#{assigned := maps:merge(#{Epoch => []}, maps:get(assigned, S1)), mem := (maps:get(mem, S1))#{Epoch => Members}},
             case View of
-                #{last := First} -> step_reads(Epoch, Start, View, check_epoch(Epoch, View, S2));
+                #{last := First, change := undefined} -> step_reads(Epoch, Start, View, check_epoch(Epoch, View, S2));
                 _ -> step_epoch(Epoch, Start, View, S2)
             end;
         _ ->
@@ -502,7 +547,8 @@ step_epoch(Epoch, Was = #{last := L0, kcv := K0}, View = #{last := L1, kcv := K1
     %% The new confirmations. A change can contain the start of a
     %% confirmation and a later `Ack'. `ack/3' places the start of a
     %% confirmation before the `Ack' of an LSN above its read version.
-    S0 = S00#{pending := {Epoch, [{Id, maps:get(Id, maps:get(reads, View), answered)} || Id <- lists:seq(maps:get(next_read, Was), maps:get(next_read, View) - 1)]}},
+    Ended = change_ended(Epoch, Was, View, S00),
+    S0 = Ended#{pending := {Epoch, [{Id, maps:get(Id, maps:get(reads, View), answered)} || Id <- lists:seq(maps:get(next_read, Was), maps:get(next_read, View) - 1)]}},
     %% The new LSNs, oldest first, from the previous LSN of each one.
     New = chain(L1, L0, Commits, []),
     Acks = [V || V <- lists:sort(Had), V > K0, V > maps:get(Epoch, Acked, 0), V =< K1],
@@ -532,6 +578,90 @@ step_epoch(Epoch, Was = #{last := L0, kcv := K0}, View = #{last := L1, kcv := K1
             (step_reads(Epoch, Was, View, S3))#{pending := none}
     end.
 
+%% The end of a change of the members. The commits and the reads in progress no longer
+%% wait for a removed member, so the action is before the `Ack' and the `ReadDone'
+%% actions of the same step.
+change_ended(_Epoch, #{change := undefined}, _View, S) ->
+    S;
+change_ended(_Epoch, #{change := #{id := Id}}, #{change := #{id := Id}}, S) ->
+    S;
+change_ended(Epoch, #{change := #{target := Target}}, _View, S = #{mem := Mem}) when Target =/= undefined ->
+    add(#{act => "EndChange", e => me(Epoch, S)}, S#{mem := Mem#{Epoch => Target}});
+change_ended(Epoch, #{change := #{kind := add, storage := Pid}}, _View, S = #{mem := Mem}) ->
+    #{Epoch := Before} = Mem,
+    case lists:member(Pid, Before) of
+        true -> add(#{act => "AbortAdd", e => me(Epoch, S)}, S#{mem := Mem#{Epoch => lists:delete(Pid, Before)}});
+        false -> S
+    end;
+change_ended(_Epoch, _Was, _View, S) ->
+    S.
+
+%% The start of a change of the members and its set of members, and the check of the
+%% members after the step.
+change_started(Epoch, Was, View = #{members := Members, change := Change}, S0 = #{mem := Mem, sid := Sids}) ->
+    #{Epoch := Before} = Mem,
+    Sent =
+        case {Was, Change} of
+            {_, undefined} -> false;
+            {_, #{target := undefined}} -> false;
+            {#{change := #{id := Id, target := Target}}, #{id := Id}} -> Target =:= undefined;
+            _ -> true
+        end,
+    S1 =
+        case [Pid || Pid <- Members -- Before, not has_left(Pid, Epoch, S0)] of
+            [] -> S0;
+            [Added] -> start_add(Epoch, Added, View, S0);
+            _ -> add(#{act => "Invalid", what => "the process of an epoch has two new members"}, S0)
+        end,
+    S2 =
+        case Change of
+            #{kind := add, storage := Late} when Sent ->
+                case has_left(Late, Epoch, S1) andalso not lists:member(Late, map_get(Epoch, map_get(mem, S1))) of
+                    true -> S1;
+                    false -> add(#{act => "SendAdd", e => me(Epoch, S1)}, S1)
+                end;
+            #{kind := remove, storage := Removed} when Sent -> add(#{act => "StartRemove", e => me(Epoch, S1), s => store(Removed, S1)}, S1);
+            _ -> S1
+        end,
+    case {S2, Before -- Members} of
+        {S0, []} ->
+            S0;
+        _ ->
+            #{mem := #{Epoch := Now}} = S2,
+            Known = [Pid || Pid <- lists:usort(Before ++ Members), is_map_key(Pid, Sids), lists:member(Pid, Now) orelse not has_left(Pid, Epoch, S2)],
+            check([{"mem", [me(Epoch, S2), store(Pid, S2)], lists:member(Pid, Members)} || Pid <- Known], now(S2))
+    end.
+
+%% The StorageServer has joined or follows a later epoch. The process of `Epoch' can
+%% handle the answer of the StorageServer to an addition after that. A later
+%% Sequencer has then locked the coordinated state, and the addition has no effect. The
+%% trace does not have the addition. A write of the members to the coordinated state
+%% would be a `WriteMembers' action that the model does not allow.
+has_left(Pid, Epoch, S) ->
+    #{epoch := Known, promised := Promised} = state_of(Pid, S),
+    Known > Epoch orelse Promised > Epoch.
+
+%% The added StorageServer is a member of the model from this action. It confirms the
+%% reads in progress.
+start_add(Epoch, Pid, #{reads := Reads}, S0 = #{mem := Mem, started := Started, ss := SS, rid := Rids, sid := Sids}) ->
+    case is_map_key(Pid, Sids) of
+        true ->
+            State = state_of(Pid, S0),
+            S1 = add(#{act => "StartAdd", e => me(Epoch, S0), s => store(Pid, S0)}, S0#{
+                mem := Mem#{Epoch => maps:get(Epoch, Mem, first_members(Epoch, S0)) ++ [Pid]},
+                started := Started#{Pid => Epoch},
+                ss := SS#{Pid => State#{joined := Epoch}}
+            }),
+            InProgress = lists:sort([maps:get({Epoch, Id}, Rids) || Id <- maps:keys(Reads), is_map_key({Epoch, Id}, Rids)]),
+            lists:foldl(fun(R, S) -> slot(R, Pid, S) end, S1, InProgress);
+        false ->
+            add(#{act => "Invalid", what => "an added StorageServer without data"}, S0)
+    end.
+
+%% The place of the `ReadConfirm' action of the member `Pid' for the confirmation `R'.
+slot(R, Pid, S = #{sid := Sids}) ->
+    add(#{act => slot, q => R, pid => Pid, s => maps:get(Pid, Sids, 0)}, S).
+
 %% The confirmations of the process of an epoch. One confirmation answers
 %% the requests for a read version that wait at its start, so one
 %% confirmation is one request of the model.
@@ -540,40 +670,39 @@ step_epoch(Epoch, Was = #{last := L0, kcv := K0}, View = #{last := L1, kcv := K1
 %% <li>A new confirmation gives `ReadStart' and `ReadSeq'. The process
 %%   takes its read version in the step in which it starts the
 %%   confirmation.</li>
-%% <li>The process counts the answers of the members and does not keep
-%%   their names. Each counted answer gives one `ReadConfirm' action,
-%%   which is placed at the start of the confirmation, for a member that
-%%   no Sequencer had locked at that point. A member that is not locked
+%% <li>Each answer of a member gives one `ReadConfirm' action, which is placed at
+%%   the start of the confirmation. A member that is not locked
 %%   when it answers was not locked at the start. See
 %%   `confirmations/2'.</li>
 %% <li>A confirmation that the process has removed gives `ReadDone'. The
 %%   process removes a confirmation only when it answers the clients.</li>
 %% </ul>
-step_reads(Epoch, #{reads := Had, next_read := Next0}, #{reads := Reads, next_read := Next1}, S0) ->
+%%
+%% The process adds a member to the reads in progress. The end of a read is
+%% therefore before the start of an addition in the same step.
+step_reads(Epoch, Was = #{reads := Had, next_read := Next0}, View = #{reads := Reads, next_read := Next1, members := Members}, S0) ->
     S1 = lists:foldl(
         fun(Id, S = #{rid := Rids}) ->
             {Version, Needed0} = maps:get(Id, Had),
             case {Rids, Reads} of
-                {#{{Epoch, Id} := R}, #{Id := {_Version, Needed1}}} -> confirmed(R, Needed0 - Needed1, S);
-                {#{{Epoch, Id} := R}, _Answered} -> read_done(R, Version, confirmed(R, Needed0, S));
+                {#{{Epoch, Id} := R}, #{Id := {_Version, Needed1}}} -> confirmed(R, Needed0 -- Needed1, Members, S);
+                {#{{Epoch, Id} := R}, _Answered} -> read_done(R, Version, confirmed(R, Needed0, Members, S));
                 _ -> add(#{act => "Invalid", what => "a confirmation without a start"}, S)
             end
         end,
         S0,
         lists:sort(maps:keys(Had))
     ),
-    lists:foldl(fun(Id, S) -> read_start(Epoch, Id, maps:get(Id, Reads, answered), S) end, S1, lists:seq(Next0, Next1 - 1)).
+    lists:foldl(fun(Id, S) -> read_start(Epoch, Id, maps:get(Id, Reads, answered), S) end, change_started(Epoch, Was, View, S1), lists:seq(Next0, Next1 - 1)).
 
 read_start(Epoch, Id, _Now, S = #{rid := Rids}) when is_map_key({Epoch, Id}, Rids) ->
     %% `ack/3' has placed the start.
     S;
-read_start(Epoch, Id, Now, S0 = #{rid := Rids, cands := Cands, filled := Filled}) ->
+read_start(Epoch, Id, Now, S0 = #{rid := Rids, mem := Mem}) ->
     R = map_size(Rids) + 1,
-    Members = members(Epoch, S0),
-    Running = [store(Pid, S0) || Pid <- Members, #{joined := J, promised := P} <- [state_of(Pid, S0)], J =:= Epoch, P =:= Epoch],
-    S1 = add(#{act => "ReadStart", q => R, e => me(Epoch, S0)}, S0#{rid := Rids#{{Epoch, Id} => R}, cands := Cands#{R => Running}, filled := Filled#{R => 0}}),
+    S1 = add(#{act => "ReadStart", q => R, e => me(Epoch, S0)}, S0#{rid := Rids#{{Epoch, Id} => R}}),
     %% The places of the `ReadConfirm' actions of this confirmation.
-    S2 = lists:foldl(fun(J, S) -> add(#{act => slot, q => R, j => J}, S) end, S1, lists:seq(1, length(Members))),
+    S2 = lists:foldl(fun(Pid, S) -> slot(R, Pid, S) end, S1, maps:get(Epoch, Mem)),
     %% A confirmation that the process started and removed in one change
     %% is not in the state. The trace does not have its read version.
     #{m := M} = S2,
@@ -583,10 +712,10 @@ read_start(Epoch, Id, Now, S0 = #{rid := Rids, cands := Cands, filled := Filled}
         _ -> add(#{act => "Invalid", what => "the read version of a confirmation is unknown"}, S2)
     end.
 
-confirmed(_R, 0, S) ->
-    S;
-confirmed(R, Count, S = #{filled := Filled}) ->
-    S#{filled := Filled#{R := maps:get(R, Filled) + Count}}.
+%% The members `Pids' have answered. A StorageServer that is not a member after the
+%% step has not answered.
+confirmed(R, Pids, Members, S = #{filled := Filled}) ->
+    S#{filled := maps:merge(Filled, #{{R, Pid} => true || Pid <- Pids, lists:member(Pid, Members)})}.
 
 read_done(R, Version, S = #{m := M}) ->
     case M of
@@ -595,21 +724,23 @@ read_done(R, Version, S = #{m := M}) ->
     end.
 
 %% Replaces the places of the `ReadConfirm' actions. The confirmation `R'
-%% has one action for each answer that the process counted.
-confirmations(Actions, #{filled := Filled, cands := Cands}) ->
-    lists:filtermap(
+%% has one action for each member that answered. The process can remove a member
+%% and add it again during a confirmation. The model then has the first place.
+confirmations(Actions, #{filled := Filled}) ->
+    {Placed, _Left} = lists:mapfoldl(
         fun
-            (#{act := slot, q := R, j := J}) ->
-                case {J =< maps:get(R, Filled), lists:sublist(maps:get(R, Cands), J, 1)} of
-                    {false, _} -> false;
-                    {true, [Store]} -> {true, #{act => "ReadConfirm", q => R, s => Store, chk => []}};
-                    {true, []} -> {true, #{act => "Invalid", what => "more confirmations than members that were not locked at the start", chk => []}}
+            (#{act := slot, q := R, pid := Pid, s := Store}, Left) ->
+                case maps:take({R, Pid}, Left) of
+                    {true, Rest} -> {[#{act => "ReadConfirm", q => R, s => Store, chk => []}], Rest};
+                    error -> {[], Left}
                 end;
-            (_Action) ->
-                true
+            (Action, Left) ->
+                {[Action], Left}
         end,
+        Filled,
         Actions
-    ).
+    ),
+    lists:append(Placed).
 
 accept(Epoch, S = #{accepted := Accepted}) ->
     add(#{act => "Accept", e => me(Epoch, S)}, S#{accepted := Accepted#{Epoch => true}}).
@@ -645,7 +776,8 @@ ack(Epoch, V, S0) ->
         _ -> add(#{act => "Invalid", what => "an acknowledged LSN is unknown"}, S)
     end.
 
-assign(Epoch, Prev, V, S = #{m := M}) ->
+assign(Epoch, Prev, V, S0 = #{m := M, acked := Acked, rv := RVs, kcv_of := Carried}) ->
+    S = S0#{kcv_of := Carried#{V => maps:get(Epoch, Acked, maps:get(Epoch, RVs, 0))}},
     case M of
         #{Prev := Number} ->
             add(#{act => "Assign", e => me(Epoch, S), chk => [{"last", [me(Epoch, S)], Number + 1}]}, S#{m := M#{V => Number + 1}});
@@ -692,8 +824,15 @@ step_storage(_Pid, Same, Same, S) ->
     S;
 %% A StorageServer removes its data at the start of a copy. The action `Copy'
 %% gives the end of the copy.
-step_storage(Pid, _Prev, #{copying := true}, S) ->
-    S#{{copying, Pid} => true};
+%% A StorageServer that joins a running epoch is a follower again before a copy.
+step_storage(Pid, _Prev, #{copying := true, joined := Joined}, S0) ->
+    S = S0#{{copying, Pid} => true},
+    case state_of(Pid, S) of
+        #{joined := Epoch, epoch := Epoch} when Joined =:= 0, is_map_key(Pid, map_get(sid, S)) ->
+            step_down(Pid, Epoch, S);
+        _ ->
+            S
+    end;
 step_storage(Pid, Prev, View0 = #{copies := Copies}, S00) ->
     S0 = #{sid := Sids} = failed_copy(Pid, Copies, S00),
     Known = S0#{sid := maps:merge(#{Pid => map_size(Sids) + 1}, Sids)},
@@ -703,8 +842,10 @@ step_storage(Pid, Prev, View0 = #{copies := Copies}, S00) ->
     S1 = complete_log(View, changes(Pid, Was, View, Known)),
     S2 = #{m := M, ss := SS} = S1,
     #{version := V0} = Was,
+    %% `unseen_add/5' can have made the StorageServer a member.
+    #{joined := Joined} = normal(Pid, View0, S2),
     #{version := Version, epoch := Epoch, kcv := KCV, rows := Rows} = View,
-    S3 = S2#{ss := SS#{Pid => maps:with([version, epoch, joined, promised, kcv, copies], View)}},
+    S3 = S2#{ss := SS#{Pid => maps:with([version, epoch, joined, promised, kcv, copies], View#{joined := Joined})}},
     case maps:get(count, S3) of
         Before ->
             S3;
@@ -765,7 +906,7 @@ state_of(Pid, S = #{ss := SS, e1 := E1}) ->
             State;
         _ ->
             Joined =
-                case lists:member(Pid, members(E1, S)) of
+                case lists:member(Pid, first_members(E1, S)) of
                     true -> E1;
                     false -> 0
                 end,
@@ -773,9 +914,16 @@ state_of(Pid, S = #{ss := SS, e1 := E1}) ->
     end.
 
 %% The model has no epoch before the first one. A StorageServer that has joined
-%% the first epoch and is not one of its members is a follower in the model.
-normal(Pid, View = #{epoch := Epoch, joined := Joined, promised := Promised}, S = #{e1 := E1}) ->
-    IsMember = Joined > E1 orelse (Joined =:= E1 andalso lists:member(Pid, members(E1, S))),
+%% the first epoch and is not one of its members is a follower in the model. A
+%% StorageServer that joins a running epoch is a follower until its `StartAdd'
+%% action.
+normal(Pid, View = #{epoch := Epoch, joined := Joined, promised := Promised, adding := Adding}, S = #{e1 := E1, started := Started}) ->
+    IsMember =
+        case Started of
+            #{Pid := Joined} -> true;
+            _ when Adding =:= Joined -> false;
+            _ -> Joined > E1 orelse (Joined =:= E1 andalso lists:member(Pid, first_members(E1, S)))
+        end,
     View#{
         epoch := max(E1, Epoch),
         promised := max(E1, Promised),
@@ -791,6 +939,11 @@ normal(Pid, View = #{epoch := Epoch, joined := Joined, promised := Promised}, S 
 changes(Pid, Was = #{copies := C0}, View = #{copies := C1, kcv := KCV, epoch := Epoch}, S) when C1 =/= C0 ->
     Copied = Was#{copies := C1, version := KCV, kcv := KCV, epoch := Epoch},
     changes(Pid, Copied, View, copy(Pid, Was, Copied, S));
+%% The member is a follower of the same epoch after the change. It received the new
+%% records as a member.
+changes(Pid, Was = #{joined := K, epoch := K, version := V0}, View = #{joined := 0, epoch := K}, S) when K =/= 0 ->
+    S1 = step_down(Pid, K, records(Pid, Was, View#{joined := K}, V0, S)),
+    locked(Pid, Was, View, S1);
 changes(Pid, Was0 = #{joined := J0, version := V0}, View = #{joined := J1, epoch := K1}, S0 = #{e1 := E1, joined_at := JoinedAt}) ->
     {Was, V, S1} =
         case J1 =/= J0 andalso J1 > E1 of
@@ -821,11 +974,12 @@ tail_before_join(_Pid, _Was, _View, S) ->
     S.
 
 %% The change of the known epoch and of the version, from the version `V'.
-records(Pid, #{epoch := K, kcv := KCV0}, #{epoch := K, joined := J, version := V1, kcv := KCV1}, V, S) ->
+records(Pid, #{epoch := K, kcv := KCV0}, #{epoch := K, joined := J, adding := Adding, version := V1, kcv := KCV1}, V, S) ->
     if
         V1 =:= V -> S;
         V1 < V -> add(#{act => "Invalid", what => "a StorageServer has a lower version in its epoch"}, S);
-        J =:= K -> persists(Pid, K, V, V1, S);
+        J =:= K -> member_records(Pid, K, {V, KCV0}, {V1, KCV1}, S);
+        Adding =:= K -> unseen_add(Pid, K, {V, KCV0}, {V1, KCV1}, S);
         true -> tails(Pid, K, {V, KCV0}, {V1, KCV1}, S)
     end;
 records(Pid, #{epoch := K0}, #{epoch := K1, joined := K1, version := V1}, V, S) when K1 > K0, V1 > V ->
@@ -842,6 +996,47 @@ records(Pid, Was = #{epoch := K0}, View = #{epoch := K1}, V, S0 = #{states := St
     end;
 records(_Pid, _Was, _View, _V, S) ->
     add(#{act => "Invalid", what => "a StorageServer knows an earlier epoch"}, S).
+
+%% The new records of a member. An added StorageServer also follows a member until it has
+%% read the coordinated state. The Known Committed Version of an answer of a member can
+%% be above that of the record. No member had the records with the version of
+%% the change if the process of the epoch sent them.
+member_records(Pid, Epoch, {V, KCV0}, {V1, KCV1}, S = #{started := Started, kcv_of := Carried}) ->
+    Pushed = maps:get(V1, Carried, unknown),
+    case Started of
+        #{Pid := Epoch} when Pushed =:= unknown; KCV1 =/= max(KCV0, Pushed) ->
+            case tail_source(Pid, Epoch, KCV0, {V1, KCV1}, S) of
+                none -> persists(Pid, Epoch, V, V1, S);
+                _Found -> tails(Pid, Epoch, {V, KCV0}, {V1, KCV1}, S)
+            end;
+        _ -> persists(Pid, Epoch, V, V1, S)
+    end.
+
+%% New records of a StorageServer that joins the running epoch. If no member had the
+%% records, the process of the epoch sent them after the start of the addition, and
+%% stopped before the harness read its state. The trace then has the `StartAdd' action
+%% before the records, as for `unseen_assign/4'.
+unseen_add(Pid, Epoch, {V, KCV0}, {V1, KCV1}, S) ->
+    case tail_source(Pid, Epoch, KCV0, {V1, KCV1}, S) of
+        none -> persists(Pid, Epoch, V, V1, start_add(Epoch, Pid, #{reads => #{}}, S));
+        _Found -> tails(Pid, Epoch, {V, KCV0}, {V1, KCV1}, S)
+    end.
+
+%% The StorageServer has read from the coordinated state that it is not a member of the
+%% epoch.
+step_down(Pid, Epoch, S0 = #{index := Index, states := States, started := Started, ss := SS}) ->
+    First = maps:get({last, Pid}, S0, 1),
+    Without = fun(I) ->
+        #{I := #{cs := #{current := Current, members := Members}}} = States,
+        Current =:= Epoch andalso not lists:member(Pid, Members)
+    end,
+    State = state_of(Pid, S0),
+    S = S0#{started := maps:remove(Pid, Started), ss := SS#{Pid => State#{joined := 0}}},
+    case lists:dropwhile(fun(I) -> not Without(I) end, lists:seq(Index, First, -1)) of
+        [Index | _] -> act(Pid, #{act => "StepDown", s => store(Pid, S)}, S);
+        [Found | _] -> add_at(Found, #{act => "StepDown", s => store(Pid, S)}, S#{{last, Pid} => Found});
+        [] -> add(#{act => "Invalid", what => "a StorageServer leaves an epoch that has it as a member"}, S)
+    end.
 
 %% The StorageServer enters the epoch `N' as a follower. The first state with a
 %% StorageServer can be later than its first records, because the harness adds
@@ -870,7 +1065,7 @@ join(Pid, N, S0 = #{ended := Ended, joined_at := JoinedAt, written_at := Written
     Action = #{act => "Join", s => store(Pid, S1), e => E},
     case WrittenAt of
         #{N := Written} when Written > Index ->
-            case lists:member(Pid, members(N, S1)) of
+            case lists:member(Pid, first_members(N, S1)) of
                 true -> act(Pid, Action, S1);
                 false -> add_at(Written, Action, S1)
             end;
@@ -895,7 +1090,7 @@ lock_member(_Pid, N, #{joined := J, epoch := K}, S) when N =:= J; N =:= K ->
     S;
 lock_member(Pid, N, #{version := Version}, S) ->
     #{ended := Ended, joined_at := JoinedAt, recovers := Recovers, index := Index, count := Count} = S,
-    IsMember = lists:member(Pid, members(maps:get(N, Recovers, 0), S)),
+    IsMember = lists:member(Pid, last_members(maps:get(N, Recovers, 0), S)),
     case IsMember andalso not is_map_key(N, Ended) andalso Version >= maps:get(N, JoinedAt, 0) of
         true ->
             First = maps:get({lock, Pid, Index}, S, Count),
@@ -971,8 +1166,7 @@ unseen_assign(Epoch, Prev, LSN, S0 = #{m := M, first := Firsts, assigned := Assi
 
 %% A follower has applied the records of an answer of a member of the epoch.
 tails(Pid, Epoch, {V, KCV0}, {V1, KCV1}, S0 = #{prev := Previous}) ->
-    HadRecords = fun(#{version := Version, kcv := KCV}) -> Version >= V1 andalso max(KCV0, KCV) =:= KCV1 end,
-    case {chain(V1, V, Previous, []), answered_at(Pid, Epoch, HadRecords, S0)} of
+    case {chain(V1, V, Previous, []), tail_source(Pid, Epoch, KCV0, {V1, KCV1}, S0)} of
         {invalid, _} ->
             add(#{act => "Invalid", what => "a follower has a version without a chain of records"}, S0);
         {_, none} ->
@@ -981,6 +1175,12 @@ tails(Pid, Epoch, {V, KCV0}, {V1, KCV1}, S0 = #{prev := Previous}) ->
             Action = #{act => "Tail", s => store(Pid, S0), q => store(Member, S0)},
             lists:foldl(fun(_Record, S) -> add_tail(Index, Member, Action, S) end, S0, Chain)
     end.
+
+%% The last state in which a member had the records up to `V1' and the Known Committed
+%% Version of the answer, and that member.
+tail_source(Pid, Epoch, KCV0, {V1, KCV1}, S) ->
+    HadRecords = fun(#{version := Version, kcv := KCV}) -> Version >= V1 andalso max(KCV0, KCV) =:= KCV1 end,
+    answered_at(Pid, Epoch, HadRecords, S).
 
 %% A follower has ended a copy of the data of a member of the epoch.
 copy(Pid, #{epoch := Epoch}, #{version := Version, epoch := Copied}, S) ->
@@ -1045,8 +1245,16 @@ state_at(Pid, Epoch, Fun, S = #{index := Index, states := States}) ->
     end,
     Search(Index - 1).
 
+%% Each StorageServer that was a member of the epoch.
 members(Epoch, #{members := Members}) ->
-    maps:get(Epoch, Members, []).
+    lists:usort(lists:append(maps:get(Epoch, Members, []))).
+
+%% The members at the write of the epoch, and the members at its end.
+first_members(Epoch, #{members := Members}) ->
+    hd(maps:get(Epoch, Members, [[]])).
+
+last_members(Epoch, #{members := Members}) ->
+    lists:last(maps:get(Epoch, Members, [[]])).
 
 %% The number of the model for a StorageServer.
 store(Pid, #{sid := Sids}) ->
@@ -1090,9 +1298,11 @@ check(_Checks, S = #{acts := []}) ->
 
 %% For each epoch: `{LSN, KCV}' for each time that a member of the epoch had the
 %% version `LSN' after a change, with its Known Committed Version, in the order
-%% of the LSNs.
-kcv_after(States) ->
-    Pairs = lists:usort([{Epoch, Version, KCV} || #{storages := Storages} <- States, _Pid := #{joined := Epoch, epoch := Epoch, version := Version, kcv := KCV} <- Storages]),
+%% of the LSNs. An added member is not in the result, because it can have the Known
+%% Committed Version of another member.
+kcv_after(States, Members) ->
+    First = fun(Pid, Epoch) -> lists:member(Pid, first_members(Epoch, #{members => Members})) end,
+    Pairs = lists:usort([{Epoch, Version, KCV} || #{storages := Storages} <- States, Pid := #{joined := Epoch, epoch := Epoch, version := Version, kcv := KCV} <- Storages, First(Pid, Epoch)]),
     maps:groups_from_list(fun({Epoch, _, _}) -> Epoch end, fun({_, Version, KCV}) -> {Version, KCV} end, Pairs).
 
 %% 1 plus the highest number of LSNs that an epoch assigned above the

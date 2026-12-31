@@ -32,11 +32,12 @@ session only, and not on the lease. `Owned.tla` has no workers and no clocks.
 
 | Part | In the model |
 |---|---|
-| Coordinated state | One register with two atomic operations: `LockCState` and `WriteCState` |
+| Coordinated state | One register with two atomic operations: `LockCState` and `WriteCState`. `WriteMembers` is a third one, with `MaxChanges` above 0 |
 | Sequencer | One for each epoch. It performs the recovery, sends the recovery transaction, assigns LSNs and keeps the read version |
 | Proxy | One for each epoch. It keeps a Known Committed Version, answers clients and gives read versions |
 | StorageServer | One for each element of `Stores`. It is a member of an epoch, or a follower. It keeps its version, its Known Committed Version and its records from one epoch to the next one |
 | Members of an epoch | A set of StorageServers. Each non-empty set can be the members of epoch 1. The members of a later epoch are the StorageServers that joined it before the write of the coordinated state, so two epochs can have different numbers of members |
+| Change of the members | With `MaxChanges` above 0, the Sequencer adds a StorageServer to the running epoch or removes a member from it |
 | Log record | An LSN, the previous LSN, and the Known Committed Version of the Proxy |
 | Request for a read version | One for each element of `Reads`. The Sequencer answers, and the members confirm that the epoch is live, in any order |
 
@@ -93,6 +94,59 @@ every member has confirmed that no Sequencer has locked it.
   StorageServer, at the lower one of the version and the Known Committed
   Version of that StorageServer. The code copies only after the removal of
   records from the log. The model permits the copy at any time.
+
+### Changes of the members of a running epoch
+
+The process of an epoch changes the members without a recovery
+([`redwall_epoch`](../src/redwall_epoch.erl), "Changes of the members"). The configs
+with the name `RecoveryChange` and four reachability configs have
+`MaxChanges = 2`. The trace validation has `MaxChanges = 1000`. The other configs
+have `MaxChanges = 0`, without these changes.
+
+The rule is: while the coordinated state can have one of two sets of
+members, every acknowledged LSN is on every member of both sets. A recovery reads
+one of the two sets, and needs the answer of one member of that set.
+
+A StorageServer joins a running epoch in these steps:
+
+1. `StartAdd(e, s)`: the follower `s` has a record of the epoch `e`. It joins the
+   epoch and answers with its version. The Proxy sends the later records to `s`, and
+   waits for the answers of `s` from now on.
+2. `SendAdd(e)`: when `s` has every acknowledged LSN of the epoch, the Sequencer
+   sends the larger set of members to the coordinated state.
+3. `WriteMembers(e)`: the coordinated state takes the set, if the recovery count is
+   still `e`.
+4. `EndChange(e)`: the Sequencer learns that the coordinated state has the set.
+
+`AbortAdd(e)` ends the addition without a recovery. It is possible only before step 2.
+
+A member leaves a running epoch in these steps:
+
+1. `StartRemove(e, s)`: the Sequencer sends the set without `s` to the coordinated
+   state. The Proxy still waits for the answers of `s`. The set has at least one
+   member.
+2. `WriteMembers(e)`: as for an addition.
+3. `EndChange(e)`: the Sequencer learns that the coordinated state has the set. The
+   Proxy waits for `s` no longer, and `s` can stop.
+
+The Sequencer makes one change at a time. If the coordinated state refuses the write,
+or if the write has no answer, the Proxy continues to wait for the members of both
+sets. `StepDown(s)` is the step in which a StorageServer reads from the coordinated
+state that it is not a member, and becomes a follower.
+
+An added StorageServer can still read the records of a member (`Tail`) until the
+coordinated state has it. A removed member can still receive the records that were
+sent before `EndChange` (`Persist`).
+
+A write of the coordinated state can arrive more than one time, because the process
+repeats a write without an answer. Each write of redwall has the number of the
+change, and the coordinated state takes a write only with the number after the last
+one. The model has no numbers: it does not take a set again after the end of the
+change. The defect `repeated_write` removes this rule.
+
+`ReadDone(r)` compares the confirmations with the members at the time of the answer. A
+request that is in progress at `StartAdd` therefore also needs the confirmation of the
+added StorageServer.
 
 ## Contents of Resolver.tla
 
@@ -220,21 +274,32 @@ Trace validation checks that a run of the code is a behaviour of
 4. `check_trace.sh <dir>` runs TLC. If TLC cannot take every action, the
    script prints the first action that the model did not permit.
 
-`make trace` validates 220 runs. Results of 2026-12-31:
+`make trace` validates 360 runs of `Recovery.tla`. Results of 2026-12-31:
 
 | Runs | Seeds | Actions of the model | Confirmations | StorageServers | `Persist` | `Follow` | `Tail` | `Copy` |
 |---|---|---|---|---|---|---|---|---|
 | No faults | 40 | 34,188 | 2,819 | 160 | 8,251 | 45 | 868 | 0 |
-| Faults | 100 | 36,550 | 2,838 | 552 | 6,150 | 768 | 1,858 | 49 |
-| ClusterControllers and faults | 40 | 14,501 | 1,090 | 203 | 2,455 | 259 | 335 | 23 |
-| A peace cluster and faults | 40 | 13,104 | 1,066 | 219 | 2,183 | 244 | 787 | 39 |
+| Faults | 100 | 36,946 | 2,878 | 551 | 6,308 | 764 | 1,821 | 49 |
+| ClusterControllers and faults | 40 | 14,331 | 1,090 | 203 | 2,444 | 224 | 338 | 23 |
+| A peace cluster and faults | 40 | 13,025 | 1,056 | 220 | 2,166 | 243 | 792 | 39 |
+| Changes of the members, no faults | 40 | 29,334 | 2,370 | 160 | 5,778 | 102 | 2,180 | 1 |
+| Changes of the members and faults | 60 | 20,463 | 1,476 | 331 | 3,219 | 490 | 1,266 | 43 |
+| ClusterControllers, planned stops and faults | 40 | 13,434 | 1,056 | 332 | 1,874 | 420 | 743 | 110 |
+
+The last three rows have these actions of the changes of the members:
+
+| Runs | `StartAdd` | `SendAdd` | `AbortAdd` | `StartRemove` | `WriteMembers` | `EndChange` | `StepDown` |
+|---|---|---|---|---|---|---|---|
+| Changes of the members, no faults | 134 | 134 | 0 | 269 | 395 | 395 | 261 |
+| Changes of the members and faults | 62 | 44 | 5 | 138 | 170 | 167 | 124 |
+| ClusterControllers, planned stops and faults | 22 | 21 | 0 | 135 | 148 | 135 | 95 |
 
 A run has 3 to 5 StorageServers, and more after a kill. `Stores` of
 `TraceRecovery.tla` has every StorageServer of the run. TLC checks the
 invariants `Durable`, `UniqueVersions`, `KcvSound`, `ReadVersionOrder`,
 `StorageSafe` and `StorageComplete` in each state.
 
-`make trace` also runs 6 planted defects, which TLC must reject:
+`make trace` also runs 9 planted defects, which TLC must reject:
 
 | Planted defect | First seed that TLC rejects | Rejected action |
 |---|---|---|
@@ -244,6 +309,9 @@ invariants `Durable`, `UniqueVersions`, `KcvSound`, `ReadVersionOrder`,
 | `no_push_order`, in the runs of `disconnects_test_` | 1 | A StorageServer whose log has a record and does not have the previous record |
 | `no_confirm` | 1 | `ReadDone`: a member has not confirmed the epoch |
 | `no_rollback` | 3 | `Persist`: the StorageServer has a record that the StorageServer of the model has removed |
+| `early_remove` | 1 | `StartRemove`: the process of the epoch no longer has the removed member |
+| `late_add` | 1 | `SendAdd`: the process of the epoch does not have the added StorageServer as a member |
+| `missing_records` | 2 | `SendAdd`: the StorageServer lacks an acknowledged LSN |
 
 Because trace validation checks the code against the model, the TLC configs
 do not need a new run when only the code changes.
@@ -252,8 +320,7 @@ do not need a new run when only the code changes.
 
 **Requests for a read version.** One confirmation of the process of an epoch
 is one request of the model. The trace does not have the time at which a
-client sent its request. The process of an epoch counts the answers of the
-members to a confirmation and does not keep their names. A `ReadConfirm`
+client sent its request. A `ReadConfirm`
 action is placed at the start of the confirmation, for a member that no
 `LockMember` action had locked.
 
@@ -297,14 +364,14 @@ model to the time of the virtual clock.
 
 | Runs | Seeds | Actions of the model | `Receive` | `JobCommit` |
 |---|---|---|---|---|
-| No faults | 30 | 33,972 | 5,271 | 60 |
-| Cuts of a worker node | 100 | 341,203 | 35,265 | 301 |
-| Every fault | 100 | 119,711 | 10,084 | 346 |
-| Partitions between ClusterController nodes | 50 | 61,573 | 5,273 | 197 |
-| Cuts of a worker node, and calls of `redwall_session:close/2` | 50 | 153,374 | 13,216 | 261 |
-| Every fault, and calls of `redwall_session:close/2` | 50 | 56,203 | 3,725 | 203 |
+| No faults | 30 | 33,306 | 5,162 | 60 |
+| Cuts of a worker node | 100 | 339,611 | 34,400 | 306 |
+| Every fault | 100 | 119,339 | 9,987 | 352 |
+| Partitions between ClusterController nodes | 50 | 61,907 | 5,297 | 201 |
+| Cuts of a worker node, and calls of `redwall_session:close/2` | 50 | 154,779 | 13,198 | 257 |
+| Every fault, and calls of `redwall_session:close/2` | 50 | 55,142 | 3,523 | 199 |
 
-The last two rows have 268 `Close` actions and 257 `ReceiveClosed` actions.
+The last two rows have 255 `Close` actions and 245 `ReceiveClosed` actions.
 
 The runs also have 5 planted defects, which TLC must reject. The
 seeds are the results of 2026-12-31:
@@ -328,7 +395,7 @@ Limitations:
   state had since the start of the read.
 - A commit is placed at the step in which the harness sees that the
   record is committed.
-- The 380 traces have 2 `ZombieCommit` actions. No trace has the action `Restart`.
+- The 380 traces have 4 `ZombieCommit` actions. No trace has the action `Restart`.
 - The trace does not have the transactions of the clients, the owned keys,
   the ownership rows, the end records or the cleanup.
 - A message that is lost stays in flight in the model.
@@ -363,36 +430,40 @@ Limitations:
 ## Configs and results
 
 All Recovery configs have 3 StorageServers, except `RecoveryNoCas`,
-`RecoveryReads` and `RecoveryFourEpochs` with 2. They have a `Gap` of 2, except
+`RecoveryReads`, `RecoveryFourEpochs`, `RecoveryChangeThreeEpochs`,
+`RecoveryChangeReads` and `RecoveryChangeReadsLateAdd` with 2. They have a `Gap` of 2, except
 `RecoveryFourEpochs` with 1, and `AckMissing = 0` and
 `ConfirmMissing = 0` unless the config plants a bug. All Resolver configs have
 2 keys, 3 transactions, a window of 3 versions and a `MaxStep` of 2. All Watch
 configs have 2 values. All Session configs have a `Timeout` of 1. The results
-are from one run of every config on 2026-12-29, on one machine with 10
-processors.
+are from two runs on 2026-12-31, on one machine with 10 processors: one run of the
+Recovery configs, and an earlier run of the other configs.
 
 ### Configs that must pass
 
 | Config | Bounds | Invariants | Distinct states | Time |
 |---|---|---|---|---|
-| `RecoverySafe` | 3 StorageServers, 3 epochs, 4 versions | `Durable`, `UniqueVersions`, `KcvSound`, `BelowNextEpoch`, `StorageSafe`, `StorageComplete` | 33,754,769 | 7 min 40 s |
-| `RecoveryReads` | 2 StorageServers, 3 epochs, 4 versions, 1 request | `ReadVersionOrder` | 3,996,118 | 32 s |
-| `RecoveryFourEpochs` | 2 StorageServers, 4 epochs, 3 versions, `Gap` 1 | As `RecoverySafe`, and `MembersCanJoin` | 2,074,045 | 18 s |
-| `ResolverSafe` | 3 epochs, 15 versions, `Gap` 3 | `NoConflict`, `BlindWritesCommit` | 4,445,361 | 14 s |
+| `RecoverySafe` | 3 StorageServers, 3 epochs, 4 versions | `Durable`, `UniqueVersions`, `KcvSound`, `BelowNextEpoch`, `StorageSafe`, `StorageComplete` | 33,754,769 | 10 min 44 s |
+| `RecoveryReads` | 2 StorageServers, 3 epochs, 4 versions, 1 request | `ReadVersionOrder` | 3,996,118 | 47 s |
+| `RecoveryFourEpochs` | 2 StorageServers, 4 epochs, 3 versions, `Gap` 1 | As `RecoverySafe`, and `MembersCanJoin` | 2,074,045 | 24 s |
+| `RecoveryChange` | 3 StorageServers, 2 epochs, 4 versions, 2 changes of the members | As `RecoveryFourEpochs` | 8,491,956 | 2 min 59 s |
+| `RecoveryChangeThreeEpochs` | 2 StorageServers, 3 epochs, 4 versions, 2 changes of the members | As `RecoveryFourEpochs` | 4,101,975 | 53 s |
+| `RecoveryChangeReads` | 2 StorageServers, 2 epochs, 4 versions, 1 request, 2 changes of the members | `ReadVersionOrder` | 2,648,245 | 30 s |
+| `ResolverSafe` | 3 epochs, 15 versions, `Gap` 3 | `NoConflict`, `BlindWritesCommit` | 4,445,361 | 19 s |
 | `ResolverSmallestGap` | 2 epochs, 10 versions, `Gap` 2 | As `ResolverSafe` | 970,557 | 3 s |
-| `WatchSafe` | 6 LSNs, 2 recoveries | `ReadySound`, and the temporal property `Fires` | 1,591,146 | 26 s |
-| `SessionSafe` | 1 worker, 2 leaders, 1 session for each leader, no restart, clock times 0 to 3, `Grace` 2, `Drift` 0 | `LeaseSafe`, `OneHolder`, `ClosedSafe` | 17,376,197 | 3 min 2 s |
-| `SessionRestart` | 1 worker with 1 restart, 1 leader, 2 sessions, clock times 0 to 3, `Grace` 2, `Drift` 0, 1 stopped transaction that commits later | As `SessionSafe` | 5,255,944 | 46 s |
-| `SessionTwoWorkers` | 2 workers, 1 leader, 2 sessions, no restart, clock times 0 and 1, `Grace` 1, `Drift` 0 | As `SessionSafe` | 1,595,221 | 18 s |
-| `SessionDrift` | 1 worker, 1 leader, 1 session, no restart, clock times 0 to 4, `Grace` 3, `Drift` 1, 1 stopped transaction that commits later | As `SessionSafe` | 605,900 | 6 s |
-| `SessionZombie` | 1 worker, 2 leaders, 1 session for each leader, no restart, clock times 0 and 1, `Grace` 1, `Drift` 0, 1 stopped transaction that commits later | As `SessionSafe` | 1,979,727 | 20 s |
-| `SessionClose` | 1 worker that ends its session, 2 leaders, 1 session for each leader, no restart, clock times 0 to 2, `Grace` 2, `Drift` 0 | As `SessionSafe` | 16,800,186 | 2 min 38 s |
-| `SessionCloseRestart` | 1 worker that ends its session, with 1 restart, 1 leader, 2 sessions, clock times 0 to 2, `Grace` 2, `Drift` 0, 1 stopped transaction that commits later | As `SessionSafe` | 8,756,691 | 1 min 8 s |
+| `WatchSafe` | 6 LSNs, 2 recoveries | `ReadySound`, and the temporal property `Fires` | 1,591,146 | 24 s |
+| `SessionSafe` | 1 worker, 2 leaders, 1 session for each leader, no restart, clock times 0 to 3, `Grace` 2, `Drift` 0 | `LeaseSafe`, `OneHolder`, `ClosedSafe` | 17,376,197 | 2 min 50 s |
+| `SessionRestart` | 1 worker with 1 restart, 1 leader, 2 sessions, clock times 0 to 3, `Grace` 2, `Drift` 0, 1 stopped transaction that commits later | As `SessionSafe` | 5,255,944 | 44 s |
+| `SessionTwoWorkers` | 2 workers, 1 leader, 2 sessions, no restart, clock times 0 and 1, `Grace` 1, `Drift` 0 | As `SessionSafe` | 1,595,221 | 17 s |
+| `SessionDrift` | 1 worker, 1 leader, 1 session, no restart, clock times 0 to 4, `Grace` 3, `Drift` 1, 1 stopped transaction that commits later | As `SessionSafe` | 605,900 | 5 s |
+| `SessionZombie` | 1 worker, 2 leaders, 1 session for each leader, no restart, clock times 0 and 1, `Grace` 1, `Drift` 0, 1 stopped transaction that commits later | As `SessionSafe` | 1,979,727 | 19 s |
+| `SessionClose` | 1 worker that ends its session, 2 leaders, 1 session for each leader, no restart, clock times 0 to 2, `Grace` 2, `Drift` 0 | As `SessionSafe` | 16,800,186 | 2 min 33 s |
+| `SessionCloseRestart` | 1 worker that ends its session, with 1 restart, 1 leader, 2 sessions, clock times 0 to 2, `Grace` 2, `Drift` 0, 1 stopped transaction that commits later | As `SessionSafe` | 8,756,691 | 1 min 6 s |
 | `SessionCloseZombie` | 1 worker that ends its session, 1 leader, 1 session, no restart, clock times 0 to 3, `Grace` 2, `Drift` 0, 1 stopped transaction that commits later | As `SessionSafe` | 484,083 | 4 s |
-| `OwnedSafe` | 3 sessions, 2 owned keys, 2 clients, 2 leaders, `Batch` 1, 1 second end of a session | `RowsMatch`, `NoAbandonedKey`, `ForeignKeyKept` | 9,888,874 | 52 s |
-| `OwnedBatch` | 2 sessions, 3 owned keys, 2 clients, 2 leaders, `Batch` 2, 1 second end of a session | As `OwnedSafe` | 3,638,700 | 19 s |
-| `OwnedCleanup` | 2 sessions, 3 owned keys, 1 client, 2 leaders, `Batch` 1, 1 second end of a session | As `OwnedSafe`, and the temporal properties `CleanupEnds` and `RecordsEnd` | 56,456 | 42 s |
-| `OwnedNoCompare` | As `OwnedSafe`, with `CompareOwner = FALSE` | As `OwnedSafe` | 9,888,874 | 53 s |
+| `OwnedSafe` | 3 sessions, 2 owned keys, 2 clients, 2 leaders, `Batch` 1, 1 second end of a session | `RowsMatch`, `NoAbandonedKey`, `ForeignKeyKept` | 9,888,874 | 49 s |
+| `OwnedBatch` | 2 sessions, 3 owned keys, 2 clients, 2 leaders, `Batch` 2, 1 second end of a session | As `OwnedSafe` | 3,638,700 | 17 s |
+| `OwnedCleanup` | 2 sessions, 3 owned keys, 1 client, 2 leaders, `Batch` 1, 1 second end of a session | As `OwnedSafe`, and the temporal properties `CleanupEnds` and `RecordsEnd` | 56,456 | 44 s |
+| `OwnedNoCompare` | As `OwnedSafe`, with `CompareOwner = FALSE` | As `OwnedSafe` | 9,888,874 | 49 s |
 
 Every config also checks `TypeOK`. Only `SessionClose`,
 `SessionCloseRestart` and `SessionCloseZombie` have a worker that ends its
@@ -409,15 +480,22 @@ Each config must produce a counterexample.
 | `RecoveryAckEarly` | `AckMissing = 1` | `Durable` | under 1 s |
 | `RecoveryNoCas` | `CasWrite = FALSE` | `UniqueVersions` | 1 s |
 | `RecoveryNoReport` | `Report = FALSE` | `ReadVersionOrder` | under 1 s |
-| `RecoveryFewConfirms` | `ConfirmMissing = 1` | `ReadVersionOrder` | 10 s |
+| `RecoveryFewConfirms` | `ConfirmMissing = 1` | `ReadVersionOrder` | 12 s |
 | `RecoveryNoRollback` | `Rollback = FALSE` | `StorageSafe` | 1 s |
-| `RecoveryNoInFlightLimit` | `LimitInFlight = FALSE` | `StorageSafe` | 5 s |
+| `RecoveryNoInFlightLimit` | `LimitInFlight = FALSE` | `StorageSafe` | 4 s |
 | `RecoveryNoRecordCopy` | `CopyRecords = FALSE` | `StorageComplete` | under 1 s |
+| `RecoveryChangeNoCas` | `ChangeDefect = "no_cas"` | `Durable` | 3 s |
+| `RecoveryChangeEarlyRemove` | `ChangeDefect = "early_remove"` | `Durable` | 1 s |
+| `RecoveryChangeMissingRecords` | `ChangeDefect = "missing_records"` | `Durable` | 2 s |
+| `RecoveryChangeLateAdd` | `ChangeDefect = "late_add"` | `Durable` | 3 s |
+| `RecoveryChangeReadsLateAdd` | `ChangeDefect = "late_add"`, with 1 request for a read version | `ReadVersionOrder` | 7 s |
+| `RecoveryChangeUnknownAbort` | `ChangeDefect = "unknown_abort"` | `Durable` | 5 s |
+| `RecoveryChangeRepeatedWrite` | `ChangeDefect = "repeated_write"` | `Durable` | 52 s |
 | `ResolverNoCheck` | `Check = FALSE` | `NoConflict` | under 1 s |
 | `ResolverNoBatchCheck` | `CheckBatch = FALSE` | `NoConflict` | under 1 s |
 | `ResolverNoGap` | `Gap = 1` with a window of 3 | `NoConflict` | under 1 s |
 | `WatchNoVerify` | `Verify = FALSE` | `ReadySound` | under 1 s |
-| `WatchNoTrigger` | `Trigger = FALSE` | `Fires` | 1 s |
+| `WatchNoTrigger` | `Trigger = FALSE` | `Fires` | under 1 s |
 | `WatchNoRecheck` | `Recheck = FALSE` | `Fires` | 3 s |
 | `SessionNoFence` | `Fence = FALSE` | `LeaseSafe` | 6 s |
 | `SessionAnswerWhileEnding` | `HoldAnswer = FALSE` | `LeaseSafe` | 3 s |
@@ -431,7 +509,7 @@ Each config must produce a counterexample.
 | `OwnedKeepRow` | `MoveRow = FALSE` | `RowsMatch` | under 1 s |
 | `OwnedClearRecord` | `KeepRecord = FALSE` | `NoAbandonedKey` | under 1 s |
 | `OwnedClearForeign` | `MoveRow = FALSE` and `CompareOwner = FALSE` | `ForeignKeyKept` | under 1 s |
-| `OwnedNoCleanup` | `EndRecord = FALSE` | `CleanupEnds` | 1 s |
+| `OwnedNoCleanup` | `EndRecord = FALSE` | `CleanupEnds` | under 1 s |
 
 #### Defects of Recovery
 
@@ -464,6 +542,34 @@ discarded record 3 of epoch 1 at the read version 3 of epoch 2.
 **`RecoveryNoRecordCopy`**. A StorageServer below the Recovery Version joins the
 new epoch without the missing records. It then lacks an acknowledged record at
 a read version of the new epoch.
+
+**`RecoveryChangeNoCas`**. A Sequencer locks the coordinated state and reads the
+members of the epoch. The coordinated state then takes a removal. The epoch
+acknowledges an LSN without the removed member. The recovery uses the answer of the
+removed member only, and discards the LSN.
+
+**`RecoveryChangeEarlyRemove`**. The Proxy stops waiting for a member before the
+coordinated state has the removal. A recovery that uses the answer of that member
+only discards an acknowledged LSN.
+
+**`RecoveryChangeMissingRecords`**. The coordinated state takes the addition of a
+StorageServer that lacks an acknowledged LSN. A recovery that uses the answer of that
+StorageServer only discards the LSN.
+
+**`RecoveryChangeLateAdd`** and **`RecoveryChangeReadsLateAdd`**. The coordinated
+state has the added StorageServer, and the Proxy does not wait for it yet. A recovery
+that uses the answer of the added StorageServer only discards an acknowledged LSN. A
+request for a read version without the confirmation of that StorageServer returns a
+version below an acknowledged LSN of the next epoch.
+
+**`RecoveryChangeRepeatedWrite`**. The coordinated state takes an old write of the
+members after a later change. The coordinated state then has a StorageServer that
+the Proxy does not wait for.
+
+**`RecoveryChangeUnknownAbort`**. The write of an addition has changed the coordinated
+state, and the Sequencer has no answer. The Sequencer treats the write as failed, and
+the Proxy stops waiting for the added StorageServer. The result is the one of
+`RecoveryChangeLateAdd`.
 
 #### Defects of Resolver
 
@@ -579,6 +685,10 @@ Each config must reach the state that its invariant says is never reached.
 | `RecoveryReachLateJoin` | A StorageServer joins an epoch and is not a member of it |
 | `RecoveryReachReadSecondEpoch` | A client receives a read version of the second epoch |
 | `RecoveryReachFollowSecondEpoch` | A follower applies a record of a client of the second epoch |
+| `RecoveryReachReplace` | An epoch adds a StorageServer, removes another member, and acknowledges an LSN that the removed member does not have. No recovery has started |
+| `RecoveryReachRecoverFromAdded` | A recovery uses the answer of an added member only, after the epoch has acknowledged an LSN |
+| `RecoveryReachWriteRefused` | An epoch ends before the coordinated state has taken a set of members, and the next epoch accepts commits |
+| `RecoveryReachUnknownWrite` | An epoch ends after the coordinated state has taken a set of members and before the Sequencer has learned it |
 | `ResolverReachConflict` | The Resolver rejects a transaction for a conflict |
 | `ResolverReachTooOldInEpoch` | The Resolver rejects a transaction as too old in the epoch of its read version |
 | `ResolverReachTooOldAcrossEpochs` | The Resolver of a later epoch rejects a transaction with a read version of an earlier epoch as too old |
@@ -607,7 +717,8 @@ Each config must reach the state that its invariant says is never reached.
 | `OwnedReachSecondBatch` | The cleanup of a session needs more than one transaction |
 | `OwnedReachRecordAgain` | A session has an end record after a second end, and has no ownership row |
 
-All 35 configs reach their state in 2 s or less, except
+All 39 configs reach their state in 2 s or less, except
+`RecoveryReachRecoverFromAdded`, which takes 26 s,
 `SessionReachSwitch`, which takes 12 s, and `SessionReachClosedTakeover`,
 which takes 4 s.
 
@@ -649,7 +760,7 @@ invariant now applies to the records of clients, and the comments in
 ./check_all.sh resolver            # the Resolver configs, about 30 seconds
 ./check_all.sh watch               # the Watch configs, about 40 seconds
 ./check_all.sh session             # the Session configs, about 9 minutes
-./check_all.sh recovery            # the Recovery configs, about 12 minutes
+./check_all.sh recovery            # the Recovery configs, about 15 minutes
 ./check_all.sh owned               # the Owned configs, about 3 minutes
 ./check_all.sh all                 # every config
 ```
@@ -667,7 +778,7 @@ config. The rule is:
 | `Watch.tla` or `MCWatch.tla` | `./check_all.sh watch` | about 40 seconds |
 | `Session.tla` or `MCSession.tla` | `./check_all.sh session`, and `make trace` | about 9 minutes, and 6 minutes |
 | `Owned.tla` or `MCOwned.tla` | `./check_all.sh owned` | about 3 minutes |
-| `Recovery.tla` or `MCRecovery.tla` | `./check_all.sh recovery`, and `make trace` | about 12 minutes, and 6 minutes |
+| `Recovery.tla` or `MCRecovery.tla` | `./check_all.sh recovery`, and `make trace` | about 19 minutes, and 6 minutes |
 
 A change of the code that changes a rule of a model changes the model in
 the same step.
@@ -719,6 +830,16 @@ data, and no removal of records from the log. The simulation has both.
 **Proxy and Sequencer.** The model has one Proxy for each epoch, and one
 request for a read version. A Sequencer whose lock fails is not modelled,
 because that Sequencer changes nothing.
+
+**Changes of the members.** No config has more than 2 different changes, or an
+addition and a removal in progress at the same time. In the model, an added
+StorageServer can receive each record that it does not have from the Sequencer, and a
+removed member answers no follower. The model has no property that a change ends: an
+addition can wait without a limit. It has no move of the Sequencer or the Proxy to
+another node. That move needs a new epoch. One run on 2026-12-31 of
+`RecoveryChangeReads` with 3 epochs had 108,568,029 distinct states, took 16 min 29 s,
+and found no violation. The model of that run did not permit an added StorageServer to
+read the records of a member. That config is not in the repository.
 
 ### Limitations of Watch
 

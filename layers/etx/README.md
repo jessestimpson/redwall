@@ -90,7 +90,7 @@ cluster on the node ([src/etx_cluster.erl](src/etx_cluster.erl)).
 | `dir` | The directory of the coordinator of this node | A directory with the names of the cluster and of the node, below the cache directory of the user for `etx` |
 | `fresh` | Delete the data of the coordinator of this node before the start, for a cluster that starts as a new cluster | `false` |
 | `reset_after_log_loss` | Start the cluster again without its tables after the loss of the members of an epoch, for example after the stop of every node. redwall writes a warning to the log at a reset, and `etx:status/0` has the number of resets in the key `generation` | The default of redwall: `true`, because a StorageServer keeps its data in memory |
-| `widen_ms` | The time in milliseconds that the ClusterController waits after a node joins, before it starts an epoch with more members. Transactions wait during the start of the epoch. `infinity` turns this off | 1,000 |
+| `widen_ms` | The time in milliseconds that the ClusterController waits after a node joins, before it adds the node to the members of the epoch. Transactions continue during the addition. `infinity` turns this off | 1,000 |
 | `automatic_idempotency` | Give each transaction an idempotency id of redwall, so that a transaction whose commit has no answer is not applied a second time | `true` |
 | `storage` | Start a StorageServer on this node. Without one, the functions of `etx` on this node read from the StorageServers of the other nodes by message. The node is not a member of an epoch, and does not count for `min_workers` | `true` |
 

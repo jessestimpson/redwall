@@ -224,7 +224,7 @@ The tests of the simulation suite, with the results of one run on 2026-12-25:
 | Runs that end with the killed node stopped | 20 | Passed. 57 kills, and 160 registrations that returned `yes` |
 | Runs in which a partition prevents the formation of the coordinators until the last operation | 2 | Passed on 2026-12-26 |
 | Runs in which the current epoch has its only member on the killed node after the last operation | 5 | Passed on 2026-12-31 |
-| Runs in which the lease of a node with registered processes ends | 20 | Passed. 45 kills, 71 partitions, and 172 registrations that returned `yes` |
+| Runs in which the lease of a node with registered processes ends | 30 | Passed on 2026-12-31. 59 kills, 109 partitions, and 253 registrations that returned `yes` |
 | Runs with faults and kills of `redwall_registry_monitor` and `redwall_registry_lease` | 40 | Passed. 363 kills of the two processes, 73 kills of a node, 90 partitions, and 232 registrations that returned `yes` |
 | Planted defect: a registration reads and writes in two transactions | 20 | The harness reported `unique` |
 | Planted defect: a registration without the monitor | 5 | The harness reported `final` |
@@ -239,8 +239,8 @@ not in the repository:
 | `redwall_registry_monitor` does not monitor the processes of the table when it starts | The same, with `crashes => true` | 1 to 40 | 28 | 0 | 12 |
 
 The test "Runs in which the lease of a node with registered processes ends"
-has 20 of the 23 seeds that failed without the kill. The other 3 seeds are among
-the seeds 1 to 40 of the runs with kills, restarts and partitions.
+has the 30 seeds from 1 to 600 that failed without the kill in a search on
+2026-12-31. 13 of them reported `unique`, and 17 reported `final`.
 
 An earlier check, with earlier versions of redwall, peace and eta, removed
 only the kill at the subscription of `redwall_registry_lease`. No run of 800

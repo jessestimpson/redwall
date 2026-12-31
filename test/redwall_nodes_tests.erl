@@ -194,6 +194,70 @@ member_pids(Servers) ->
 epoch(#{epoch := Epoch, proxies := [_]}) -> Epoch;
 epoch(_Info) -> undefined.
 
+%% Three nodes have a worker, a candidate and a StorageServer. One node, which has
+%% neither the ClusterController nor the process of the epoch, stops the application
+%% while a client commits. The epoch continues, and every commit succeeds at the
+%% first attempt. The node then starts again and is a member of the same epoch.
+planned_stop_test_() ->
+    {timeout, 60, fun planned_stop/0}.
+
+planned_stop() ->
+    ok = distribute(),
+    {ok, CState} = redwall_cstate_local:start(#{}),
+    Backend = {backend, redwall_cstate_local, CState},
+    Args = ["-setcookie", atom_to_list(erlang:get_cookie()), "-kernel", "logger_level", "none", "-pa" | [Path || Path <- code:get_path(), filelib:is_dir(Path)]],
+    Peers = [
+        begin
+            {ok, Peer, Node} = peer:start_link(#{name => peer:random_name(), connection => standard_io, args => Args}),
+            true = net_kernel:connect_node(Node),
+            {Node, Peer}
+        end
+     || _ <- [1, 2, 3]
+    ],
+    Candidate = #{min_workers => 2, widen_ms => 50, poll_ms => 50, retry_ms => 20, proxy => #{lock_timeout_ms => 200, versions_per_second => 0}},
+    Config = #{coordinators => Backend, worker => #{poll_ms => 50, candidate => Candidate}, storage => #{poll_ms => 5}},
+    Start = fun(Peer) ->
+        {ok, _} = peer:call(Peer, application, ensure_all_started, [redwall]),
+        {ok, _} = peer:call(Peer, redwall, start_cluster, [main, Config])
+    end,
+    try
+        [Start(Peer) || {_Node, Peer} <- Peers],
+        ok = await(fun() -> length(member_nodes(Backend)) =:= 3 end, 500),
+        {ok, #{current := #{epoch := Epoch}, controller := {_, Leader}}} = redwall_cstate:read(Backend),
+        #{db_info := #{proxies := [Proxy]}} = redwall_cluster_controller:info(Leader),
+        [{Node, Peer} | _] = [P || P = {N, _} <- Peers, N =/= node(Leader), N =/= node(Proxy)],
+        {Writer, Monitor} = spawn_monitor(fun() -> commit_until_stop(Proxy, 0) end),
+        ok = peer:call(Peer, application, stop, [redwall]),
+        ?assertEqual(lists:sort([N || {N, _} <- Peers, N =/= Node]), member_nodes(Backend)),
+        timer:sleep(300),
+        Start(Peer),
+        ok = await(fun() -> length(member_nodes(Backend)) =:= 3 end, 500),
+        Writer ! stop,
+        receive
+            {'DOWN', Monitor, process, _, Reason} -> ?assertMatch({commits, N} when N > 0, Reason)
+        after 5000 -> error(no_answer)
+        end,
+        ?assertMatch({ok, #{count := Epoch, current := #{epoch := Epoch}}}, redwall_cstate:read(Backend))
+    after
+        [catch peer:stop(Peer) || {_Node, Peer} <- Peers],
+        ok = redwall_cstate_local:stop(CState),
+        _ = net_kernel:stop()
+    end.
+
+commit_until_stop(Proxy, Count) ->
+    receive
+        stop -> exit({commits, Count})
+    after 0 ->
+        {ok, _} = redwall_epoch:commit(Proxy, #{mutations => [{set, a, Count}]}),
+        commit_until_stop(Proxy, Count + 1)
+    end.
+
+member_nodes(Servers) ->
+    case redwall_cstate:read(Servers) of
+        {ok, #{current := #{members := Members}}} -> lists:sort([node(Pid) || Pid <- Members]);
+        _NoEpoch -> []
+    end.
+
 await(_Fun, 0) ->
     error(timeout);
 await(Fun, Tries) ->

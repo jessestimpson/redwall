@@ -392,6 +392,7 @@
         epoch,
         joined,
         promised,
+        adding,
         behind,
         pushes,
         log,
@@ -1109,6 +1110,8 @@ info_of(State = #state{engine = Engine}) ->
     }.
 
 %% @private
+handle_cast(read_cstate, State) ->
+    {noreply, start_reader(State)};
 handle_cast({copy_done, Ref}, State) ->
     {noreply, redwall_storage_log:trim(advance_oldest(unpin(Ref, State)))};
 handle_cast({watch, From = {watch_request, _Pid, _Tag}, Key, Value, Version}, State) ->
@@ -1174,7 +1177,9 @@ tail(State = #state{copy = Copy, asked = Asked, system = System}) when
     Copy =/= undefined; Asked =/= undefined; System =:= undefined
 ->
     State;
-tail(State = #state{system = #{epoch := Epoch}, joined = Epoch}) ->
+tail(State = #state{system = #{epoch := Epoch}, joined = Epoch, adding = Adding}) when
+    Adding =/= Epoch
+->
     State;
 tail(State = #state{system = #{epoch := Epoch, members := Members}, source = Source}) ->
     #state{requests = Requests, request_number = Last, version = Version, caught_up = Wait} = State,
@@ -1192,10 +1197,14 @@ tail_answered({reply, {ok, [], IsLast, _KCV}}, State) ->
     tail(caught_up(IsLast, State#state{answered = true}));
 tail_answered({reply, {ok, Records, IsLast, KCV}}, State = #state{kcv = Known}) ->
     Followed = follow_records(Records, State#state{kcv = max(KCV, Known), answered = true}),
-    tail(caught_up(IsLast, applied(Followed)));
+    tail(caught_up(IsLast, applied(redwall_storage_log:release(Followed))));
 tail_answered({reply, {removed, _Floor}}, State) ->
     #state{system = #{members := Members}, source = Source, behind_log = Count} = State,
-    start_copy(member_at(Source, Members), State#state{behind_log = Count + 1});
+    Follower = redwall_storage_log:leave_running(State#state{behind_log = Count + 1}),
+    start_copy(member_at(Source, Members), Follower);
+%% The epoch has removed the member. The coordinated state has the other members.
+tail_answered({reply, {error, not_member}}, State = #state{source = Source}) ->
+    schedule_refresh(State#state{system = undefined, source = Source + 1});
 tail_answered({reply, {error, stopped}}, State = #state{system = #{epoch := Epoch}}) ->
     schedule_refresh(State#state{ended = Epoch, system = undefined});
 %% The member does not run, or the connection to its node has ended. The
@@ -1357,10 +1366,16 @@ follow_current(#{current := System = #{epoch := Epoch}, old := Old}, State = #st
 %% The recovery does not use a StorageServer whose answer to the join arrived
 %% late. The StorageServer has then joined an epoch and is not one of its
 %% members, so it is a follower.
-without_membership(State = #state{joined = Epoch, system = #{epoch := Epoch, members := Members}}) ->
+%%
+%% The epoch can also have removed the member. A StorageServer that joins the
+%% running epoch keeps the epoch until it is a member.
+without_membership(
+    State = #state{joined = Epoch, adding = Adding, system = #{epoch := Epoch, members := Members}}
+) ->
     case lists:member(self(), Members) of
-        true -> State;
-        false -> State#state{joined = undefined}
+        true -> State#state{adding = undefined};
+        false when Adding =:= Epoch -> State;
+        false -> redwall_storage_log:removed(State)
     end;
 without_membership(State) ->
     State.
@@ -1371,6 +1386,11 @@ end_version(Epoch, Old) ->
 
 enter_later_epoch(Epoch, End, State = #state{version = Version}) when Version > End ->
     enter_later_epoch(Epoch, End, rollback(End, State));
+%% The StorageServer has joined the epoch before it has read the epoch. The pushes
+%% and the requests for records that wait are of this epoch: the join has answered
+%% the earlier ones.
+enter_later_epoch(Epoch, _End, State = #state{joined = Epoch}) ->
+    State#state{epoch = Epoch, asked = undefined, caught_up = false};
 enter_later_epoch(Epoch, _End, State) ->
     Stopped = redwall_storage_log:stop_callers(State),
     Stopped#state{epoch = Epoch, asked = undefined, caught_up = false}.

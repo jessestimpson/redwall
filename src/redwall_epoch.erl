@@ -203,6 +203,55 @@
 %% `commit/2' also returns `{error, commit_unknown_result}' when the
 %% process does not answer in time or is not alive.
 %%
+%% == Changes of the members ==
+%%
+%% The process can add a StorageServer to the members of its epoch
+%% (`add_member/3') and remove one (`remove_member/3') without a recovery.
+%% Commits continue during a change. `formal/Recovery.tla' models the changes with
+%% `StartAdd', `SendAdd', `AbortAdd', `StartRemove', `WriteMembers' and
+%% `EndChange'. This part is not in the paper.
+%%
+%% The rule is: while the coordinated state can have one of two sets of members,
+%% every acknowledged record is on every member of both sets.
+%%
+%% An addition has these steps:
+%%
+%% <ol>
+%% <li>The process asks the StorageServer to join the running epoch
+%%   (`redwall_storage_log', "Join of a running epoch"). The StorageServer
+%%   answers with its version.</li>
+%% <li>The process sends the records in progress above that version, and every
+%%   later record, to the StorageServer. From now on a commit and a read version
+%%   need the answer of the StorageServer. The StorageServer reads the records
+%%   in between from another member.</li>
+%% <li>When the StorageServer has every acknowledged record, the process writes
+%%   the larger set to the coordinated state (`redwall_cstate:members/6').</li>
+%% </ol>
+%%
+%% If the StorageServer fails, or does not have the records after half of
+%% `push_timeout_ms', the process abandons the addition before step 3. The epoch
+%% continues without the StorageServer. After the start of step 3 the
+%% StorageServer is a member, and its failure ends the epoch.
+%%
+%% A removal has these steps:
+%%
+%% <ol>
+%% <li>The process asks the other members whether the epoch is live. A member that
+%%   has stopped could otherwise be the only member of the smaller set. If a
+%%   member does not answer, the epoch ends, as for a commit.</li>
+%% <li>The process writes the smaller set to the coordinated state. A commit
+%%   still needs the answer of the StorageServer.</li>
+%% <li>After the answer of the coordinated state, the process waits for the
+%%   StorageServer no longer. The StorageServer can then stop.</li>
+%% </ol>
+%%
+%% The process does not remove the last member. It makes one change at a time. A
+%% write without an answer can have changed the coordinated state, so the process
+%% repeats the write until it has an answer, and keeps the members of both
+%% sets in that time. If the coordinated state refuses the write, another recovery
+%% has started. The process then keeps the members of both sets and makes no further
+%% change.
+%%
 %% == Departures from the paper ==
 %%
 %% <ul>
@@ -224,6 +273,7 @@
 -export([start/1, start_link/1, stop/1, recovered/1, recovered/2]).
 -export([commit/2, commit/3, commit_with_index/3, read_version/1, read_version/2]).
 -export([commit_request/2, read_version_request/1]).
+-export([add_member/3, remove_member/3]).
 -export([info/1, reset_stats/1]).
 -export([expire/2]).
 -export([init/1, handle_continue/2, handle_call/3, handle_cast/2, handle_info/2]).
@@ -249,6 +299,13 @@
 %% `stamp_index => false' plants a fourth defect: each versionstamp has the
 %% index 0, so two transactions of one batch have one versionstamp.
 %%
+%% `member_change' plants a defect of the changes of the members. With
+%% `early_remove', the process waits for a removed member no longer before the
+%% coordinated state has the smaller set. With `late_add', the process
+%% waits for an added member only after the coordinated state has the
+%% larger set. With `missing_records', the process does not compare the version
+%% of an added member with the acknowledged records.
+%%
 %% The options of {@link redwall_recovery}, of
 %% {@link redwall_sequencer:defaults/1} and of
 %% {@link redwall_resolver:resolve/4} are options of the process too.
@@ -260,6 +317,7 @@
     report => boolean(),
     confirm => boolean(),
     stamp_index => boolean(),
+    member_change => correct | early_remove | late_add | missing_records,
     %% The time of a batch in milliseconds, and the highest number of
     %% transactions in a batch.
     batch_ms => non_neg_integer(),
@@ -326,7 +384,7 @@
 %% `prev' of a `commit' record and the fields `version' and `needed' of a
 %% `read' record by their positions, so the order of the fields of the two
 %% records is fixed.
--eta_observe({state, [epoch, last, live, kcv, commits, reads, next_read, stats]}).
+-eta_observe({state, [epoch, last, live, kcv, members, change, commits, reads, next_read, stats]}).
 
 %% A batch that the Proxy has closed and has not finished.
 -record(commit, {
@@ -336,8 +394,8 @@
     prev :: version(),
     %% The entries of the batch, in the order of the batch.
     entries :: [term()],
-    %% The number of members that have not answered.
-    left = 0 :: non_neg_integer(),
+    %% The members that have not answered.
+    left = [] :: [pid()],
     %% The time of the last step of the batch, in microseconds.
     time = 0 :: integer()
 }).
@@ -350,11 +408,30 @@
     time = 0 :: integer(),
     %% The read version at the start of the confirmation.
     version :: version() | undefined,
-    %% The number of confirmations that the Proxy still needs.
-    needed :: non_neg_integer(),
+    %% The members whose confirmation the Proxy still needs.
+    needed :: [pid()],
     %% The timer of `push_timeout_ms'.
     timer :: reference()
 }).
+
+%% A change of the members in progress. See "Changes of the members".
+-type change() :: #{
+    kind := add | remove,
+    storage := pid(),
+    callers := [gen_server:from()],
+    %% The other members that have not answered before a removal.
+    unconfirmed := [pid()],
+    %% The time limit of the steps before the write.
+    timer := reference() | undefined,
+    %% The version of an added StorageServer, as far as the process knows it.
+    stored := version() | undefined,
+    %% The set of members that the process writes to the coordinated state, or
+    %% `undefined' before the write.
+    target := [pid()] | undefined,
+    %% The monitor of the process that writes, or `refused' after the
+    %% coordinated state has refused the write.
+    writer := reference() | undefined | refused
+}.
 
 -record(state, {
     options :: map(),
@@ -369,14 +446,21 @@
     %% The state of the Resolver.
     history :: redwall_resolver:history() | undefined,
     epoch :: redwall_cstate:epoch() | undefined,
+    %% The members that a commit waits for. During a change, the list has the
+    %% members of both sets.
     members = [] :: [pid()],
+    %% The change in progress, and the number of the last change.
+    change :: change() | undefined,
+    changes = 0 :: non_neg_integer(),
+    member_change = correct :: correct | early_remove | late_add | missing_records,
     ack = all :: all | early,
     report = true :: boolean(),
     confirm = true :: boolean(),
     kcv = 0 :: version(),
     %% The requests without an answer. The label of a request is
-    %% `{push, LSN}' or `{confirm, Id}'. `Id' is the number of a request
-    %% for a read version.
+    %% `{push, LSN, Member}', `{confirm, Id, Member}', `{add, Storage}' or
+    %% `{remove, Storage, Member}'.
+    %% `Id' is the number of a request for a read version.
     requests :: gen_server:request_id_collection(),
     commits = #{} :: #{version() => #commit{}},
     batch_ms = 1 :: non_neg_integer(),
@@ -413,6 +497,11 @@
 
 -define(TIMEOUT_MS, 5000).
 -define(RECOVERY_TIMEOUT_MS, 10000).
+-define(CSTATE_TIMEOUT_MS, 1000).
+%% The time after which the process asks an added StorageServer again for its
+%% version, and the time after which it repeats a write of the members.
+-define(ASK_MS, 10).
+-define(WRITE_AGAIN_MS, 100).
 
 %% @doc Starts the process of a new epoch, without a link to the caller.
 %% The function returns before the recovery ends. If the recovery fails,
@@ -524,12 +613,40 @@ read_version(Proxy, Timeout) ->
 -spec info(gen_server:server_ref()) ->
     #{
         epoch := redwall_cstate:epoch(),
+        members := [pid()],
         kcv := version(),
         waiting := non_neg_integer(),
         stats := #{atom() => non_neg_integer()}
     }.
 info(Proxy) ->
     gen_server:call(Proxy, info).
+
+%% @doc Adds the StorageServer `Storage' to the members of the epoch. The
+%% StorageServer must be a follower with a record of the epoch. The result has
+%% the members of the epoch. The result is `{ok, Members}' also if `Storage' is a
+%% member. The errors are:
+%%
+%% <ul>
+%% <li>`{error, busy}': another change is in progress.</li>
+%% <li>`{error, superseded}': another recovery has started.</li>
+%% <li>`{error, {not_added, Reason}}': the process has abandoned the addition.</li>
+%% </ul>
+%%
+%% The function exits if the process does not answer in `Timeout'. The
+%% change can then continue. See "Changes of the members".
+-spec add_member(gen_server:server_ref(), pid(), timeout()) -> {ok, [pid()]} | {error, term()}.
+add_member(Proxy, Storage, Timeout) ->
+    gen_server:call(Proxy, {add_member, Storage}, Timeout).
+
+%% @doc Removes the StorageServer `Storage' from the members of the epoch. After
+%% the result `{ok, Members}', the epoch does not need the StorageServer. The
+%% result is `{ok, Members}' also if `Storage' is not a member. The errors are
+%% `{error, busy}' and `{error, superseded}', as for `add_member/3', and
+%% `{error, last_member}'.
+-spec remove_member(gen_server:server_ref(), pid(), timeout()) ->
+    {ok, [pid()]} | {error, term()}.
+remove_member(Proxy, Storage, Timeout) ->
+    gen_server:call(Proxy, {remove_member, Storage}, Timeout).
 
 %% @doc Sets the sums of `info/1' to 0.
 -spec reset_stats(gen_server:server_ref()) -> ok.
@@ -550,9 +667,11 @@ recovered(Proxy, Timeout) ->
     gen_server:call(Proxy, recovered, Timeout).
 
 %% @private
-init(Options) ->
+init(Options0) ->
+    Options = maps:merge(#{owner => make_ref()}, Options0),
     State = #state{
         options = Options,
+        member_change = maps:get(member_change, Options, correct),
         ack = maps:get(ack, Options, all),
         report = maps:get(report, Options, true),
         confirm = maps:get(confirm, Options, true),
@@ -645,9 +764,14 @@ handle_call(reset_stats, _From, State) ->
     {reply, ok, State#state{stats = #{}}};
 handle_call(recovered, _From, State = #state{recovered = Recovered}) ->
     {reply, {ok, Recovered}, State};
+handle_call({add_member, Storage}, From, State) ->
+    start_add(Storage, From, State);
+handle_call({remove_member, Storage}, From, State) ->
+    start_remove(Storage, From, State);
 handle_call(info, _From, State = #state{epoch = Epoch, kcv = KCV, commits = Commits}) ->
     Info = #{
         epoch => Epoch,
+        members => State#state.members,
         kcv => KCV,
         waiting => map_size(Commits),
         stats => State#state.stats
@@ -699,15 +823,35 @@ handle_info(close_batch, State) ->
     close_batch(State);
 handle_info({push_timeout, LSN}, State = #state{commits = Commits}) ->
     case Commits of
-        #{LSN := #commit{left = Left}} when Left > 0 ->
-            fail({shutdown, {member, LSN, push_timeout}}, State);
+        #{LSN := #commit{left = Left}} ->
+            members_silent(Left, {member, LSN, push_timeout}, State);
         _Committed ->
             {noreply, State}
     end;
 handle_info({confirm_timeout, Id}, State = #state{reads = Reads}) when is_map_key(Id, Reads) ->
-    fail({shutdown, {member, read_version, confirm_timeout}}, State);
+    #{Id := #read{needed = Needed}} = Reads,
+    members_silent(Needed, {member, read_version, confirm_timeout}, State);
 handle_info({confirm_timeout, _Id}, State) ->
     {noreply, State};
+handle_info({timeout, Timer, change_members}, State = #state{change = Change}) ->
+    case Change of
+        #{kind := add, timer := Timer, target := undefined} ->
+            abandon_add(timeout, State);
+        #{kind := remove, timer := Timer, target := undefined} ->
+            fail({shutdown, {member, change_members, confirm_timeout}}, State);
+        _WrittenOrOtherChange ->
+            {noreply, State}
+    end;
+handle_info({ask_version, Storage}, State) ->
+    {noreply, ask_version(Storage, State)};
+handle_info(write_members, State = #state{change = #{target := [_ | _], writer := undefined}}) ->
+    {noreply, write_members(State)};
+handle_info(write_members, State) ->
+    {noreply, State};
+handle_info(
+    {'DOWN', Writer, process, _Pid, Reason}, State = #state{change = #{writer := Writer}}
+) ->
+    members_written(Reason, State);
 handle_info(Message, State = #state{requests = Requests}) ->
     case gen_server:check_response(Message, Requests, true) of
         {{reply, Reply}, Label, Waiting} ->
@@ -721,24 +865,308 @@ handle_info(Message, State = #state{requests = Requests}) ->
 %% The answer to a request. A member answers a confirmation with an
 %% error after a Sequencer of a later epoch has locked the member. The
 %% epoch of the Proxy has then ended.
-answered({confirm, Id}, ok, State = #state{reads = Reads}) ->
+answered({confirm, Id, Member}, ok, State = #state{reads = Reads}) ->
     case Reads of
         #{Id := Read = #read{needed = Needed}} ->
-            Confirmed = Reads#{Id := Read#read{needed = Needed - 1}},
-            read_progress(Id, State#state{reads = Confirmed})
+            Confirmed = Reads#{Id := Read#read{needed = lists:delete(Member, Needed)}},
+            read_progress(Id, State#state{reads = Confirmed});
+        _AnsweredWithoutTheMember ->
+            {noreply, State}
     end;
-answered({confirm, _Id}, {error, Reason}, State) ->
-    fail({shutdown, {member, read_version, Reason}}, State);
-answered({push, LSN}, {ok, _DV}, State) ->
-    stored(LSN, State);
-answered({push, LSN}, {error, Reason}, State) ->
-    fail({shutdown, {member, LSN, Reason}}, State).
+answered({push, LSN, Member}, {ok, _DV}, State) ->
+    stored(LSN, Member, State);
+answered({add, Storage}, {ok, Version}, State) ->
+    joined(Storage, Version, State);
+answered({remove, Storage, Member}, ok, State) ->
+    {noreply, confirmed(Storage, Member, State)};
+answered(Label, {error, Reason}, State) ->
+    not_answered(Label, Reason, State).
 
-%% A member did not answer a request, for the reason `Reason'.
-not_answered({confirm, _Id}, Reason, State) ->
-    fail({shutdown, {member, read_version, Reason}}, State);
-not_answered({push, LSN}, Reason, State) ->
-    fail({shutdown, {member, LSN, Reason}}, State).
+%% A member did not answer a request, or answered with an error, for the reason
+%% `Reason'.
+not_answered({confirm, _Id, Member}, Reason, State) ->
+    member_failed(Member, {member, read_version, Reason}, State);
+not_answered({push, LSN, Member}, Reason, State) ->
+    member_failed(Member, {member, LSN, Reason}, State);
+not_answered({remove, _Storage, Member}, Reason, State) ->
+    member_failed(Member, {member, change_members, Reason}, State);
+not_answered({add, Storage}, Reason, State = #state{change = Change}) ->
+    case Change of
+        #{kind := add, storage := Storage, target := undefined} -> abandon_add(Reason, State);
+        _WrittenOrOtherChange -> {noreply, State}
+    end.
+
+%% The epoch cannot continue without a member, with two exceptions. The process
+%% abandons the addition of a StorageServer that the coordinated state cannot
+%% have. The process ignores the error of a StorageServer that it removes: the
+%% StorageServer can have read the smaller set from the coordinated state
+%% before the process has the answer of the coordinated state. If the write has no
+%% result, `push_timeout_ms' ends the epoch.
+member_failed(Member, Reason, State = #state{members = Members, change = Change}) ->
+    case Change of
+        #{kind := add, storage := Member, target := undefined} ->
+            abandon_add(Reason, State);
+        #{kind := remove, storage := Member, target := [_ | _]} ->
+            {noreply, State};
+        _ ->
+            case lists:member(Member, Members) of
+                true -> fail({shutdown, Reason}, State);
+                false -> {noreply, State}
+            end
+    end.
+
+%% The members `Silent' have not answered in `push_timeout_ms'.
+members_silent([Storage], Reason, State = #state{change = #{kind := add, storage := Storage, target := undefined}}) ->
+    abandon_add(Reason, State);
+members_silent(_Silent, Reason, State) ->
+    fail({shutdown, Reason}, State).
+
+%% Starts the addition of a StorageServer. See "Changes of the members" in the
+%% module documentation.
+start_add(Storage, From, State = #state{change = undefined, members = Members}) ->
+    case lists:member(Storage, Members) of
+        true ->
+            {reply, {ok, Members}, State};
+        false ->
+            Timer = erlang:start_timer(State#state.push_timeout_ms div 2, self(), change_members),
+            Change = #{
+                kind => add,
+                storage => Storage,
+                callers => [From],
+                unconfirmed => [],
+                timer => Timer,
+                stored => undefined,
+                target => undefined,
+                writer => undefined
+            },
+            {noreply, ask_version(Storage, State#state{change = Change})}
+    end;
+start_add(Storage, From, State) ->
+    join_change(add, Storage, From, State).
+
+start_remove(Storage, From, State = #state{change = undefined, members = Members}) ->
+    case {lists:member(Storage, Members), lists:delete(Storage, Members)} of
+        {false, _} ->
+            {reply, {ok, Members}, State};
+        {true, []} ->
+            {reply, {error, last_member}, State};
+        {true, Others} ->
+            Timer = erlang:start_timer(State#state.push_timeout_ms, self(), change_members),
+            Change = #{
+                kind => remove,
+                storage => Storage,
+                callers => [From],
+                unconfirmed => Others,
+                timer => Timer,
+                stored => undefined,
+                target => undefined,
+                writer => undefined
+            },
+            Requests = lists:foldl(
+                fun(Member, Acc) ->
+                    Label = {remove, Storage, Member},
+                    gen_server:send_request(Member, {confirm, State#state.epoch}, Label, Acc)
+                end,
+                State#state.requests,
+                Others
+            ),
+            {noreply, State#state{change = Change, requests = Requests}}
+    end;
+start_remove(Storage, From, State) ->
+    join_change(remove, Storage, From, State).
+
+%% The process writes the smaller set of members when every other member has
+%% confirmed that the epoch is live.
+confirmed(Storage, Member, State = #state{change = Change, members = Members}) ->
+    case Change of
+        #{kind := remove, storage := Storage, target := undefined, unconfirmed := Unconfirmed} ->
+            case lists:delete(Member, Unconfirmed) of
+                [] ->
+                    Target = lists:delete(Storage, Members),
+                    Written = Change#{unconfirmed := [], target := Target},
+                    removing(write_members(State#state{change = Written}));
+                Left ->
+                    State#state{change = Change#{unconfirmed := Left}}
+            end;
+        _WrittenOrOtherChange ->
+            State
+    end.
+
+%% With the planted defect `early_remove', the process waits for the
+%% StorageServer no longer.
+removing(State = #state{member_change = early_remove, change = #{storage := Storage}}) ->
+    {noreply, Dropped} = drop_member(Storage, State),
+    Dropped;
+removing(State) ->
+    State.
+
+%% A request during a change. A second request for the same change waits for the
+%% end of the change: the answer to the first request can be lost.
+join_change(Kind, Storage, From, State = #state{change = Change}) ->
+    case Change of
+        #{writer := refused} ->
+            {reply, {error, superseded}, State};
+        #{kind := Kind, storage := Storage, callers := Callers} ->
+            {noreply, State#state{change = Change#{callers := [From | Callers]}}};
+        _OtherChange ->
+            {reply, {error, busy}, State}
+    end.
+
+%% Asks the added StorageServer to join the epoch, and for its version.
+ask_version(Storage, State = #state{change = #{kind := add, storage := Storage, target := undefined}}) ->
+    #state{epoch = Epoch, requests = Requests, recovered = Recovered} = State,
+    #{recovery_transaction_version := First} = Recovered,
+    Request = {join_running, Epoch, First},
+    State#state{requests = gen_server:send_request(Storage, Request, {add, Storage}, Requests)};
+ask_version(_Storage, State) ->
+    State.
+
+%% The added StorageServer has joined the epoch and has the version `Version'. The
+%% version of a StorageServer in an epoch does not become lower, so an answer that
+%% arrives late is a lower bound.
+joined(Storage, Version, State = #state{change = Change}) ->
+    case Change of
+        #{kind := add, storage := Storage, target := undefined, stored := undefined} ->
+            Added = start_pushes(Storage, Version, State),
+            {noreply, ask_again(write_if_complete(Added#state{change = Change#{stored := Version}}))};
+        #{kind := add, storage := Storage, target := undefined, stored := Stored} ->
+            Known = State#state{change = Change#{stored := max(Stored, Version)}},
+            {noreply, ask_again(write_if_complete(Known))};
+        _WrittenOrOtherChange ->
+            {noreply, State}
+    end.
+
+%% Without a commit in progress, no answer to a record gives the version of the
+%% StorageServer.
+ask_again(State = #state{change = #{storage := Storage, target := undefined}}) ->
+    _ = erlang:send_after(?ASK_MS, self(), {ask_version, Storage}),
+    State;
+ask_again(State) ->
+    State.
+
+%% The added StorageServer receives the records in progress above its version,
+%% and confirms the reads in progress.
+start_pushes(_Storage, _Version, State = #state{member_change = late_add}) ->
+    State;
+start_pushes(Storage, Version, State0 = #state{members = Members, commits = Commits, reads = Reads}) ->
+    LSNs = lists:sort([LSN || LSN <- maps:keys(Commits), LSN > Version]),
+    Waiting = maps:map(
+        fun
+            (LSN, Commit = #commit{left = Left}) when LSN > Version ->
+                Commit#commit{left = Left ++ [Storage]};
+            (_LSN, Commit) ->
+                Commit
+        end,
+        Commits
+    ),
+    State = State0#state{members = Members ++ [Storage], commits = Waiting},
+    Pushed = lists:foldl(
+        fun(LSN, Requests) -> send_pushes([Storage], LSN, State, Requests) end,
+        State#state.requests,
+        LSNs
+    ),
+    Confirming = maps:map(
+        fun(_Id, Read = #read{needed = Needed}) -> Read#read{needed = Needed ++ [Storage]} end,
+        Reads
+    ),
+    Asked = lists:foldl(
+        fun(Id, Requests) -> send_confirms([Storage], State#state.epoch, Id, Requests) end,
+        Pushed,
+        lists:sort(maps:keys(Reads))
+    ),
+    State#state{requests = Asked, reads = Confirming}.
+
+%% Writes the larger set of members when the added StorageServer has every
+%% acknowledged record. A record that the process acknowledges later has the answer
+%% of the StorageServer.
+write_if_complete(
+    State = #state{
+        change = Change = #{kind := add, storage := Storage, target := undefined, stored := Stored},
+        members = Members,
+        kcv = KCV,
+        member_change = Defect
+    }
+) when is_integer(Stored), (Stored >= KCV orelse Defect =:= missing_records) ->
+    write_members(State#state{change = Change#{target := lists:delete(Storage, Members) ++ [Storage]}});
+write_if_complete(State) ->
+    State.
+
+%% Starts a process that writes the members to the coordinated state.
+write_members(State = #state{change = Change = #{target := Target}}) ->
+    #state{options = Options, epoch = Epoch, changes = Last} = State,
+    #{coordinators := Coordinators, owner := Owner} = Options,
+    Timeout = maps:get(cstate_timeout_ms, Options, ?CSTATE_TIMEOUT_MS),
+    {_Pid, Writer} = spawn_monitor(fun() ->
+        exit({members, redwall_cstate:members(Coordinators, Epoch, Owner, Last + 1, Target, Timeout)})
+    end),
+    State#state{change = Change#{writer := Writer}}.
+
+%% The write has ended. A write without an answer can have changed the coordinated
+%% state, so the process repeats it.
+members_written({members, ok}, State) ->
+    end_change(State);
+members_written({members, {error, {Kind, _Actual}}}, State) when Kind =:= count; Kind =:= change ->
+    write_refused(State);
+members_written({members, {error, badarg}}, State) ->
+    write_refused(State);
+members_written(_NoAnswer, State = #state{change = Change}) ->
+    _ = erlang:send_after(?WRITE_AGAIN_MS, self(), write_members),
+    {noreply, State#state{change = Change#{writer := undefined}}}.
+
+write_refused(State = #state{change = Change}) ->
+    ok = reply_change({error, superseded}, State),
+    {noreply, State#state{change = Change#{writer := refused, callers := []}}}.
+
+%% The coordinated state has the new set of members. The StorageServer reads the
+%% coordinated state soon after the message `read_cstate'.
+end_change(State = #state{change = #{storage := Storage, target := Target, kind := Kind}, changes = Last}) ->
+    ok = reply_change({ok, Target}, State),
+    ok = gen_server:cast(Storage, read_cstate),
+    Changed = State#state{change = undefined, changes = Last + 1, members = Target},
+    case Kind of
+        add -> {noreply, Changed};
+        remove -> drop_member(Storage, Changed)
+    end.
+
+%% Ends an addition that the coordinated state cannot have.
+abandon_add(Reason, State = #state{change = #{storage := Storage}}) ->
+    ok = reply_change({error, {not_added, Reason}}, State),
+    drop_member(Storage, State#state{change = undefined}).
+
+reply_change(Reply, #state{change = #{callers := Callers, timer := Timer}}) ->
+    _ = is_reference(Timer) andalso erlang:cancel_timer(Timer),
+    lists:foreach(fun(From) -> gen_server:reply(From, Reply) end, Callers).
+
+%% The commits and the reads in progress wait for the StorageServer no longer.
+drop_member(Storage, State = #state{members = Members, commits = Commits, reads = Reads}) ->
+    Dropped = State#state{
+        members = lists:delete(Storage, Members),
+        commits = maps:map(
+            fun(_LSN, C = #commit{left = Left}) -> C#commit{left = lists:delete(Storage, Left)} end,
+            Commits
+        ),
+        reads = maps:map(
+            fun(_Id, R = #read{needed = Needed}) -> R#read{needed = lists:delete(Storage, Needed)} end,
+            Reads
+        )
+    },
+    Committed = lists:foldl(fun commit_if_stored/2, Dropped, lists:sort(maps:keys(Commits))),
+    Answered = lists:foldl(
+        fun(Id, Acc) ->
+            {noreply, Progressed} = read_progress(Id, Acc),
+            Progressed
+        end,
+        Committed,
+        lists:sort(maps:keys(Reads))
+    ),
+    close_if_idle(Answered).
+
+commit_if_stored(LSN, State = #state{commits = Commits}) ->
+    #{LSN := Commit} = Commits,
+    case is_stored(Commit, State) of
+        true -> end_commit(LSN, Commit, State);
+        false -> State
+    end.
 
 %% Closes the open batch. The process assigns the commit version, as the
 %% Sequencer of the paper does, and checks the transactions for conflicts,
@@ -885,7 +1313,7 @@ push(LSN, State = #state{members = Members, commits = Commits}) ->
     #{LSN := Commit} = Commits,
     Requests = send_pushes(Members, LSN, State, State#state.requests),
     _ = erlang:send_after(State#state.push_timeout_ms, self(), {push_timeout, LSN}),
-    Pushed = Commits#{LSN := Commit#commit{left = acks_needed(State)}},
+    Pushed = Commits#{LSN := Commit#commit{left = Members}},
     {noreply, State#state{requests = Requests, commits = Pushed}}.
 
 send_pushes([], _LSN, _State, Requests) ->
@@ -894,34 +1322,51 @@ send_pushes([Pid | Rest], LSN, State, Requests) ->
     #state{epoch = Epoch, kcv = KCV, commits = #{LSN := Commit}} = State,
     #commit{prev = Prev, entries = Entries} = Commit,
     Push = {push, Epoch, Prev, LSN, KCV, {batch, Entries}},
-    Sent = gen_server:send_request(Pid, Push, {push, LSN}, Requests),
+    Sent = gen_server:send_request(Pid, Push, {push, LSN, Pid}, Requests),
     send_pushes(Rest, LSN, State, Sent).
 
-%% The number of answers of members that a commit needs. `ack => early'
-%% is a planted defect.
-acks_needed(#state{ack = all, members = Members}) ->
-    length(Members);
-acks_needed(#state{ack = early, members = Members}) ->
-    length(Members) - 1.
+%% Whether the members that a commit needs have answered. `ack => early' is a
+%% planted defect: the process does not wait for the last member.
+is_stored(#commit{left = []}, _State) ->
+    true;
+is_stored(#commit{left = [_LastMember]}, #state{ack = early}) ->
+    true;
+is_stored(_Commit, _State) ->
+    false.
 
-%% One member has stored the record `LSN'. When the last one has, the
+%% The member `Member' has stored the record `LSN'. When the last one has, the
 %% process raises the read version and then answers the clients. A client
 %% that starts after an answer therefore gets a read version at or above
 %% the LSN.
 %%
-%% The process can receive an answer for a record that it has finished.
-%% This case occurs only with the planted defect `ack => early'.
-stored(LSN, State = #state{commits = Commits}) ->
+%% The process can receive an answer for a record that it has finished. This
+%% case occurs after the removal of a member, and with the planted defect
+%% `ack => early'.
+stored(LSN, Member, State0) ->
+    State = #state{commits = Commits} = stored_by_added(LSN, Member, State0),
     case Commits of
-        #{LSN := Commit = #commit{left = 1}} ->
-            committed(LSN, Commit, State);
-        #{LSN := Commit = #commit{left = Left}} when Left > 1 ->
-            {noreply, State#state{commits = Commits#{LSN := Commit#commit{left = Left - 1}}}};
+        #{LSN := Commit0 = #commit{left = Left}} ->
+            Commit = Commit0#commit{left = lists:delete(Member, Left)},
+            case is_stored(Commit, State) of
+                true ->
+                    close_if_idle(write_if_complete(end_commit(LSN, Commit, State)));
+                false ->
+                    {noreply, write_if_complete(State#state{commits = Commits#{LSN := Commit}})}
+            end;
         _Finished ->
-            {noreply, State}
+            {noreply, write_if_complete(State)}
     end.
 
-committed(LSN, #commit{clients = Clients, time = Time}, State) ->
+%% The answer to a record gives the version of an added StorageServer.
+stored_by_added(LSN, Member, State = #state{change = Change}) ->
+    case Change of
+        #{kind := add, storage := Member, stored := Stored} when is_integer(Stored) ->
+            State#state{change = Change#{stored := max(Stored, LSN)}};
+        _ ->
+            State
+    end.
+
+end_commit(LSN, #commit{clients = Clients, time = Time}, State) ->
     #state{kcv = KCV, commits = Commits} = State,
     Live = live_after_commit(LSN, State),
     ok = reply_committed(LSN, Clients),
@@ -930,7 +1375,7 @@ committed(LSN, #commit{clients = Clients, time = Time}, State) ->
         live = Live,
         commits = maps:remove(LSN, Commits)
     },
-    close_if_idle(add_stats(#{push_us => now_us() - Time}, Committed)).
+    add_stats(#{push_us => now_us() - Time}, Committed).
 
 %% With the planted defect `report => false', the read version does not
 %% follow the commits.
@@ -965,7 +1410,7 @@ close_if_idle(State) ->
 confirm(Froms, State = #state{live = Live, reads = Reads, next_read = Id}) ->
     Pids = confirming_members(State),
     Timer = erlang:send_after(State#state.push_timeout_ms, self(), {confirm_timeout, Id}),
-    Read = #read{from = Froms, time = now_us(), version = Live, needed = length(Pids), timer = Timer},
+    Read = #read{from = Froms, time = now_us(), version = Live, needed = Pids, timer = Timer},
     Confirming = State#state{
         reads = Reads#{Id => Read},
         next_read = Id + 1,
@@ -984,7 +1429,7 @@ confirming_members(#state{confirm = false}) ->
 send_confirms([], _Epoch, _Id, Requests) ->
     Requests;
 send_confirms([Pid | Rest], Epoch, Id, Requests) ->
-    Sent = gen_server:send_request(Pid, {confirm, Epoch}, {confirm, Id}, Requests),
+    Sent = gen_server:send_request(Pid, {confirm, Epoch}, {confirm, Id, Pid}, Requests),
     send_confirms(Rest, Epoch, Id, Sent).
 
 %% The confirmation that later requests for a read version wait for.
@@ -997,7 +1442,7 @@ shared_round(_Id, #state{read_version_share = false}) ->
 %% confirmed the epoch.
 read_progress(Id, State = #state{reads = Reads}) ->
     case Reads of
-        #{Id := Read = #read{needed = 0}} ->
+        #{Id := Read = #read{needed = []}} ->
             answer_read(Id, Read, State);
         _Waiting ->
             {noreply, State}

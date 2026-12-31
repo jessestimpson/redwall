@@ -118,6 +118,9 @@
 -type options() :: #{
     coordinators := redwall_cstate:servers(),
     candidates := [pid()],
+    %% The owner of the lock of the coordinated state
+    %% (`redwall_cstate:lock/4'). The default is a new reference.
+    owner => redwall_cstate:owner(),
     %% The time limit for the answers to the locks, and for the answers to the
     %% joins that the recovery sends at the same time. The default is 250.
     lock_timeout_ms => non_neg_integer(),
@@ -183,7 +186,7 @@
 -spec recover(options()) -> {ok, result()} | {error, term()}.
 recover(Options = #{coordinators := Coordinators}) ->
     Timeout = maps:get(cstate_timeout_ms, Options, ?CSTATE_TIMEOUT_MS),
-    Owner = make_ref(),
+    Owner = maps:get(owner, Options, make_ref()),
     maybe
         {ok, #{count := Count}} ?= redwall_cstate:read(Coordinators, Timeout),
         {ok, Epoch, CState} ?= redwall_cstate:lock(Coordinators, Count, Owner, Timeout),

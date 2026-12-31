@@ -16,6 +16,11 @@
 %% (`redwall_version_batcher'), with the options of the key
 %% `version_batcher'. With `version_batcher => false', it has none.
 %%
+%% A cluster with a worker and a StorageServer on this node also has the process
+%% `redwall_leave', which removes the StorageServer from its epoch at a planned stop.
+%% The key `leave_timeout_ms' is its time limit. With 0, the cluster has no such
+%% process.
+%%
 %% The key `sessions' gives the worker the option `session' and the
 %% candidate of the worker the option `sessions'. See `redwall_session'.
 %%
@@ -31,6 +36,9 @@
 
 -export([start_link/0, start_cluster/2, stop_cluster/1, clusters/0, cluster_config/1]).
 -export([init/1]).
+
+%% The default of `leave_timeout_ms'.
+-define(LEAVE_TIMEOUT_MS, 1000).
 
 start_link() ->
     supervisor:start_link({local, ?MODULE}, ?MODULE, top).
@@ -84,7 +92,8 @@ init({cluster, Name, Config}) ->
     Batcher = version_batcher_children(Name, Config),
     Worker = worker_children(Name, Config, Servers),
     Storage = storage_children(Name, Config, Servers),
-    {ok, {#{strategy => one_for_one}, Backend ++ Batcher ++ Worker ++ Storage}}.
+    Leave = leave_children(Name, Config),
+    {ok, {#{strategy => one_for_one}, Backend ++ Batcher ++ Worker ++ Storage ++ Leave}}.
 
 cluster_child(Name, Config) when is_atom(Name), is_map(Config) ->
     ok = check_coordinators(Name, Config),
@@ -170,6 +179,27 @@ storage_children(Name, Config = #{storage := Options}, Servers) ->
     WithWorker = storage_worker(StorageOptions, Name, Config),
     [#{id => redwall_storage, start => {redwall_storage, start_link, [WithWorker]}}];
 storage_children(_Name, #{}, _Servers) ->
+    [].
+
+%% The process that makes the StorageServer leave its epoch at a planned stop. It is
+%% the last child, so the supervisor stops it first.
+leave_children(Name, Config = #{worker := _, storage := _}) ->
+    case maps:get(leave_timeout_ms, Config, ?LEAVE_TIMEOUT_MS) of
+        0 ->
+            [];
+        TimeoutMs ->
+            Options = #{
+                worker => redwall_cluster:worker(Name),
+                storage => redwall_cluster:storage(Name),
+                timeout_ms => TimeoutMs
+            },
+            [#{
+                id => redwall_leave,
+                start => {redwall_leave, start_link, [Options]},
+                shutdown => TimeoutMs + 1000
+            }]
+    end;
+leave_children(_Name, _Config) ->
     [].
 
 storage_worker(Options, Name, #{worker := _}) when not is_map_key(worker, Options) ->

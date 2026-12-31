@@ -7,6 +7,7 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
+-export([member_changes/2, member_changes_calm/1, planned_stops/3]).
 -export([opts/2, calm/1, happy_path/1, conflict/2, run/1, peace/1]).
 -export([mixed_controller/1, mixed_storage_kills/1, mixed_peace/1]).
 -export([watch_clear_live/2, watch_clear_faults/2, watch_late/2]).
@@ -318,6 +319,88 @@ three_workers_test_() ->
 
 three_workers(Seed, Mode) ->
     (opts(Seed, #{controller => true, workers => three, last_op => 80, mode => Mode}))#{settle_steps => 20000}.
+
+%% The runs with changes of the members. See "Runs with changes of the members" in
+%% `redwall_dst'. 300 seeds with faults in 2 shards, 100 seeds without faults,
+%% and 100 seeds with ClusterControllers, with faults and without.
+member_changes_1_test_() -> member_changes_shard(1, 1, 150).
+member_changes_2_test_() -> member_changes_shard(2, 151, 300).
+
+member_changes_shard(Shard, From, To) ->
+    {timeout, ?TIMEOUT, fun() ->
+        ok = redwall_dst:reset_stats(),
+        sweep(seeds(From, To), fun(Seed) -> member_changes(Seed, correct) end),
+        Stats = redwall_dst:stats(),
+        ?debugFmt("member changes: ~p", [Stats]),
+        ok = write_stats({member_changes, Shard}, Stats),
+        ?assertCount(maps:get(acks, Stats, 0) > 500, Stats),
+        ?assertCount(maps:get(members_added, Stats, 0) > 50, Stats),
+        ?assertCount(maps:get(members_removed, Stats, 0) > 100, Stats)
+    end}.
+
+member_changes(Seed, Mode) ->
+    opts(Seed, #{member_changes => true, mode => Mode}).
+
+member_changes_calm_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        ok = redwall_dst:reset_stats(),
+        sweep(seeds(1, 100), fun member_changes_calm/1),
+        Stats = redwall_dst:stats(),
+        ?debugFmt("member changes without faults: ~p", [Stats]),
+        ok = write_stats({member_changes_calm, 1}, Stats),
+        ?assertCount(maps:get(members_added, Stats, 0) > 100, Stats),
+        ?assertCount(maps:get(members_removed, Stats, 0) > 100, Stats)
+    end}.
+
+member_changes_calm(Seed) ->
+    (opts(Seed, #{faults => false, member_changes => true}))#{net => true}.
+
+planned_stops_test_() ->
+    {timeout, ?TIMEOUT, fun() -> planned_stops_sweep(planned_stops, true) end}.
+
+%% `planned_stop' requires that no ClusterController finds the failure of a
+%% StorageServer that has left.
+planned_stops_calm_test_() ->
+    {timeout, ?TIMEOUT, fun() -> planned_stops_sweep(planned_stops_calm, false) end}.
+
+planned_stops_sweep(Name, Faults) ->
+    ok = redwall_dst:reset_stats(),
+    sweep(seeds(1, 100), fun(Seed) -> planned_stops(Seed, Faults) end),
+    Stats = redwall_dst:stats(),
+    ?debugFmt("~p: ~p", [Name, Stats]),
+    ok = write_stats({Name, 1}, Stats),
+    ?assertCount(maps:get(leaves, Stats, 0) > 50, Stats),
+    ?assertCount(maps:get(kills_planned, Stats, 0) > 50, Stats).
+
+%% A planted defect: a ClusterController answers a StorageServer that leaves without
+%% the removal from the epoch. The stop of the node is then the failure of a member.
+leave_not_removed_is_found_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        {Seed, Violation} = first_violation(lists:seq(1, 100), fun(Seed) -> planned_stops(Seed, false, leave_not_removed) end),
+        ?debugFmt("leave_not_removed: seed ~p, ~p", [Seed, Violation]),
+        ?assertMatch(#{property := planned_stop}, Violation),
+        ?assertEqual(ok, maps:get(outcome, run(planned_stops(Seed, false))), {seed, Seed})
+    end}.
+
+planned_stops(Seed, Faults) ->
+    planned_stops(Seed, Faults, correct).
+
+planned_stops(Seed, Faults, Mode) ->
+    (opts(Seed, #{controller => true, last_op => 80, faults => Faults, member_changes => true, mode => Mode}))#{settle_steps => 20000}.
+
+%% The planted defects of `RecoveryChangeEarlyRemove', `RecoveryChangeLateAdd' and
+%% `RecoveryChangeMissingRecords'.
+early_remove_is_found_test_() -> member_change_is_found(early_remove).
+late_add_is_found_test_() -> member_change_is_found(late_add).
+missing_records_is_found_test_() -> member_change_is_found(missing_records).
+
+member_change_is_found(Mode) ->
+    {timeout, ?TIMEOUT, fun() ->
+        {Seed, Violation} = first_violation(lists:seq(1, 300), fun(Seed) -> member_changes(Seed, Mode) end),
+        ?debugFmt("~p: seed ~p, ~p", [Mode, Seed, Violation]),
+        ?assert(lists:member(maps:get(property, Violation), [durable, stored_by_members, kcv_below_version]), Violation),
+        ?assertEqual(ok, maps:get(outcome, run(member_changes(Seed, correct))), {seed, Seed})
+    end}.
 
 %% A planted defect: the leader does not widen an epoch. A run then ends
 %% with a StorageServer that is not a member of the epoch
@@ -1363,14 +1446,17 @@ session_no_end_is_found_test_() ->
 
 %% Runs with owned keys, in which the faults are the cut of a worker node
 %% from the ClusterControllers and the kill of a leader during a cleanup.
-%% 100 seeds in 2 shards.
-owned_cuts_1_test_() -> owned_cuts_shard(1).
-owned_cuts_2_test_() -> owned_cuts_shard(2).
+%% 100 seeds in 2 shards. A change of the processes of an epoch or of a cluster
+%% changes the seeds that reach each case below. The seeds 251 to 300 are from a
+%% search of the seeds 101 to 300 on 2026-12-31. The seeds 51 to 100 did not reach
+%% the last case on that day.
+owned_cuts_1_test_() -> owned_cuts_shard(1, 1, 50).
+owned_cuts_2_test_() -> owned_cuts_shard(2, 251, 300).
 
-owned_cuts_shard(Shard) ->
+owned_cuts_shard(Shard, From, To) ->
     {timeout, ?TIMEOUT, fun() ->
         ok = redwall_dst:reset_stats(),
-        sweep(shard_seeds(Shard, 50), fun(Seed) -> owned_cuts(Seed, correct) end),
+        sweep(seeds(From, To), fun(Seed) -> owned_cuts(Seed, correct) end),
         Stats = session_stats({owned_cuts, Shard}),
         ?assertCount(maps:get(session_owned_acked, Stats, 0) > 600, Stats),
         %% The cleanup of a session had several transactions, two leaders

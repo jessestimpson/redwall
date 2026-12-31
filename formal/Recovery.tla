@@ -27,10 +27,16 @@
 (*     and the limit on the versions in flight.                            *)
 (*   - the read version of the Sequencer, and the requests of clients for  *)
 (*     a read version, with the confirmation that the epoch is live.       *)
+(*   - changes of the members of an epoch while the epoch accepts commits:  *)
+(*     a StorageServer is added, or a member is removed. redwall does not  *)
+(*     have these changes yet. With MaxChanges = 0, the model is the model  *)
+(*     of the code.                                                        *)
 (*                                                                         *)
 (* The rules for the gap and for the confirmation are the rules of         *)
 (* FoundationDB 7.3. The paper does not state them. The limit on the       *)
-(* versions in flight is a rule of redwall.                               *)
+(* versions in flight is a rule of redwall. The changes of the members are *)
+(* a design for redwall. FoundationDB changes the LogServers only with a   *)
+(* recovery.                                                               *)
 (*                                                                         *)
 (* The model does not contain:                                             *)
 (*   - Resolvers. The model treats every transaction as admitted.          *)
@@ -74,12 +80,31 @@ CONSTANTS
     Reads,       \* the ids of the requests for a read version
     Rollback,    \* TRUE: a StorageServer removes the records above the end
                  \*   version of its epoch. FALSE is unsafe.
-    CopyRecords  \* TRUE: a StorageServer below the Recovery Version joins
+    CopyRecords, \* TRUE: a StorageServer below the Recovery Version joins
                  \*   an epoch with the missing records. FALSE is unsafe.
+    MaxChanges,  \* bound: the number of different changes of the members
+                 \*   of running epochs. 0: the members of an epoch do not
+                 \*   change.
+    ChangeDefect \* a planted bug of the changes of the members, or "none":
+                 \*   "no_cas": the coordinated state accepts the members of
+                 \*     an epoch after a later Sequencer has locked it
+                 \*   "early_remove": the Proxy stops waiting for a member
+                 \*     before the coordinated state has the removal
+                 \*   "missing_records": the Sequencer writes the addition of
+                 \*     a StorageServer that lacks an acknowledged record
+                 \*   "late_add": the Proxy waits for an added StorageServer
+                 \*     only after the answer of the coordinated state
+                 \*   "unknown_abort": the Sequencer abandons an addition
+                 \*     whose write can have changed the coordinated state
+                 \*   "repeated_write": the coordinated state takes a set of
+                 \*     members again after a later set of the same epoch
 
 ASSUME AckMissing \in Nat
 ASSUME ConfirmMissing \in Nat
 ASSUME Gap \in Nat \ {0}
+ASSUME MaxChanges \in Nat
+ASSUME ChangeDefect \in {"none", "repeated_write", "no_cas", "early_remove", "missing_records",
+                          "late_add", "unknown_abort"}
 
 Epochs   == 1..MaxEpoch
 Versions == 1..MaxVersion
@@ -90,16 +115,29 @@ VARIABLES
     csCur,     \* the epoch of the current log system
     csEnded,   \* the epochs that a later epoch has ended
     csEnd,     \* csEnd[e]: the Recovery Version that ended epoch e
+    csMem,     \* csMem[e]: the members of epoch e in the coordinated state
     \* The Sequencer of each epoch.
     phase,     \* "none", "locking", "joining", "written" or "accepting"
     old,       \* old[e]: the epoch that the Sequencer of e recovers
+    oldMem,    \* oldMem[e]: the members of the old epoch, from the
+               \*   coordinated state at the lock
     replied,   \* replied[e]: the old members that answered the lock
     rv,        \* rv[e]: the lowest version of the answers, which is the
                \*   Recovery Version after the phase "locking"
-    mem,       \* mem[e]: the members of epoch e
+    mem,       \* mem[e]: the members of epoch e whose answers the Proxy
+               \*   waits for
     last,      \* last[e]: the last LSN that the Sequencer assigned
     first,     \* first[e]: the LSN of the recovery transaction, or 0
     live,      \* live[e]: the read version of the Sequencer
+    \* The changes of the members of each epoch.
+    adding,    \* adding[e]: the StorageServer of an addition in progress, as a
+               \*   set with at most one element
+    target,    \* target[e]: the members that the Sequencer has sent to the
+               \*   coordinated state without an answer yet, or {}
+    changes,   \* history: <<e, kind, s>>: the Sequencer of e started to add
+               \*   ("add") or to remove ("remove") s
+    sentMem,   \* sentMem[e]: every set of members that the Sequencer of e has
+               \*   sent, with the planted bug "repeated_write". Otherwise {}
     \* The log records of each epoch.
     sent,      \* sent[e]: the LSNs that the Sequencer of e assigned
     prevOf,    \* prevOf[e][v]: the previous LSN, sent with LSN v
@@ -125,13 +163,14 @@ VARIABLES
     given,     \* the read versions that a Sequencer has had
     rSeen      \* rSeen[r]: the highest acknowledged LSN when r started
 
-csVars   == <<csCount, csCur, csEnded, csEnd>>
-seqVars  == <<phase, old, replied, rv, mem, last, first, live, given>>
+csVars   == <<csCount, csCur, csEnded, csEnd, csMem>>
+seqVars  == <<phase, old, oldMem, replied, rv, mem, last, first, live, given>>
 recVars  == <<sent, prevOf, kcvOf>>
 ssVars   == <<ver, has, ep, joined, prom, kcv, rolled>>
 readVars == <<rEpoch, rConf, rSeq, rVer, rSeen>>
+chgVars  == <<adding, target, changes, sentMem>>
 
-vars == <<csVars, seqVars, recVars, ssVars, readVars, pkcv, dv, acked>>
+vars == <<csVars, seqVars, recVars, ssVars, readVars, chgVars, pkcv, dv, acked>>
 
 Max(S) == CHOOSE x \in S : \A y \in S : y <= x
 Higher(a, b) == IF a > b THEN a ELSE b
@@ -142,6 +181,12 @@ TypeOK ==
     /\ csCur \in Epochs
     /\ csEnded \subseteq Epochs
     /\ csEnd \in [Epochs -> 0..MaxVersion]
+    /\ csMem \in [Epochs -> SUBSET Stores]
+    /\ oldMem \in [Epochs -> SUBSET Stores]
+    /\ adding \in [Epochs -> SUBSET Stores]
+    /\ sentMem \in [Epochs -> SUBSET SUBSET Stores]
+    /\ target \in [Epochs -> SUBSET Stores]
+    /\ changes \subseteq Epochs \X {"add", "remove"} \X Stores
     /\ phase \in [Epochs -> {"none", "locking", "joining", "written", "accepting"}]
     /\ old \in [Epochs -> 0..MaxEpoch]
     /\ replied \in [Epochs -> SUBSET Stores]
@@ -178,6 +223,12 @@ InitWith(M) ==
     /\ csCur = 1
     /\ csEnded = {}
     /\ csEnd = [e \in Epochs |-> 0]
+    /\ csMem = [e \in Epochs |-> IF e = 1 THEN M ELSE {}]
+    /\ oldMem = [e \in Epochs |-> {}]
+    /\ adding = [e \in Epochs |-> {}]
+    /\ sentMem = [e \in Epochs |-> {}]
+    /\ target = [e \in Epochs |-> {}]
+    /\ changes = {}
     /\ phase = [e \in Epochs |-> IF e = 1 THEN "written" ELSE "none"]
     /\ old = [e \in Epochs |-> 0]
     /\ replied = [e \in Epochs |-> {}]
@@ -213,8 +264,14 @@ Init == \E M \in SUBSET Stores : M # {} /\ InitWith(M)
 UpTo(S, v) == {a \in S : a[2] <= v}
 Kept(s, v) == IF Rollback THEN UpTo(has[s], v) ELSE has[s]
 
-\* StorageServer s is a member of epoch e, and no Sequencer has locked it.
-Serves(e, s) == s \in mem[e] /\ joined[s] = e /\ prom[s] = e
+\* StorageServer s is a member of epoch e, and no Sequencer has locked it. After
+\* the end of a change, a StorageServer outside mem[e] serves the epoch until it
+\* reads from the coordinated state that it is not a member. Records can be on
+\* the way to it in this time.
+Serves(e, s) ==
+    /\ s \in mem[e] \/ \E kind \in {"add", "remove"} : <<e, kind, s>> \in changes
+    /\ joined[s] = e
+    /\ prom[s] = e
 
 -----------------------------------------------------------------------------
 (* The commit path. Paper, sections 2.4.1 and 2.4.3.                       *)
@@ -235,7 +292,7 @@ RecoveryTxn(n) ==
         /\ kcvOf' = [kcvOf EXCEPT ![n][v] = rv[n]]
         /\ last' = [last EXCEPT ![n] = v]
         /\ first' = [first EXCEPT ![n] = v]
-    /\ UNCHANGED <<csVars, phase, old, replied, rv, mem, live, given, ssVars,
+    /\ UNCHANGED <<csVars, chgVars, phase, old, oldMem, replied, rv, mem, live, given, ssVars,
                    readVars, pkcv, dv, acked>>
 
 \* ACCEPTING_COMMITS. Every member of epoch n has answered the recovery
@@ -248,7 +305,7 @@ Accept(n) ==
     /\ phase' = [phase EXCEPT ![n] = "accepting"]
     /\ live' = [live EXCEPT ![n] = first[n]]
     /\ given' = given \cup {first[n]}
-    /\ UNCHANGED <<csVars, old, replied, rv, mem, last, first, recVars, ssVars,
+    /\ UNCHANGED <<csVars, chgVars, old, oldMem, replied, rv, mem, last, first, recVars, ssVars,
                    readVars, pkcv, dv, acked>>
 
 \* The Sequencer of epoch e assigns the next LSN. The Proxy sends the record
@@ -266,7 +323,7 @@ Assign(e) ==
         /\ prevOf' = [prevOf EXCEPT ![e][v] = last[e]]
         /\ kcvOf' = [kcvOf EXCEPT ![e][v] = pkcv[e]]
         /\ last' = [last EXCEPT ![e] = v]
-    /\ UNCHANGED <<csVars, phase, old, replied, rv, mem, first, live, given,
+    /\ UNCHANGED <<csVars, chgVars, phase, old, oldMem, replied, rv, mem, first, live, given,
                    ssVars, readVars, pkcv, dv, acked>>
 
 \* The member s of epoch e accepts LSN v, answers the Proxy and applies the
@@ -286,7 +343,7 @@ Persist(e, s, v) ==
     /\ dv' = [dv EXCEPT ![e][s] = v]
     /\ ep' = [ep EXCEPT ![s] = e]
     /\ kcv' = [kcv EXCEPT ![s] = Higher(@, kcvOf[e][v])]
-    /\ UNCHANGED <<csVars, seqVars, recVars, joined, prom, rolled, readVars,
+    /\ UNCHANGED <<csVars, chgVars, seqVars, recVars, joined, prom, rolled, readVars,
                    pkcv, acked>>
 
 \* The Proxy of epoch e raises its KCV to LSN v, reports the LSN to the
@@ -305,7 +362,7 @@ Ack(e, v) ==
     /\ pkcv' = [pkcv EXCEPT ![e] = Higher(@, v)]
     /\ live' = [live EXCEPT ![e] = IF Report THEN Higher(@, v) ELSE @]
     /\ given' = IF Report THEN given \cup {v} ELSE given
-    /\ UNCHANGED <<csVars, phase, old, replied, rv, mem, last, first, recVars,
+    /\ UNCHANGED <<csVars, chgVars, phase, old, oldMem, replied, rv, mem, last, first, recVars,
                    ssVars, readVars, dv>>
 
 -----------------------------------------------------------------------------
@@ -321,7 +378,7 @@ ReadStart(r, e) ==
     /\ phase[e] = "accepting"
     /\ rEpoch' = [rEpoch EXCEPT ![r] = e]
     /\ rSeen' = [rSeen EXCEPT ![r] = MaxAcked]
-    /\ UNCHANGED <<csVars, seqVars, recVars, ssVars, pkcv, dv, acked, rConf,
+    /\ UNCHANGED <<csVars, chgVars, seqVars, recVars, ssVars, pkcv, dv, acked, rConf,
                    rSeq, rVer>>
 
 \* The member s confirms that the epoch is live: no Sequencer has locked it.
@@ -331,7 +388,7 @@ ReadConfirm(r, s) ==
     /\ s \notin rConf[r]
     /\ Serves(rEpoch[r], s)
     /\ rConf' = [rConf EXCEPT ![r] = @ \cup {s}]
-    /\ UNCHANGED <<csVars, seqVars, recVars, ssVars, pkcv, dv, acked, rEpoch,
+    /\ UNCHANGED <<csVars, chgVars, seqVars, recVars, ssVars, pkcv, dv, acked, rEpoch,
                    rSeq, rVer, rSeen>>
 
 \* The Sequencer answers with its read version.
@@ -339,7 +396,7 @@ ReadSeq(r) ==
     /\ rEpoch[r] # 0
     /\ rSeq[r] = 0
     /\ rSeq' = [rSeq EXCEPT ![r] = live[rEpoch[r]]]
-    /\ UNCHANGED <<csVars, seqVars, recVars, ssVars, pkcv, dv, acked, rEpoch,
+    /\ UNCHANGED <<csVars, chgVars, seqVars, recVars, ssVars, pkcv, dv, acked, rEpoch,
                    rConf, rVer, rSeen>>
 
 \* The Proxy answers the client.
@@ -348,7 +405,7 @@ ReadDone(r) ==
     /\ rVer[r] = 0
     /\ Cardinality(mem[rEpoch[r]] \ rConf[r]) <= ConfirmMissing
     /\ rVer' = [rVer EXCEPT ![r] = rSeq[r]]
-    /\ UNCHANGED <<csVars, seqVars, recVars, ssVars, pkcv, dv, acked, rEpoch,
+    /\ UNCHANGED <<csVars, chgVars, seqVars, recVars, ssVars, pkcv, dv, acked, rEpoch,
                    rConf, rSeq, rSeen>>
 
 -----------------------------------------------------------------------------
@@ -370,19 +427,28 @@ Follow(s, n) ==
         /\ rolled' = (rolled \/ v < ver[s])
     /\ ep' = [ep EXCEPT ![s] = n]
     /\ prom' = [prom EXCEPT ![s] = n]
-    /\ joined' = [joined EXCEPT ![s] = IF @ = n /\ s \notin mem[n] THEN 0 ELSE @]
-    /\ UNCHANGED <<csVars, seqVars, recVars, kcv, readVars, pkcv, dv, acked>>
+    /\ joined' = [joined EXCEPT ![s] = IF @ = n /\ s \notin csMem[n] THEN 0 ELSE @]
+    /\ UNCHANGED <<csVars, chgVars, seqVars, recVars, kcv, readVars, pkcv, dv, acked>>
+
+\* The Sequencer of the epoch of s has added s to the running epoch.
+Added(s) ==
+    /\ joined[s] = ep[s]
+    /\ <<ep[s], "add", s>> \in changes
 
 \* StorageServer s is a follower of the epoch that it knows, and m is a
-\* member of the epoch that serves it.
+\* member of the epoch that serves it. A StorageServer that joins a running
+\* epoch continues to follow a member until it reads from the coordinated
+\* state that it is a member. The model does not have the time of this read,
+\* and permits that an added member follows until the end of the epoch.
 CanTail(s, m) ==
-    /\ joined[s] # ep[s]
+    /\ joined[s] # ep[s] \/ Added(s)
     /\ prom[s] = ep[s]
     /\ Serves(ep[s], m)
 
 \* The follower s applies the next record from the member m. The previous LSN
 \* of the record is the version of s. s does not wait until every member has
-\* the record.
+\* the record. An added StorageServer that has a record from a member answers
+\* the Proxy when the Proxy sends the same record.
 Tail(s, m) ==
     /\ CanTail(s, m)
     /\ \E a \in has[m] :
@@ -391,8 +457,9 @@ Tail(s, m) ==
         /\ ver' = [ver EXCEPT ![s] = a[2]]
         /\ has' = [has EXCEPT ![s] = @ \cup {a}]
         /\ kcv' = [kcv EXCEPT ![s] = Higher(@, kcv[m])]
-    /\ UNCHANGED <<csVars, seqVars, recVars, ep, joined, prom, rolled, readVars,
-                   pkcv, dv, acked>>
+        /\ dv' = IF Added(s) THEN [dv EXCEPT ![ep[s]][s] = a[2]] ELSE dv
+    /\ UNCHANGED <<csVars, chgVars, seqVars, recVars, ep, joined, prom, rolled, readVars,
+                   pkcv, acked>>
 
 \* The follower s replaces its data with a copy of the data of the
 \* StorageServer m, at the lower one of the version and the KCV of m. A
@@ -409,7 +476,7 @@ Copy(s, m) ==
         /\ kcv' = [kcv EXCEPT ![s] = v]
     /\ ep' = [ep EXCEPT ![s] = ep[m]]
     /\ prom' = [prom EXCEPT ![s] = Higher(@, ep[m])]
-    /\ UNCHANGED <<csVars, seqVars, recVars, joined, rolled, readVars, pkcv,
+    /\ UNCHANGED <<csVars, chgVars, seqVars, recVars, joined, rolled, readVars, pkcv,
                    dv, acked>>
 
 -----------------------------------------------------------------------------
@@ -426,21 +493,23 @@ LockCState(n) ==
     /\ csCount' = n
     /\ phase' = [phase EXCEPT ![n] = "locking"]
     /\ old' = [old EXCEPT ![n] = csCur]
-    /\ UNCHANGED <<csCur, csEnded, csEnd, replied, rv, mem, last, first, live,
+    /\ oldMem' = [oldMem EXCEPT ![n] = csMem[csCur]]
+    /\ UNCHANGED <<csCur, csEnded, csEnd, csMem, chgVars, replied, rv, mem, last, first, live,
                    given, recVars, ssVars, readVars, pkcv, dv, acked>>
 
 \* The Sequencer of epoch n locks the member s of the old epoch. The member
 \* answers with its version. A member that knows a higher epoch does not
-\* answer with a version. rv keeps the lowest version of the answers.
+\* answer with a version. The Sequencer knows the members from the
+\* coordinated state. rv keeps the lowest version of the answers.
 LockMember(n, s) ==
     /\ phase[n] = "locking"
-    /\ s \in mem[old[n]]
+    /\ s \in oldMem[n]
     /\ prom[s] < n
     /\ ep[s] < n
     /\ prom' = [prom EXCEPT ![s] = n]
     /\ rv' = [rv EXCEPT ![n] = IF replied[n] = {} THEN ver[s] ELSE Lower(@, ver[s])]
     /\ replied' = [replied EXCEPT ![n] = @ \cup {s}]
-    /\ UNCHANGED <<csVars, phase, old, mem, last, first, live, given, recVars,
+    /\ UNCHANGED <<csVars, chgVars, phase, old, oldMem, mem, last, first, live, given, recVars,
                    ver, has, ep, joined, kcv, rolled, readVars, pkcv, dv, acked>>
 
 \* The Sequencer needs at least one answer. The Recovery Version is the
@@ -451,7 +520,7 @@ EndEpoch(n) ==
     /\ phase[n] = "locking"
     /\ replied[n] # {}
     /\ phase' = [phase EXCEPT ![n] = "joining"]
-    /\ UNCHANGED <<csVars, old, replied, rv, mem, last, first, live, given,
+    /\ UNCHANGED <<csVars, chgVars, old, oldMem, replied, rv, mem, last, first, live, given,
                    recVars, ssVars, readVars, pkcv, dv, acked>>
 
 \* StorageServer s can join epoch n: it knows no higher epoch, and its data
@@ -488,7 +557,7 @@ Join(n, s) ==
     /\ joined' = [joined EXCEPT ![s] = n]
     /\ prom' = [prom EXCEPT ![s] = n]
     /\ mem' = [mem EXCEPT ![n] = IF phase[n] = "joining" THEN @ \cup {s} ELSE @]
-    /\ UNCHANGED <<csVars, phase, old, replied, rv, last, first, live, given,
+    /\ UNCHANGED <<csVars, chgVars, phase, old, oldMem, replied, rv, last, first, live, given,
                    recVars, kcv, readVars, pkcv, dv, acked>>
 
 \* WRITING_CSTATE. The Sequencer of epoch n writes the new log system and
@@ -504,11 +573,140 @@ WriteCState(n) ==
         /\ csCur' = n
         /\ csEnded' = csEnded \cup {o}
         /\ csEnd' = [csEnd EXCEPT ![o] = rv[n]]
+        /\ csMem' = [csMem EXCEPT ![n] = mem[n]]
         /\ last' = [last EXCEPT ![n] = rv[n]]
         /\ pkcv' = [pkcv EXCEPT ![n] = rv[n]]
     /\ phase' = [phase EXCEPT ![n] = "written"]
-    /\ UNCHANGED <<csCount, old, replied, rv, mem, first, live, given, recVars,
+    /\ UNCHANGED <<csCount, chgVars, old, oldMem, replied, rv, mem, first, live, given, recVars,
                    ssVars, readVars, dv, acked>>
+
+-----------------------------------------------------------------------------
+(* Changes of the members of a running epoch. This part is not in the      *)
+(* paper.                                                                  *)
+(*                                                                         *)
+(* The rule: while the coordinated state can have one of two sets of       *)
+(* members, every acknowledged LSN is on every member of both sets. A      *)
+(* recovery then has every acknowledged LSN with the answer of one member, *)
+(* for each of the two sets. mem[e] has the members of both sets.          *)
+(*                                                                         *)
+(* The Sequencer of an epoch makes one change at a time. A Sequencer whose *)
+(* write is refused, or has no answer, takes no further step of the change *)
+(* and keeps mem[e].                                                       *)
+
+\* The Sequencer of epoch e has no change in progress and can start the
+\* change c.
+CanChange(e, c) ==
+    /\ phase[e] = "accepting"
+    /\ adding[e] = {}
+    /\ target[e] = {}
+    /\ Cardinality(changes \cup {c}) <= MaxChanges
+
+\* With the planted bug "repeated_write": the sets of members that the Sequencer
+\* of epoch e has sent to the coordinated state. The variable does not change
+\* without this bug.
+SentWith(e, members) ==
+    IF ChangeDefect = "repeated_write"
+    THEN [sentMem EXCEPT ![e] = @ \cup {members}]
+    ELSE sentMem
+
+\* The follower s joins the running epoch e as a new member. s has a record of
+\* epoch e, so its records up to its version are the records of the members.
+\* s answers with its version. From then on, the Proxy sends the records above
+\* that version to s and waits for the answers of s.
+\*
+\* The model joins the step of s and the step of the Sequencer. An answer that
+\* arrives late has a lower version than s, which is safe.
+StartAdd(e, s) ==
+    /\ CanChange(e, <<e, "add", s>>)
+    /\ s \notin mem[e]
+    /\ ep[s] = e
+    /\ prom[s] = e
+    /\ ver[s] >= first[e]
+    /\ joined' = [joined EXCEPT ![s] = e]
+    /\ dv' = [dv EXCEPT ![e][s] = ver[s]]
+    /\ mem' = [mem EXCEPT ![e] = IF ChangeDefect = "late_add" THEN @ ELSE @ \cup {s}]
+    /\ adding' = [adding EXCEPT ![e] = {s}]
+    /\ changes' = changes \cup {<<e, "add", s>>}
+    /\ UNCHANGED <<csVars, phase, old, oldMem, replied, rv, last, first, live,
+                   given, recVars, ver, has, ep, prom, kcv, rolled, readVars,
+                   target, sentMem, pkcv, acked>>
+
+\* The added StorageServer has every acknowledged LSN of the epoch. The
+\* Sequencer sends the larger set of members to the coordinated state.
+SendAdd(e) ==
+    /\ adding[e] # {}
+    /\ target[e] = {}
+    /\ \A s \in adding[e] : dv[e][s] >= pkcv[e] \/ ChangeDefect = "missing_records"
+    /\ target' = [target EXCEPT ![e] = mem[e] \cup adding[e]]
+    /\ sentMem' = SentWith(e, mem[e] \cup adding[e])
+    /\ UNCHANGED <<csVars, seqVars, recVars, ssVars, readVars, adding, changes,
+                   pkcv, dv, acked>>
+
+\* The Sequencer abandons an addition before it sends the set of members, for
+\* example because the StorageServer has stopped.
+AbortAdd(e) ==
+    /\ adding[e] # {}
+    /\ target[e] = {} \/ ChangeDefect = "unknown_abort"
+    /\ mem' = [mem EXCEPT ![e] = @ \ adding[e]]
+    /\ adding' = [adding EXCEPT ![e] = {}]
+    /\ target' = [target EXCEPT ![e] = {}]
+    /\ UNCHANGED <<csVars, phase, old, oldMem, replied, rv, last, first, live,
+                   given, recVars, ssVars, readVars, changes, sentMem, pkcv, dv,
+                   acked>>
+
+\* The Sequencer sends the set of members without s to the coordinated state.
+\* The Proxy still waits for s. The epoch keeps at least one member.
+StartRemove(e, s) ==
+    /\ CanChange(e, <<e, "remove", s>>)
+    /\ s \in mem[e]
+    /\ mem[e] # {s}
+    /\ target' = [target EXCEPT ![e] = mem[e] \ {s}]
+    /\ sentMem' = SentWith(e, mem[e] \ {s})
+    /\ mem' = [mem EXCEPT ![e] = IF ChangeDefect = "early_remove" THEN @ \ {s} ELSE @]
+    /\ changes' = changes \cup {<<e, "remove", s>>}
+    /\ UNCHANGED <<csVars, phase, old, oldMem, replied, rv, last, first, live,
+                   given, recVars, ssVars, readVars, adding, pkcv, dv, acked>>
+
+\* The coordinated state takes the set of members of epoch e. The write is a
+\* compare-and-set on the recovery count: no Sequencer has locked the
+\* coordinated state since epoch e.
+\*
+\* The coordinated state can receive a write more than once, also after a later
+\* write. The number of the change in the code prevents that it takes an
+\* old write. With the planted bug "repeated_write", it takes one.
+WriteMembers(e) ==
+    /\ csCur = e
+    /\ csCount = e \/ ChangeDefect = "no_cas"
+    /\ \E members \in ({target[e]} \ {{}}) \cup sentMem[e] :
+        /\ csMem[e] # members
+        /\ csMem' = [csMem EXCEPT ![e] = members]
+    /\ UNCHANGED <<csCount, csCur, csEnded, csEnd, seqVars, recVars, ssVars,
+                   readVars, chgVars, pkcv, dv, acked>>
+
+\* The Sequencer learns that the coordinated state has the set of members. A
+\* removed member can stop now.
+EndChange(e) ==
+    /\ target[e] # {}
+    /\ csMem[e] = target[e]
+    /\ mem' = [mem EXCEPT ![e] = target[e]]
+    /\ adding' = [adding EXCEPT ![e] = {}]
+    /\ target' = [target EXCEPT ![e] = {}]
+    /\ UNCHANGED <<csVars, phase, old, oldMem, replied, rv, last, first, live,
+                   given, recVars, ssVars, readVars, changes, sentMem, pkcv, dv,
+                   acked>>
+
+\* StorageServer s reads from the coordinated state that it is not a member of
+\* its epoch, and is a follower again. This can also occur during the addition
+\* of s.
+StepDown(s) ==
+    /\ MaxChanges > 0
+    /\ csCur = ep[s]
+    /\ joined[s] = ep[s]
+    /\ prom[s] = ep[s]
+    /\ s \notin csMem[csCur]
+    /\ joined' = [joined EXCEPT ![s] = 0]
+    /\ UNCHANGED <<csVars, chgVars, seqVars, recVars, ver, has, ep, prom, kcv,
+                   rolled, readVars, pkcv, dv, acked>>
 
 Next ==
     \/ \E e \in Epochs : RecoveryTxn(e) \/ Assign(e) \/ Accept(e)
@@ -521,6 +719,9 @@ Next ==
     \/ \E e \in Epochs, v \in Versions : Ack(e, v)
     \/ \E n \in Epochs \ {1} : LockCState(n) \/ EndEpoch(n) \/ WriteCState(n)
     \/ \E n \in Epochs \ {1}, s \in Stores : LockMember(n, s) \/ Join(n, s)
+    \/ \E e \in Epochs, s \in Stores : StartAdd(e, s) \/ StartRemove(e, s)
+    \/ \E e \in Epochs : SendAdd(e) \/ AbortAdd(e) \/ WriteMembers(e) \/ EndChange(e)
+    \/ \E s \in Stores : StepDown(s)
 
 Spec == Init /\ [][Next]_vars
 

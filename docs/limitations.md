@@ -15,7 +15,13 @@ node.
 acknowledged record. If all of them stop before a recovery has ended the
 epoch, the recovery resets the database and every key is lost, also the data
 of a StorageServer that is not a member. The members are the StorageServers
-that could join the epoch at its start.
+that could join the epoch at its start, and the followers that the
+ClusterController has added since then.
+
+**Planned stop of one of two members.** A node that stops as planned leaves its
+epoch. If the epoch had 2 members, one member then has the only copy of the data. A
+failure of that member loses the data. See "Planned stop of a node" in
+[cluster.md](cluster.md#planned-stop-of-a-node).
 
 **Upgrade from a version with LogServers.** An earlier version of redwall
 stored the records on LogServers. This version does not recover such an epoch
@@ -74,6 +80,7 @@ timeout:
 | The Resolver stops | The Resolver is not started again. The commits of its epoch stop until the next recovery |
 | The Proxy stops between the assignment of an LSN and the push | No member receives the LSN. Every later record of the epoch waits in the members until a recovery |
 | A member is alive and does not answer a commit | The commit waits until the timeout of the client. The Proxy does not stop |
+| The node with the process of the epoch, or with the leader of the ClusterControllers, stops as planned | The commits wait for a recovery. Only the StorageServer of a node can leave an epoch without a recovery |
 | A member does not answer a request for a read version, and the connection to the member stays | The request waits until the timeout of the client. The Proxy has no time limit for this request |
 
 ### Memory of the Resolver

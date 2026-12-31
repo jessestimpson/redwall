@@ -27,6 +27,7 @@ storage_test_() ->
         fun(Servers) -> {timeout, 60, fun() -> joins(Servers) end} end,
         fun(Servers) -> {timeout, 60, fun() -> join_after_stopped_recovery(Servers) end} end,
         fun(Servers) -> {timeout, 60, fun() -> late_join(Servers) end} end,
+        fun(Servers) -> {timeout, 60, fun() -> tail_before_epoch(Servers) end} end,
         fun(Servers) -> {timeout, 60, fun() -> reset(Servers) end} end,
         fun(Servers) -> {timeout, 30, fun() -> committed_at_epoch_end(Servers) end} end,
         fun(Servers) -> {timeout, 60, fun() -> watches(Servers) end} end,
@@ -877,6 +878,26 @@ late_join(Servers) ->
     ?assertMatch(#{joined := undefined, member := false, epoch := 2}, redwall_storage:info(Late)),
     ?assertEqual({ok, 2}, redwall_storage:read(Late, x, 1003)),
     [exit(Pid, kill) || Pid <- [P1, P2, Member, Late]].
+
+%% A member receives the request of a follower before it has read from the
+%% coordinated state the epoch that it has joined. The request waits for the next
+%% record. An answer `{error, stopped}' would end the epoch for the follower.
+tail_before_epoch(Servers) ->
+    {ok, Member} = redwall_storage:start(#{coordinators => Servers, poll_ms => 100000}),
+    ok = join(Member, #{epoch => 1}),
+    {ok, 1} = redwall_storage_log:push(Member, 1, 0, 1, 0, recovery_transaction),
+    {ok, 1} = redwall_storage_log:lock(Member, 2),
+    ok = join(Member, #{epoch => 2, previous => 1, version => 1}),
+    Request = gen_server:send_request(Member, {tail, 2, 1, true}),
+    {ok, _, _} = redwall_cstate:lock(Servers, 0, self(), 1000),
+    ok = redwall_cstate:write(Servers, 1, self(), #{epoch => 1, members => [Member]}, undefined, 1000),
+    {ok, _, _} = redwall_cstate:lock(Servers, 1, self(), 1000),
+    ok = redwall_cstate:write(Servers, 2, self(), #{epoch => 2, members => [Member]}, 1, 1000),
+    ok = gen_server:cast(Member, read_cstate),
+    ok = await_true(fun() -> maps:get(epoch, redwall_storage:info(Member)) =:= 2 end, 500),
+    {ok, 2} = redwall_storage_log:push(Member, 2, 1, 2, 1, recovery_transaction),
+    ?assertMatch({ok, [{2, 1, recovery_transaction}], true, 1}, reply(Request)),
+    exit(Member, kill).
 
 await_true(Fun, 0) ->
     error({timeout, Fun});

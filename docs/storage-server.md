@@ -57,8 +57,8 @@ oldest records. It keeps each record above its Known Committed Version, each
 record that a copy in progress needs, and each record that a follower that is
 behind needs.
 
-**A new member.** The ClusterController starts a new epoch when a follower has
-caught up with the epoch. See "Widening" in
+**A new member.** The ClusterController adds a follower to the members of the
+running epoch when the follower has caught up with the epoch. See "Widening" in
 [redwall_cluster_controller](../src/redwall_cluster_controller.erl).
 
 ## Followers that are behind

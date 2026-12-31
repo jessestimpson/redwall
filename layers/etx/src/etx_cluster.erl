@@ -64,9 +64,9 @@
 %%   StorageServers keep their data in memory. With `false', such a
 %%   cluster has no epoch, and a function of {@link etx} waits.</li>
 %% <li>`widen_ms': the time in milliseconds from the time at which the
-%%   StorageServer of a new node has caught up until the start of an epoch
-%%   with a member on that node. The default of redwall is 1,000. With `infinity', the cluster
-%%   does not start an epoch for that purpose.</li>
+%%   StorageServer of a new node has caught up until the ClusterController adds the
+%%   StorageServer to the members of the epoch. The default of redwall is 1,000. With
+%%   `infinity', the ClusterController does not add it to a running epoch.</li>
 %% <li>`automatic_idempotency': each transaction has an idempotency id of
 %%   redwall, so a transaction whose commit has no answer is not applied
 %%   a second time. The default is `true'. With `false', a function of

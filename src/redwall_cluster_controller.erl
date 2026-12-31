@@ -90,28 +90,50 @@
 %%
 %% The copies of an epoch are the number of its members. Every member has
 %% every record, so an epoch keeps its data after the loss of all members
-%% except one. The members of an epoch do not change, so a StorageServer that
-%% registers after the recruitment is a follower. A follower is a
-%% StorageServer that waits for the next epoch.
+%% except one. A StorageServer that registers after the recruitment is a
+%% follower. A follower is a StorageServer that is not a member of the epoch.
 %%
-%% The leader widens an epoch: it recruits a new epoch when a follower has
-%% caught up. A follower that has caught up joins an epoch without a copy of
-%% the data, so the recovery is short.
+%% The leader widens an epoch: it adds each follower that has caught up to the
+%% members of the running epoch (`redwall_epoch:add_member/3'). An addition is not
+%% a recovery, and commits continue.
 %%
 %% <ol>
 %% <li>After the end of a recovery and after each registration, the leader
 %%   examines whether a follower has caught up. In this case, the leader
-%%   starts a timer of `widen_ms' (default 1000 ms). Several followers that
-%%   catch up in that time cause one recovery.</li>
+%%   starts a timer of `widen_ms' (default 1000 ms).</li>
 %% <li>At the end of the timer, the leader examines the followers again. If a
 %%   follower has caught up, the leader sends the event `widening' to its
-%%   `notify' function, abandons the epoch and recruits again.</li>
+%%   `notify' function, and adds the followers one after another.</li>
+%% <li>If an addition fails, the leader starts the timer again. The next
+%%   addition starts with another follower, if there are several.</li>
 %% </ol>
+%%
+%% A temporary process sends the request to the process of the epoch, so the leader
+%% answers its other messages in that time.
 %%
 %% With `widen_ms => infinity', the leader does not widen an epoch.
 %% FoundationDB recruits again when a better choice of workers exists
 %% (`betterMasterExists' in `fdbserver/ClusterController.actor.h'). This
 %% part is not in the paper.
+%%
+%% == Leave ==
+%%
+%% A StorageServer can leave its epoch before it stops (`leave/3'). The leader
+%% removes the StorageServer from the members of the running epoch
+%% (`redwall_epoch:remove_member/3') and ends its monitor of the StorageServer. The
+%% stop of the StorageServer then causes no recovery. {@link redwall_leave}
+%% sends the request at a planned stop of a node.
+%%
+%% <ul>
+%% <li>A removal starts before an addition. One change of the members runs at a
+%%   time.</li>
+%% <li>Without an epoch, the request waits for the end of the recovery.</li>
+%% <li>The leader does not add the StorageServer again. A recovery uses the
+%%   StorageServer as a candidate only if no other StorageServer is
+%%   registered.</li>
+%% <li>The result is `{error, last_member}' for the only member of the
+%%   epoch.</li>
+%% </ul>
 %%
 %% == Sessions ==
 %%
@@ -208,11 +230,12 @@
 %%   starts a recovery, also when the roles of the current epoch run.
 %%   FoundationDB has the same property.</li>
 %% <li>The leader does not start StorageServers.</li>
-%% <li>A widening is a recovery: commits wait until it ends. If a worker is
-%%   connected to the leader and not to the worker with the process of the
-%%   epoch, the recovery of a widening fails, and the cluster has no epoch
-%%   until a later attempt succeeds. The same holds for each other
-%%   recovery.</li>
+%% <li>If a worker is connected to the leader and not to the worker with the
+%%   process of the epoch, the recovery of an attempt fails, and the cluster has no
+%%   epoch until a later attempt succeeds.</li>
+%% <li>The stop of the node with the process of the epoch, or of the node with the
+%%   leader, starts a recovery, also after the StorageServer of the node has
+%%   left the epoch.</li>
 %% <li>A worker has one of three classes. FoundationDB has more classes,
 %%   a fitness of each class for each role, and the locality of a
 %%   process.</li>
@@ -224,9 +247,9 @@
 -include("redwall_eta.hrl").
 -eta_observe({state, [role, term, db_info, ended]}).
 
--export([start/1, start_link/1, stop/1, info/1, sessions/1, force_recovery/1]).
+-export([start/1, start_link/1, stop/1, info/1, sessions/1, force_recovery/1, leave/3]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
--export([recruit/4, session_job/4, cleanup_job/4]).
+-export([recruit/4, session_job/4, cleanup_job/4, change_job/3]).
 
 -export_type([options/0, event/0]).
 
@@ -236,7 +259,7 @@
     coordinators := redwall_cstate:servers(),
     min_workers => pos_integer(),
     %% The time in milliseconds from the registration of a follower that
-    %% allows more copies until the recruitment of a new epoch. The default
+    %% allows more copies until the leader adds it to the epoch. The default
     %% is 1000. With `infinity', the leader does not widen an epoch. See
     %% "Widening".
     widen_ms => non_neg_integer() | infinity,
@@ -265,7 +288,10 @@
     %% after the failure of a role. With the second, a leader stays the
     %% leader when the coordinated state has another term.
     monitor_roles => boolean(),
-    step_down => boolean()
+    step_down => boolean(),
+    %% `leave => false' plants a defect for the simulation: the leader answers a
+    %% StorageServer that leaves without the removal.
+    leave => boolean()
 }.
 
 -type event() ::
@@ -275,6 +301,8 @@
     | {recovered, map()}
     | {reset, Epoch :: pos_integer()}
     | {widening, Copies :: pos_integer(), Allowed :: pos_integer()}
+    | {members, add | remove, [pid()]}
+    | {change_failed, add | remove, pid(), term()}
     | {recovery_failed, term()}
     | {role_failed, redwall_worker:role(), pid()}
     | {superseded, Epoch :: pos_integer(), Count :: pos_integer()}
@@ -291,8 +319,10 @@
 %% (`redwall_recovery:result()') with the key `proxy'. `{reset, Epoch}'
 %% follows it when the recovery of the epoch has reset the database
 %% (`redwall_recovery', "Reset").
-%% `{widening, Copies, Allowed}' precedes the recruitment of an epoch with
-%% more copies. It has the copies of the epoch and the copies that the
+%% `{members, Kind, Members}' follows a change of the members of the epoch and has
+%% the members after the change. `{change_failed, Kind, Storage, Reason}' follows a
+%% change that failed.
+%% `{widening, Copies, Allowed}' precedes the additions of a widening. It has the copies of the epoch and the copies that the
 %% members and the followers allow.
 
 %% The first time until the next poll of a candidate after the coordinated
@@ -303,6 +333,10 @@
 %% The time after which the leader stops the process of a transaction for
 %% the sessions.
 -define(SESSION_JOB_MS, 5000).
+
+%% The time limit of a change of the members in milliseconds. The change can
+%% continue after it.
+-define(CHANGE_TIMEOUT_MS, 5000).
 
 %% The default of the option `widen_ms'.
 -define(WIDEN_MS, 1000).
@@ -362,6 +396,14 @@
     id :: redwall_session:id()
 }).
 
+%% The process of a change of the members.
+-record(change_job, {
+    pid :: pid(),
+    monitor :: reference(),
+    kind :: add | remove,
+    storage :: pid()
+}).
+
 %% The epoch of one attempt.
 -record(generation, {
     attempt :: pos_integer(),
@@ -403,6 +445,13 @@
     waiting = false :: boolean(),
     %% The timer of the widening of the epoch.
     widen_timer :: reference() | undefined,
+    %% The change of the members in progress, and the number of additions that
+    %% the leader has started.
+    change_job :: #change_job{} | undefined,
+    additions = 0 :: non_neg_integer(),
+    %% The StorageServers that leave, each with the caller that waits, or
+    %% `undefined' after the answer. See "Leave".
+    leaving = #{} :: #{pid() => gen_server:from() | undefined},
     generation :: #generation{} | undefined,
     db_info :: redwall_worker:db_info() | undefined,
     %% The open sessions, or `undefined' before the first transaction of
@@ -466,6 +515,19 @@ sessions(Controller) ->
 force_recovery(Controller) ->
     gen_server:cast(Controller, force_recovery).
 
+%% @doc Removes the StorageServer `Storage' from the members of the epoch, before a
+%% planned stop of the StorageServer. After the result `ok', the stop causes
+%% no recovery. The error `not_leader' means that the process is not the
+%% ClusterController. See "Leave".
+-spec leave(gen_server:server_ref(), pid(), timeout()) -> ok | {error, term()}.
+leave(Controller, Storage, Timeout) ->
+    try
+        gen_server:call(Controller, {leave, Storage}, Timeout)
+    catch
+        exit:{Reason, _Call} ->
+            {error, Reason}
+    end.
+
 %% @private
 init(Options) ->
     self() ! poll,
@@ -483,6 +545,12 @@ handle_call(info, _From, State = #state{role = Role, workers = Workers, db_info 
         db_info => Info
     },
     {reply, Reply, State};
+handle_call({leave, _Storage}, _From, State = #state{role = leader, options = #{leave := false}}) ->
+    {reply, ok, State};
+handle_call({leave, Storage}, From, State = #state{role = leader, leaving = Leaving}) ->
+    {noreply, next_change(State#state{leaving = Leaving#{Storage => From}})};
+handle_call({leave, _Storage}, _From, State) ->
+    {reply, {error, not_leader}, State};
 handle_call(sessions, _From, State) ->
     {reply, open_sessions(State), State}.
 
@@ -531,7 +599,7 @@ register_worker(Worker, Registration = #{node := Node, class := Class}, State) -
     ok = record_storage(Node, Storage, State),
     ok = gen_server:cast(Worker, {db_info, Info}),
     Managed = manage_sessions(State#state{workers = Workers#{Worker => Registered}}),
-    schedule_widening(maybe_recruit(Managed)).
+    schedule_widening(maybe_recruit(forget_stopped(Managed))).
 
 close_request(#{close := Id}) -> {close, Id};
 close_request(_Registration) -> undefined.
@@ -612,6 +680,11 @@ handle_info(
     State = #state{cleanup_job = Job = #cleanup_job{monitor = Monitor}}
 ) ->
     {noreply, cleanup_job_ended(Reason, Job, State#state{cleanup_job = undefined})};
+handle_info(
+    {'DOWN', Monitor, process, _Pid, Reason},
+    State = #state{change_job = Job = #change_job{monitor = Monitor}}
+) ->
+    {noreply, change_ended(Reason, Job, State#state{change_job = undefined})};
 handle_info({'DOWN', Monitor, process, _Pid, _Reason}, State = #state{monitor = Watched})
         when Monitor =:= Watched ->
     {noreply, elect(State#state{monitor = undefined, down = true})};
@@ -671,7 +744,7 @@ recovered_monitored(Result, Proxy, State = #state{term = Term, generation = Gene
     IsReset = maps:get(reset, Result, false),
     _ = IsReset andalso notify({reset, Epoch}, State),
     Broadcast = broadcast(State#state{generation = Recovered, db_info = Info}),
-    schedule_widening(manage_sessions(forget_sessions_if(IsReset, Broadcast))).
+    schedule_widening(next_change(manage_sessions(forget_sessions_if(IsReset, Broadcast)))).
 
 %% A worker has stopped, or the connection to its node has ended. The
 %% StorageServer of the worker stays in the coordinated state, so the
@@ -683,7 +756,7 @@ process_down(Monitor, Pid, Reason, State = #state{workers = Workers}) ->
                 {session_trace,
                     {reg_drop, self(), erlang:monotonic_time(millisecond), State#state.term, Pid}}
             ),
-            State#state{workers = maps:remove(Pid, Workers)};
+            forget_stopped(State#state{workers = maps:remove(Pid, Workers)});
         _ ->
             generation_process_down(Monitor, Pid, Reason, State)
     end.
@@ -764,7 +837,7 @@ leader_read({Term, Pid}, #{count := Count}, State = #state{term = LeaderTerm})
 leader_read(_Controller, _CState, State = #state{options = #{step_down := false}}) ->
     State;
 leader_read(Controller = {Term, _Pid}, _CState, State) ->
-    Watching = watch(Controller, abandon(State)),
+    Watching = watch(Controller, abandon(refuse_leaves(State))),
     ok = notify({candidate, Term}, Watching),
     Candidate = Watching#state{role = candidate, db_info = undefined},
     elect(forget_workers(forget_sessions_if(true, Candidate))).
@@ -892,7 +965,7 @@ maybe_recruit(State) ->
 
 start_attempt(State = #state{workers = Workers, attempt = Previous, options = Options}) ->
     Attempt = Previous + 1,
-    Plan = plan(Workers, Attempt),
+    Plan = plan(Workers, State#state.leaving, Attempt),
     ok = notify({recruiting, Attempt, Plan}, State),
     Recruiter = spawn_monitor(?MODULE, recruit, [self(), Attempt, Plan, Options]),
     Generation = #generation{attempt = Attempt, recruiter = Recruiter},
@@ -912,13 +985,15 @@ allowed_copies(State) ->
 possible_members(#state{
     generation = #generation{recovered = true, members = Members},
     db_info = #{epoch := Epoch},
-    workers = Workers
+    workers = Workers,
+    leaving = Leaving
 }) ->
     CaughtUp = [
         Storage
      || #worker{storage = Storage, caught_up = Caught} <- maps:values(Workers),
         is_pid(Storage),
-        Caught =:= Epoch
+        Caught =:= Epoch,
+        not is_map_key(Storage, Leaving)
     ],
     lists:usort(Members ++ CaughtUp);
 possible_members(#state{workers = Workers}) ->
@@ -948,31 +1023,167 @@ schedule_widening(State) ->
 %% The leader can have fewer followers or another epoch at the end of the
 %% timer, so it compares the copies again.
 widen(State) ->
-    case allows_more_copies(State) andalso enough_workers(State) of
+    case allows_more_copies(State) of
         true ->
             ok = notify({widening, epoch_copies(State), allowed_copies(State)}, State),
-            maybe_recruit(abandon(State#state{waiting = false}));
+            add_next(State);
         false ->
             State
     end.
+
+%% Adds a follower that has caught up, if no change is in progress. The end of a
+%% change starts the timer of the widening again.
+add_next(State = #state{change_job = undefined, additions = Additions}) ->
+    #state{generation = #generation{members = Members}} = State,
+    case allows_more_copies(State) of
+        true ->
+            Followers = possible_members(State) -- Members,
+            Storage = lists:nth(Additions rem length(Followers) + 1, Followers),
+            start_change(add, Storage, State#state{additions = Additions + 1});
+        false ->
+            State
+    end;
+add_next(State) ->
+    State.
+
+%% Starts the removal of a StorageServer that leaves, if the leader has an epoch and
+%% no change is in progress.
+next_change(
+    State = #state{
+        change_job = undefined,
+        generation = #generation{recovered = true, members = Members},
+        leaving = Leaving
+    }
+) ->
+    case lists:sort([Storage || Storage := From <- Leaving, From =/= undefined]) of
+        [] ->
+            State;
+        [Storage | _] ->
+            case lists:member(Storage, Members) of
+                true -> start_change(remove, Storage, State);
+                false -> next_change(answer_leave(Storage, ok, State))
+            end
+    end;
+next_change(State) ->
+    State.
+
+answer_leave(Storage, Reply, State = #state{leaving = Leaving}) ->
+    case Leaving of
+        #{Storage := From} when From =/= undefined ->
+            ok = gen_server:reply(From, Reply),
+            State#state{leaving = Leaving#{Storage := undefined}};
+        _ ->
+            State
+    end.
+
+%% A candidate has no StorageServer that leaves.
+refuse_leaves(State = #state{leaving = Leaving}) ->
+    Refused = lists:foldl(
+        fun(Storage, Acc) -> answer_leave(Storage, {error, not_leader}, Acc) end,
+        State,
+        maps:keys(Leaving)
+    ),
+    Refused#state{leaving = #{}}.
+
+%% Forgets the StorageServers that have left and that no worker has.
+forget_stopped(State = #state{leaving = Leaving, workers = Workers}) ->
+    Registered = storages_of_workers(Workers),
+    Kept = maps:filter(
+        fun(Storage, From) -> From =/= undefined orelse lists:member(Storage, Registered) end,
+        Leaving
+    ),
+    State#state{leaving = Kept}.
+
+start_change(Kind, Storage, State = #state{generation = #generation{proxy = Proxy}}) ->
+    {Pid, Monitor} = spawn_monitor(?MODULE, change_job, [Kind, Proxy, Storage]),
+    Job = #change_job{pid = Pid, monitor = Monitor, kind = Kind, storage = Storage},
+    State#state{change_job = Job}.
+
+%% @private
+%% The process of one change of the members. The reason of its exit has the result.
+-spec change_job(add | remove, pid(), pid()) -> no_return().
+change_job(Kind, Proxy, Storage) ->
+    Result =
+        try
+            case Kind of
+                add -> redwall_epoch:add_member(Proxy, Storage, ?CHANGE_TIMEOUT_MS);
+                remove -> redwall_epoch:remove_member(Proxy, Storage, ?CHANGE_TIMEOUT_MS)
+            end
+        catch
+            exit:{Reason, _Call} -> {error, Reason}
+        end,
+    exit({change, Result}).
+
+%% The leader ends its monitor of a removed member before it answers the
+%% StorageServer, so the stop of the StorageServer is not the failure of a role.
+change_ended({change, {ok, Members}}, #change_job{kind = Kind, storage = Storage}, State) ->
+    Changed = set_members(Members, State),
+    ok = notify({members, Kind, Members}, Changed),
+    Next = next_change(answer_leave_if(Kind =:= remove, Storage, ok, Changed)),
+    schedule_widening(add_next(Next));
+change_ended(Failed, #change_job{kind = Kind, storage = Storage}, State) ->
+    Error =
+        case Failed of
+            {change, {error, Reason}} -> {error, Reason};
+            Reason -> {error, Reason}
+        end,
+    ok = notify({change_failed, Kind, Storage, element(2, Error)}, State),
+    Next = next_change(answer_leave_if(Kind =:= remove, Storage, Error, State)),
+    schedule_widening(Next).
+
+answer_leave_if(true, Storage, Reply, State) ->
+    answer_leave(Storage, Reply, State);
+answer_leave_if(false, _Storage, _Reply, State) ->
+    State.
+
+%% Monitors the added members, and ends the monitors of the removed members.
+set_members(Members, State = #state{generation = Generation = #generation{members = Known, roles = Roles}}) ->
+    Removed = Known -- Members,
+    Kept = maps:filter(
+        fun
+            (Monitor, {member, Pid}) ->
+                not (lists:member(Pid, Removed) andalso erlang:demonitor(Monitor, [flush]));
+            (_Monitor, _Role) ->
+                true
+        end,
+        Roles
+    ),
+    Changed = lists:foldl(
+        fun(Member, Acc) -> monitor_role(member, Member, Acc) end,
+        Generation#generation{members = Members, roles = Kept},
+        Members -- Known
+    ),
+    State#state{generation = Changed}.
+
+stop_change_job(State = #state{change_job = #change_job{pid = Pid, monitor = Monitor}}) ->
+    true = erlang:demonitor(Monitor, [flush]),
+    true = exit(Pid, kill),
+    State#state{change_job = undefined};
+stop_change_job(State) ->
+    State.
 
 enough_workers(#state{workers = Workers, options = Options}) ->
     length(storages_of_workers(Workers)) >= maps:get(min_workers, Options, 1).
 
 %% The candidates for the members, and the worker of the process of the
 %% epoch. The attempt selects the first worker of a class.
-plan(Workers, Attempt) ->
+plan(Workers, Leaving, Attempt) ->
     Sorted = lists:sort([
         {Node, Class, Worker}
      || {Worker, #worker{node = Node, class = Class}} <- maps:to_list(Workers)
     ]),
     [ForProxy | _] = order_by_rank(Sorted, #{stateless => 0, unset => 1, storage => 2}, Attempt),
-    Candidates = [
+    Registered = [
         Storage
      || {_Node, _Class, Worker} <- Sorted,
         #worker{storage = Storage} <- [maps:get(Worker, Workers)],
         is_pid(Storage)
     ],
+    Candidates =
+        case [Storage || Storage <- Registered, not is_map_key(Storage, Leaving)] of
+            [] -> Registered;
+            Staying -> Staying
+        end,
     #{candidates => Candidates, proxy => ForProxy}.
 
 %% The workers of the rank 0, then of the rank 1, then of the rank 2.
@@ -1030,7 +1241,8 @@ await_recovery(Proxy, Controller, Attempt, Options) ->
 %% recruiter.
 abandon(State = #state{generation = undefined}) ->
     State;
-abandon(State = #state{generation = Generation, db_info = Info}) ->
+abandon(State0 = #state{generation = Generation}) ->
+    State = #state{db_info = Info} = stop_change_job(State0),
     #generation{recruiter = Recruiter, proxy = Proxy, roles = Roles, recovered = Recovered} =
         Generation,
     true = demonitor_recruiter(Recruiter),

@@ -16,8 +16,8 @@ database, because no member of the last epoch runs.
 **Loss of every member of an epoch.** The same reset happens when every member
 of one epoch is lost while other nodes run. An epoch has a member on each node
 that ran at its start. An epoch that started with
-one node has one member, until the ClusterController has started an epoch with
-more members (`widen_ms`). `etx:status/0` reports when a node can stop without
+one node has one member, until the ClusterController has added more members to the
+epoch (`widen_ms`). `etx:status/0` reports when a node can stop without
 this loss.
 
 **Restart of the nodes.** The nodes of a cluster can be restarted one after

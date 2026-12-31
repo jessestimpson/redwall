@@ -491,6 +491,36 @@
 %% `atomic_later_in_batch' counts the acknowledged clients with an index above
 %% 0.
 %%
+%% == Runs with changes of the members ==
+%%
+%% With the config `member_changes => true', the members of running epochs change:
+%%
+%% <ul>
+%% <li>In a run without ClusterControllers, 3 operations in 20 are
+%%   `{change_member, R}'. A client selects the process of the highest epoch that
+%%   runs and one StorageServer. It asks for the removal of the StorageServer if the
+%%   StorageServer is a member, and for the addition otherwise. With faults, 1 of
+%%   these operations in 4 adds a follower that is cut off from the members and
+%%   lacks a record. The process of the epoch then abandons the addition.</li>
+%% <li>In a run with ClusterControllers, 1 operation in 20 is `{planned_stop, R}'. The
+%%   StorageServer of a worker node leaves its epoch with `redwall_leave:leave/1',
+%%   as at the stop of the application. After the result, the next operation kills
+%%   the node, if `may_kill/3' allows it. The ClusterControllers add StorageServers in every run.</li>
+%% </ul>
+%%
+%% A removal reduces the number of the copies, and its write can arrive at the
+%% coordinated state after the end of the epoch process. `may_kill/3' therefore does
+%% not count a StorageServer whose removal has started and has no definite
+%% result.
+%%
+%% The invariant `planned_stop' of a run with ClusterControllers and without faults:
+%% no ClusterController finds the failure of a StorageServer that has left.
+%%
+%% The statistics `members_added', `members_removed' and `{member_change_failed,
+%% Reason}' count the results of the clients. `leaves' and
+%% `leaves_failed' count the results of the planned stops, and `kills_planned' counts
+%% the killed nodes.
+%%
 %% == Workload ==
 %%
 %% <ul>
@@ -913,6 +943,17 @@
 %%   index 0.</li>
 %% <li>`no_widening' - a ClusterController does not widen an epoch. See
 %%   "Runs with three worker nodes".</li>
+%% <li>`early_remove' - the process of an epoch stops waiting for a member before
+%%   the coordinated state has the removal. See `RecoveryChangeEarlyRemove', and
+%%   "Runs with changes of the members".</li>
+%% <li>`late_add' - the process of an epoch waits for an added StorageServer only
+%%   after the coordinated state has the addition. See
+%%   `RecoveryChangeLateAdd'.</li>
+%% <li>`missing_records' - the process of an epoch writes the addition of a
+%%   StorageServer that lacks an acknowledged record. See
+%%   `RecoveryChangeMissingRecords'.</li>
+%% <li>`leave_not_removed' - a ClusterController answers a StorageServer that leaves
+%%   without the removal from the epoch.</li>
 %% </ul>
 %%
 %% == Limitations ==
@@ -1048,6 +1089,7 @@ sentences(Config) ->
         flag(Config, controller, false, <<"ClusterControllers recruit the roles of each epoch.">>),
         flag(Config, version_batcher, false, <<"The clients of a node share requests for read versions.">>),
         flag(Config, watches, false, <<"Clients set watches on keys.">>),
+        flag(Config, member_changes, false, <<"StorageServers join and leave running epochs.">>),
         flag(Config, atomics, false, <<"Clients perform atomic operations and set versionstamped keys and values.">>),
         case maps:get(cstate, Config, local) of
             peace -> <<"The coordinated state is a peace cluster of 3 servers.">>;
@@ -1099,6 +1141,10 @@ describe_op({change_coordinators, R}) when R rem 2 =:= 0 ->
     <<"Change the coordinators: a new coordinator in the place of one member">>;
 describe_op({change_coordinators, _R}) ->
     <<"Replace a coordinator: its node stops, and it starts again without its data">>;
+describe_op({change_member, _R}) ->
+    <<"Add a StorageServer to the running epoch, or remove one">>;
+describe_op({planned_stop, _R}) ->
+    <<"The StorageServer of a node leaves its epoch, and the node stops">>;
 describe_op({atomic, _R}) ->
     <<"New client performs atomic operations and sets a versionstamped key and value">>;
 describe_op(atomic_audit) ->
@@ -1267,6 +1313,7 @@ init(Seed, Config) ->
         sessions => Sessions,
         owned => Owned,
         atomics => Atomics,
+        member_changes => maps:get(member_changes, Config, false),
         closes => maps:get(closes, Config, false),
         cleaning => Owned,
         seed => Seed,
@@ -1436,7 +1483,7 @@ generate(State = #{owned := true, tab := Tab, cleaning := true}, Rand0) ->
         [_ | _] when Roll < 0.9 -> {{kill_cleaner, R}, Rand};
         _ -> generate(State#{cleaning := false}, Rand)
     end;
-generate(#{faults := Faults, cstate := CState, watches := Watches, coordinator_changes := Changes, second_cluster := Second, sessions := Sessions, owned := Owned, closes := Closes, atomics := Atomics, version_batcher := Batcher}, Rand0) ->
+generate(#{faults := Faults, cstate := CState, watches := Watches, coordinator_changes := Changes, second_cluster := Second, sessions := Sessions, owned := Owned, closes := Closes, atomics := Atomics, version_batcher := Batcher, member_changes := MemberChanges, controller := Controller}, Rand0) ->
     {Roll, Rand1} = rand:uniform_s(Rand0),
     {R, Rand2} = rand:uniform_s(1000, Rand1),
     Op =
@@ -1486,6 +1533,9 @@ generate(#{faults := Faults, cstate := CState, watches := Watches, coordinator_c
             Faults =:= disconnects, Roll < 0.16 -> disconnect;
             Faults =:= disconnects, Roll < 0.90 -> {write, R};
             Faults =:= disconnects -> {transaction, R};
+            %% See "Runs with changes of the members".
+            MemberChanges, not Controller, Roll >= 0.60, Roll < 0.75 -> {change_member, R};
+            MemberChanges, Controller, Roll >= 0.60, Roll < 0.65 -> {planned_stop, R};
             %% In a run with a read version batcher, 1 operation in 50 is a
             %% recovery without faults, and 4 in 50 with faults. With faults,
             %% 1 operation in 50 kills a batcher.
@@ -1533,7 +1583,7 @@ generate(#{faults := Faults, cstate := CState, watches := Watches, coordinator_c
 execute(Op, S0 = #{n := N0}) ->
     N = N0 + 1,
     ok = update_environment(S0),
-    S = execute(Op, N, S0#{n := N}),
+    S = execute(Op, N, stop_left_nodes(S0#{n := N})),
     case S of
         #{last_op := N, controller := true} -> repair(N, S);
         _ -> S
@@ -1907,6 +1957,35 @@ execute({kill_member, R}, N, S = #{tab := Tab, cstate := CState, controller := C
         {_Slot, Node} when Controller -> kill_worker(Node, member, S);
         {Slot, _Node} -> kill_storage(Slot, R div 16 rem 2 =:= 1, kills_member, N, S)
     end;
+%% With faults, 1 operation in 4 adds a follower that lacks a record. The operation
+%% cuts the follower off from the members. The client commits a transaction, asks for
+%% the addition, and then removes the cuts.
+execute({change_member, R}, N, S = #{tab := Tab, faults := true, cstate := CState}) when R rem 4 =:= 0 ->
+    Proxies = lists:keysort(2, [{Proxy, Epoch} || [Proxy, Epoch] <- ets:match(Tab, {{proxy, '_'}, '$1', '$2'}), is_process_alive(Proxy)]),
+    Members = running_members(CState),
+    case {Proxies, pick(R div 4, [Pid || Pid <- storages(Tab), is_process_alive(Pid), not lists:member(Pid, Members)])} of
+        {[_ | _], Storage} when is_pid(Storage) ->
+            Node = eta_net:node(Storage),
+            Cuts = [{Node, eta_net:node(Member)} || Member <- Members],
+            lists:foreach(fun({A, B}) -> ok = eta_net:partition(A, B) end, Cuts),
+            spawn_op(clients, fun() -> redwall_dst_client:add_behind(Tab, N, lists:last(Proxies), Storage, Cuts, R) end, S);
+        _ ->
+            S
+    end;
+execute({change_member, R}, N, S = #{tab := Tab}) ->
+    spawn_op(clients, fun() -> redwall_dst_client:change_member(Tab, N, R) end, S);
+execute({planned_stop, R}, N, S = #{tab := Tab}) ->
+    Places = lists:sort([
+        {Node, Pid}
+     || [Pid, Node] <- ets:match(Tab, {{storage, '_'}, '$1', '_', '$2'}), is_process_alive(Pid), not ets:member(Tab, {leaving, Pid})
+    ]),
+    case pick(R, Places) of
+        none ->
+            S;
+        {Node, Pid} ->
+            true = ets:insert(Tab, {{leaving, Pid}, true}),
+            spawn_op(Node, fun() -> redwall_dst_client:leave(Tab, N, Node, Pid) end, S)
+    end;
 execute({kill_sequencer, R}, _N, S = #{tab := Tab}) ->
     case pick(R, [N || [N, Pid] <- ets:match(Tab, {{sequencer, '$1'}, '$2'}), is_process_alive(Pid)]) of
         none -> S;
@@ -1995,7 +2074,7 @@ check(State = #{tab := Tab}) ->
         Violation -> true = ets:insert(Tab, {violation, Violation}), ok
     end.
 
-check_invariants(#{tab := Tab, cstate := CState}) ->
+check_invariants(State = #{tab := Tab, cstate := CState}) ->
     %% Trace validation. See `redwall_dst_trace'.
     _ = [redwall_dst_trace:record(Table, Tab, CState) || {trace, Table} <- ets:lookup(Tab, trace)],
     _ = ets:member(Tab, session_trace) andalso redwall_dst_session_trace:record(Tab, CState),
@@ -2018,6 +2097,7 @@ check_invariants(#{tab := Tab, cstate := CState}) ->
         fun() -> one_leader(Tab) end,
         fun() -> sessions(Tab) end,
         fun() -> atomics(Tab) end,
+        fun() -> planned_stop(State) end,
         fun() -> select_agrees(Tab) end,
         fun() -> range_options_agree(Tab) end,
         fun() -> own_writes(Tab) end,
@@ -2512,9 +2592,11 @@ controller_final(#{tab := Tab, cstate := CState}) ->
             violation(leader, #{term => Term, leaders => [T || {T, _, _} <- Leaders]})
     end.
 
-%% Every StorageServer that runs is a member of the current epoch.
+%% Every StorageServer that runs is a member of the current epoch. The harness does
+%% not stop a StorageServer that left after the last operation. A ClusterController
+%% does not add such a StorageServer.
 member_copies(Tab, CState) ->
-    Running = [Storage || Storage <- storages(Tab), is_process_alive(Storage)],
+    Running = [Storage || Storage <- storages(Tab), is_process_alive(Storage), not ets:member(Tab, {leaving, Storage})],
     case Running -- running_members(CState) of
         [] -> ok;
         Followers -> violation(member_copies, #{followers => Followers, running => length(Running)})
@@ -2836,6 +2918,11 @@ record_stats(Tab) ->
     bump(runs_with_two_leaders, length(ets:lookup(Tab, two_leaders))),
     bump(leaders, length(ets:match(Tab, {{leader, '_'}, '_'}))),
     bump(role_failures, length(ets:match(Tab, {{role_failed, '_'}, '_'}))),
+    _ = [
+        bump(Stat, length(ets:match(Tab, {{member_change, '_'}, Stat})))
+     || Stat <- [members_added, members_removed, leaves, leaves_failed]
+    ],
+    _ = [bump({member_change_failed, short(Reason)}) || [Reason] <- ets:match(Tab, {{member_change, '_'}, {member_change_failed, '$1'}})],
     bump(widenings, length(ets:match(Tab, {{widening, '_'}, '_'}))),
     bump(superseded, length(ets:match(Tab, {{superseded, '_'}, '_'}))),
     bump(acks, length(ets:match(Tab, {{ack, '_'}, '_', '_'}))),
@@ -3604,8 +3691,18 @@ may_kill(Tab, CState, Pid) ->
     end,
     Others = [Other || [Other] <- ets:match(Tab, {{storage_started, '_'}, '$1'}), Other =/= Pid, is_process_alive(Other)],
     Mine = Joined(Pid),
-    (not lists:member(Pid, Members) orelse lists:any(fun(Other) -> lists:member(Other, Members) end, Others)) andalso
+    (not lists:member(Pid, Members) orelse lists:any(fun(Other) -> lists:member(Other, Members) end, Others -- removing(Tab))) andalso
         (Mine =< Epoch orelse lists:any(fun(Other) -> Joined(Other) =:= Mine end, Others)).
+
+%% No ClusterController finds the failure of a StorageServer that has left. See "Runs
+%% with changes of the members".
+planned_stop(#{tab := Tab, member_changes := true, controller := true, faults := false}) ->
+    case [Pid || [Pid] <- ets:match(Tab, {{role_failed_pid, '$1'}, '_'}), ets:member(Tab, {has_left, Pid})] of
+        [] -> ok;
+        Failed -> violation(planned_stop, #{failed => Failed})
+    end;
+planned_stop(_State) ->
+    ok.
 
 %% Counts the epochs with 2 killed members, after the kill of `Pid'.
 count_killed_members(Tab, CState, Pid) ->
@@ -3701,6 +3798,28 @@ kill_worker(Node, Role, S = #{tab := Tab, cstate := CState}) ->
                     S1
             end
     end.
+
+%% Kills the nodes whose StorageServer has left its epoch. A new epoch can have the
+%% StorageServer as a member again. `kill_worker/3' then decides.
+stop_left_nodes(S = #{tab := Tab}) ->
+    lists:foldl(
+        fun([Node], Acc) ->
+            true = ets:delete(Tab, {left, Node}),
+            case ets:member(Tab, {worker_down, Node}) of
+                true -> Acc;
+                false -> kill_worker(Node, planned, Acc)
+            end
+        end,
+        S,
+        lists:sort(ets:match(Tab, {{left, '$1'}, '_'}))
+    ).
+
+short(Reason) when is_tuple(Reason) -> element(1, Reason);
+short(Reason) -> Reason.
+
+%% The StorageServers whose removal has started and has no definite result.
+removing(Tab) ->
+    [Pid || [Pid] <- ets:match(Tab, {{removing, '_'}, '$1'})].
 
 %% Kills every process on a simulated node, between steps.
 kill(Node, Stat, S) ->
