@@ -52,7 +52,7 @@ FoundationDB 7.3, from `fdbserver/ClusterRecovery.actor.cpp`,
 |---|---|
 | Versions for each second | 1,000,000 |
 | A commit version | The last commit version plus the versions of the time since then; at least 1 more, at most 5,000,000 more |
-| The first commit version of an epoch | The Recovery Version plus 100,000,000; 1 if the Recovery Version is 0 |
+| The first commit version of an epoch | The Recovery Version plus 100,000,000. If the Recovery Version is 0: 1 in a new database, and G × 2^50 + 1 after G resets. The rule for a reset is not a rule of FoundationDB |
 | The read version | The highest LSN that every member of the epoch has stored; at the start of an epoch, the LSN of the recovery transaction |
 | The MVCC window of the Resolver | 5,000,000 versions |
 
@@ -92,8 +92,9 @@ The steps of a reset are:
 2. If every member is lost, the recovery removes
    every log system from the coordinated state and raises its
    generation.
-3. The recovery continues as the first recovery of a database, and the
-   versions start again.
+3. The recovery continues as the first recovery of a database. The first
+   version of the epoch is above every version of the time before the reset. See
+   "Versions after a reset".
 4. A StorageServer that joins the epoch, or that reads the higher generation,
    removes its data.
 
@@ -115,9 +116,29 @@ the cluster has no epoch.
   records. A recovery from that data is not built. See
   [ROADMAP.md](../ROADMAP.md).
 - FoundationDB has no reset, because its LogServers write to disk.
-- The Resolver rejects a transaction with a read version at or above its
-  commit version, so a transaction of the time before a reset does not
-  commit after it.
+
+### Versions after a reset
+
+The generation G of the coordinated state is the number of resets. The versions
+of the generation G are above G × 2^50 and at or below (G + 1) × 2^50. The
+recovery does not know the last version before the reset, because no member of
+the last epoch runs. A fixed distance does not need that version.
+
+The distance has these effects:
+
+- A StorageServer that has not read the reset from the coordinated state still has
+  the data of the earlier generation. Its version is below every read version of
+  the new epoch, so it does not answer a read of the new epoch from that data.
+- A StorageServer that has removed its data has G × 2^50 as its oldest version. A
+  read of a transaction that started before the reset is below that version, and
+  ends with the error `transaction_too_old`.
+- The read version of a transaction that started before the reset is below the MVCC
+  window of the Resolver. A transaction with reads therefore does not commit after
+  the reset. A transaction without reads can commit.
+
+One generation has the versions of more than 35 years at 1,000,000 versions per
+second. A StorageServer publishes its version as a signed integer of 64 bits, so
+a database can have 8,191 resets.
 
 ## Epochs of an earlier version
 

@@ -288,7 +288,7 @@ Each module also has its design in its module documentation.
 
 | Level | What it checks | Command |
 |---|---|---|
-| Unit tests | Each module, and clusters on one node, on two Erlang nodes and on four Erlang nodes. 169 tests | `make test` |
+| Unit tests | Each module, and clusters on one node, on two Erlang nodes and on four Erlang nodes. 170 tests | `make test` |
 | Mutations | The 11 unit tests with random inputs that VERIFIED.md names can fail. Each of 16 changes of the source makes one of these tests fail | `make mutations` |
 | Unit tests of `redwall_peace`, `redwall_ra` and `redwall_postgres` | The coordinated state in a peace cluster, on one node, on two Erlang nodes and on three Erlang nodes. The coordinated state in a ra cluster, on one node and on three Erlang nodes. The coordinated state in PostgreSQL, on one node and on three Erlang nodes, and with a failover of PostgreSQL. | `make coordinators` |
 | Unit tests of `redwall_erlfdb` | The coordinated state in FoundationDB, on one node and on three Erlang nodes. | `make coordinators-erlfdb` |

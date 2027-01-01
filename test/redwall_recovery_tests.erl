@@ -198,10 +198,17 @@ versions_test() ->
     Options = #{versions_per_second => 0},
     %% The first version of an epoch is 1, or the Recovery Version plus the
     %% versions in flight, or plus `epoch_gap'.
-    ?assertEqual(1, redwall_sequencer:first_version(0, Options)),
-    ?assertEqual(1007, redwall_sequencer:first_version(7, Options)),
-    ?assertEqual(100000007, redwall_sequencer:first_version(7, #{})),
-    ?assertEqual(8, redwall_sequencer:first_version(7, #{epoch_gap => 1})),
+    ?assertEqual(1, redwall_sequencer:first_version(0, 0, Options)),
+    ?assertEqual(1007, redwall_sequencer:first_version(7, 0, Options)),
+    ?assertEqual(100000007, redwall_sequencer:first_version(7, 0, #{})),
+    ?assertEqual(8, redwall_sequencer:first_version(7, 0, #{epoch_gap => 1})),
+    %% The first version after a reset is above every version of the generation
+    %% before. A later epoch continues from the Recovery Version.
+    Start = redwall_sequencer:generation_start(1),
+    ?assertEqual(1 bsl 50, Start),
+    ?assertEqual(Start + 1, redwall_sequencer:first_version(0, 1, Options)),
+    ?assertEqual(Start + 1007, redwall_sequencer:first_version(Start + 7, 1, Options)),
+    ?assertEqual([0, 0, 1, 1, 2], [redwall_sequencer:generation(V) || V <- [1, Start, Start + 1, 2 * Start, 2 * Start + 1]]),
     %% Without a clock, each version is the previous one plus 1.
     ?assertEqual({ok, 11}, redwall_sequencer:next_version(10, 0, 5000000, 10, Options)),
     %% No version is 1,000 or more above the read version.

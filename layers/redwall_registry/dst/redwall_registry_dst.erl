@@ -53,6 +53,11 @@
 %% also with `restart_at_end => false', unless a member of the current epoch
 %% runs on another node. See `can_lose_victim/1'.
 %%
+%% A kill during the run does not have this condition. redwall resets the
+%% database if the victim had the only member and starts again. The sessions
+%% and the names of the time before the reset have then ended. The invariants
+%% hold also in such a run. The statistic `resets' counts these runs.
+%%
 %% The config key `mode' selects a planted defect of
 %% `redwall_registry_dst_client:register/5'. The config key `stops' turns the
 %% operation `stop' off.
@@ -242,12 +247,7 @@ can_lose_victim(#{victim := Victim}) ->
 %% The latest epoch of the coordinated state that a coordinator has applied.
 %% The epoch is 0 before the first epoch.
 current_epoch() ->
-    States = [
-        peace_core:machine_state(Core)
-     || Node <- ?NODES,
-        #{core := Core} <- [observed(Node, redwall_registry_dst_coordinator)]
-    ],
-    ByEpoch = lists:sort([{Epoch, Members} || #{current := #{epoch := Epoch, members := Members}} <- States]),
+    ByEpoch = lists:sort([{Epoch, Members} || #{current := #{epoch := Epoch, members := Members}} <- coordinated_states()]),
     case ByEpoch of
         [] ->
             #{epoch => 0, members => []};
@@ -255,6 +255,18 @@ current_epoch() ->
             {Epoch, Members} = lists:last(ByEpoch),
             #{epoch => Epoch, members => Members}
     end.
+
+%% The coordinated state of each coordinator that runs.
+coordinated_states() ->
+    [
+        peace_core:machine_state(Core)
+     || Node <- ?NODES,
+        #{core := Core} <- [observed(Node, redwall_registry_dst_coordinator)]
+    ].
+
+%% Whether redwall has reset the database in the run.
+was_reset() ->
+    lists:any(fun(#{generation := Generation}) -> Generation > 0; (_NoCluster) -> false end, coordinated_states()).
 
 %% The last epoch that the StorageServer of the node has joined, or 0.
 joined_epoch(Node) ->
@@ -474,6 +486,7 @@ terminate(#{tab := Tab, ops := Ops}) ->
     ok = count_results(ets:match(Tab, {{registered, '_'}, '$1'})),
     ok = bump(crashes, ets:lookup(Tab, crashes)),
     ok = bump(runs),
+    ok = bump(resets, [{resets, 1} || was_reset()]),
     ok = eta_net:kill_node(n1),
     ok = eta_net:kill_node(n2),
     ok = eta_net:kill_node(n3),

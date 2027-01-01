@@ -39,9 +39,10 @@
 %%
 %% <ul>
 %% <li>The first commit version of an epoch is the Recovery Version plus
-%%   `max_versions_in_flight' (default: the versions of 100 seconds). It is
-%%   1 if the Recovery Version is 0. Its previous LSN is the Recovery
-%%   Version. The recovery transaction has this version.</li>
+%%   `max_versions_in_flight' (default: the versions of 100 seconds). If the
+%%   Recovery Version is 0, it is the first version of the generation: see
+%%   "Generations". Its previous LSN is the Recovery Version. The recovery
+%%   transaction has this version.</li>
 %% <li>Each later commit version adds the versions of the time since the
 %%   last commit version, at `versions_per_second' (default 1,000,000). The
 %%   Sequencer adds at least 1, and at most the versions of 5 seconds.</li>
@@ -49,6 +50,23 @@
 %%   reported as committed. It starts at the first commit version of the
 %%   epoch.</li>
 %% </ul>
+%%
+%% == Generations ==
+%%
+%% A reset of the database ({@link redwall_recovery}, "Reset") starts a new
+%% generation. Every version of a generation is above every version of the
+%% generations before it. The versions of the generation `G' are the versions
+%% above `G * 2^50' and at or below `(G + 1) * 2^50'. The first version of a
+%% database is therefore 1.
+%%
+%% A StorageServer that has not read the reset from the coordinated state still
+%% has the data of the earlier generation. Its version is below every read version
+%% of the new generation, so it does not answer a read from the earlier data.
+%%
+%% The recovery does not know the last version of the earlier generation, because
+%% no member of its last epoch runs. The distance of 2^50 versions is more than 35
+%% years at 1,000,000 versions per second. The StorageServer publishes its version
+%% as a signed integer of 64 bits, so a database can have 8,191 resets.
 %%
 %% == Versions in flight ==
 %%
@@ -113,9 +131,13 @@
 %% </ul>
 -module(redwall_sequencer).
 
--export([defaults/1, first_version/2, next_version/5]).
+-export([defaults/1, first_version/3, next_version/5]).
+-export([generation_start/1, generation/1]).
 
 -type version() :: redwall_cstate:version().
+
+%% See "Generations" in the module documentation.
+-define(GENERATION_BITS, 50).
 
 %% @doc The version options with their defaults: `versions_per_second',
 %% `max_versions_in_flight', `max_read_life' and `mvcc_window'.
@@ -140,15 +162,26 @@ default_mvcc_window(0) ->
 default_mvcc_window(PerSecond) ->
     5 * PerSecond.
 
-%% @doc The first commit version of an epoch with the Recovery Version
-%% `RecoveryVersion'. This is the rule of `readTransactionSystemState' in
-%% the source.
--spec first_version(version(), map()) -> version().
-first_version(0, _Options) ->
-    1;
-first_version(RecoveryVersion, Options) ->
+%% @doc The first commit version of an epoch of the generation `Generation' with
+%% the Recovery Version `RecoveryVersion'. This is the rule of
+%% `readTransactionSystemState' in the source, except for the generation.
+-spec first_version(version(), non_neg_integer(), map()) -> version().
+first_version(0, Generation, _Options) ->
+    generation_start(Generation) + 1;
+first_version(RecoveryVersion, _Generation, Options) ->
     #{max_versions_in_flight := InFlight} = defaults(Options),
     RecoveryVersion + maps:get(epoch_gap, Options, InFlight).
+
+%% @doc The version below the first version of the generation. Every version of an
+%% earlier generation is at or below it.
+-spec generation_start(non_neg_integer()) -> version().
+generation_start(Generation) ->
+    Generation bsl ?GENERATION_BITS.
+
+%% @doc The generation of a version above 0.
+-spec generation(pos_integer()) -> non_neg_integer().
+generation(Version) ->
+    (Version - 1) bsr ?GENERATION_BITS.
 
 %% @doc The commit version after `Last'. `LastTime' is the time of the
 %% assignment of `Last', and `Now' is the time of this assignment, both

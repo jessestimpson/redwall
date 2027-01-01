@@ -957,6 +957,46 @@ current epoch runs on another node. The test `only_member_test_` of
 of 2026-12-31, and the change of the reads on the same day, changed these seeds. A sweep of
 `registry_node_stays_down` on the 2,000 seeds from 600000 on had no failure.
 
+#### Failures of 2026-12-31
+
+The sweep had 3 failures. All of them follow from an epoch with one member: a
+partition causes the epoch, the harness kills its only member, and the recovery
+resets the database.
+
+| Workload | Seed | Invariant | Cause |
+|---|---|---|---|
+| `etx_idle` | 625044 | `conservation` | A defect of the harness |
+| `registry_faults` | 675028 | `final` | A defect of redwall |
+| `registry_node_stays_down` | 675028 | `final` | The same defect of redwall |
+
+The defect of redwall was in the versions after a reset. The versions started
+again at 1. A StorageServer that was not a member, and had not read the reset from
+the coordinated state, still had the data and the higher version of the time
+before the reset. It answered a read of the new epoch from that data. The
+registration of a name then did not find the name, and replaced an
+acknowledged registration. The versions after a reset are now above every
+earlier version. See [recovery.md](recovery.md#versions-after-a-reset).
+
+These tests cover the change:
+
+- `reset` in `test/redwall_storage_tests.erl` fails if the versions start again.
+- `after_reset` in `test/redwall_tests.erl` fails if a StorageServer answers a
+  read version of the time before the reset, or if a watch does not compare the
+  generations.
+- The seed 675028 passes with the change at the commit b2a2c6e, at which it failed.
+  On later commits the seed does not reach the defect.
+- `reset_test_` of `redwall_registry_dst_tests` runs 8 seeds with a reset. These
+  seeds pass also without the change.
+
+The harness of etx killed the node without a check at the end of a run with the
+config `idle`. The loss of every member of an epoch is outside the assumption
+`A4` of [VERIFIED.md](../VERIFIED.md). The harness now kills another node if the
+only member of the epoch is on the node. During a run it does not kill the node in
+that state. The test `only_member_test_` of `etx_dst_tests` has 5 seeds that
+reach this state. 3 of them failed before the change. The seed 625044 passes with the
+change at the commit b2a2c6e. A sweep of `etx_idle` on the seeds 1 to 4,000 had no
+failure.
+
 ### Trace validation
 
 `make trace` checks with TLC that each of 220 simulation runs is a
@@ -1246,7 +1286,11 @@ than 5 members in the simulation.
 ### Loss of data and failures
 
 **The loss of every member of an epoch, and the reset of the database.** The
-simulation of redwall keeps at least one member of each epoch running.
+simulation of redwall keeps at least one member of each epoch running. Some
+simulation runs of the layers have a reset: the runs of `etx` that stop every
+node, and the runs of `redwall_registry_dst_tests:reset_test_`. The unit tests
+`reset` of `redwall_storage_tests` and `after_reset` of `redwall_tests` are
+example-based.
 
 **The stop of every node.**
 
@@ -1358,7 +1402,8 @@ from the logs of the members, in the checked runs.
 
 **Simulation and benchmark.** No simulation run has a subscriber of the events
 of a session. Example-based tests cover the events on one node. No simulation
-run has a reset of the database. No benchmark has measured the cleanup of the
+run of redwall has a reset of the database. Some runs of `redwall_registry` have
+one. No benchmark has measured the cleanup of the
 owned keys, and no simulation run has a batch of more than 2 owned keys.
 `redwall:start_cluster/2` with the key `sessions` runs only in a unit test, on
 one node.

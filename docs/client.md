@@ -454,10 +454,10 @@ these keys:
 `on_error/2` and `transactional/2` raise the error 1036 again. FoundationDB has the
 same error, and transaction options that turn it off. redwall has no such option.
 
-**Reset of the database.** A reset removes every key, and later commit versions can
-be below earlier ones. See [Reset after the loss of the
-members](recovery.md#reset-after-the-loss-of-the-members). A versionstamp that an
-application keeps outside the database is then not comparable with new ones.
+**Reset of the database.** A reset removes every key. Later commit versions are
+above all earlier ones, so a versionstamp of the time after the reset is above a
+versionstamp that an application keeps outside the database. See [Versions after a
+reset](recovery.md#versions-after-a-reset).
 
 ## Watches
 

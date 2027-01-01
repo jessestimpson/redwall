@@ -115,6 +115,7 @@ Dependencies without a `VERIFIED.md`:
 | `full_restart` | 100 | The faults of `faults`, and one restart of every node |
 | `alone` | 60 | Two nodes stop, one after another, and start again. A `widen_ms` of 20 |
 | `idle` | 100 | The faults of `faults`, then a start of a node without commits |
+| `only_member` | 5 | The faults of `idle`. The kill at the end is of another node, because the only member of the epoch is on the first one |
 | `alone_idle` | 60 | The faults of `alone`, then a start of two nodes without commits |
 
 ## Evidence that the checks can fail
@@ -174,7 +175,7 @@ this file is also not verified. [docs/verification.md](docs/verification.md),
 |---|---|---|---|---|
 | `GEN` | `make layers` | about 10 seconds | Yes, on each push to `main` and on each pull request | |
 | `GEN`, mutations | `make etx-mutations` | about 5 seconds | Yes, on each push to `main` and on each pull request | |
-| `SIM` | `make etx-dst` | about 4 minutes, 21 tests | Yes, on each push to `main` and on each pull request | |
+| `SIM` | `make etx-dst` | about 4 minutes, 22 tests | Yes, on each push to `main` and on each pull request | |
 
 ## Maintenance
 

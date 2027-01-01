@@ -421,7 +421,7 @@ handle_join(Join = #{previous := undefined, generation := Generation}, State) ->
     #state{version = Version, generation = Known} = State,
     case Version =:= 0 of
         true ->
-            joined(Join, State#state{generation = Generation, epoch = undefined});
+            joined(Join, redwall_storage:enter_generation(Generation, State#state{epoch = undefined}));
         false when is_integer(Known), Generation > Known ->
             joined(Join, redwall_storage:remove_data(Generation, State));
         false ->

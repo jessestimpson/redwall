@@ -278,8 +278,8 @@
 %%   FoundationDB keeps one request for each key, and the watches of a
 %%   database on the key share it.</li>
 %% <li>After a reset of the database (see {@link redwall_recovery}), the
-%%   read versions are below the version of the watch. The future is then
-%%   ready.</li>
+%%   read versions are of a later generation than the version of the watch
+%%   (see {@link redwall_sequencer}). The future is then ready.</li>
 %% <li>A future of FoundationDB is cancelled when the application drops
 %%   it. A watch of redwall ends with the process `To'.</li>
 %% </ul>

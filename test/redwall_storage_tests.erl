@@ -908,6 +908,7 @@ reset(Servers) ->
     Options = redwall_test_members:options(Servers),
     {Proxy1, Logs1} = epoch(Servers),
     Storage = storage(Servers),
+    Late = storage(Servers),
     {ok, _} = redwall_epoch:commit(Proxy1, #{mutations => [{set, a, 1}, {set, b, 1}]}),
     {ok, V1} = redwall_epoch:commit(Proxy1, #{mutations => [{set, a, 2}]}),
     ok = await_version(Storage, V1),
@@ -921,6 +922,7 @@ reset(Servers) ->
     ?assertMatch({ok, #{generation := 0, old := [_]}}, redwall_cstate:read(Servers)),
     {ok, V2} = redwall_epoch:commit(Proxy2, #{mutations => [{set, a, 3}]}),
     ok = await_version(Storage, V2),
+    ok = await_version(Late, V2),
     ?assertEqual({ok, 3}, redwall_storage:read(Storage, a, V2)),
     %% Every member of the epoch 2 stops, as after the stop of every
     %% node. With the option `reset_after_log_loss => false', the recovery
@@ -933,20 +935,35 @@ reset(Servers) ->
     %% Without the option, the recovery resets the database: the
     %% coordinated state has the new log system only, and the next
     %% generation.
-    {ok, Proxy4} = redwall_epoch:start(Options#{candidates => redwall_test_members:start(Servers, 3)}),
+    %%
+    %% The StorageServer `Late' does not learn of the reset before it resumes.
+    {ok, LateHandle} = redwall_storage:handle(Late),
+    ok = sys:suspend(Late),
+    {ok, Proxy4} = redwall_epoch:start(Options#{candidates => redwall_test_members:start(Servers, 3), mvcc_window => 100}),
     {ok, #{reset := true, epoch := 4, recovery_version := 0}} = redwall_epoch:recovered(Proxy4),
     ?assertMatch({ok, #{generation := 1, old := [], current := #{epoch := 4}}}, redwall_cstate:read(Servers)),
     %% The StorageServer removes its data, and applies the records of the
-    %% new epoch. The versions start again.
+    %% new epoch. The versions of the new epoch are above every earlier version.
     {ok, V4} = redwall_epoch:commit(Proxy4, #{mutations => [{set, c, 4}]}),
     ok = await_version(Storage, V4),
     ?assertMatch(#{resets := 1, rollbacks := 0}, redwall_storage:info(Storage)),
     ?assertEqual({ok, 4}, redwall_storage:read(Storage, c, V4)),
     ?assertEqual(not_found, redwall_storage:read(Storage, a, V4)),
     ?assertEqual({ok, [{c, 4}]}, redwall_storage:read_range(Storage, 0, <<"z">>, V4)),
-    %% A transaction of the time before the reset has a read version above
-    %% the commit versions of the new epoch. The Resolver rejects it.
-    ?assert(V2 > V4, {V2, V4}),
+    ?assert(V4 > redwall_sequencer:generation_start(1), {V2, V4}),
+    %% The StorageServer that still has the data of the time before the reset
+    %% does not answer a read of the new epoch from that data.
+    ?assertEqual({ok, {ok, 3, V2}}, redwall_storage:read_direct(LateHandle, {key, a}, V2)),
+    ?assertEqual(behind, redwall_storage:read_direct(LateHandle, {key, a}, V4)),
+    ok = sys:resume(Late),
+    ok = await_version(Late, V4),
+    ?assertEqual({ok, not_found}, redwall_storage:read_direct(LateHandle, {key, a}, V4)),
+    %% A read with a read version of the time before the reset does not find the
+    %% empty database.
+    ?assertEqual(too_old, redwall_storage:read_direct(LateHandle, {key, a}, V2)),
+    ?assertEqual({error, transaction_too_old}, redwall_storage:read(Storage, a, V2)),
+    %% The read version of a transaction of the time before the reset is below
+    %% the MVCC window. The Resolver rejects it.
     ?assertEqual({error, transaction_too_old}, redwall_epoch:commit(Proxy4, #{read_version => V2, reads => [a], mutations => [{set, a, old}]})),
     {ok, V5} = redwall_epoch:commit(Proxy4, #{read_version => V4, reads => [a], mutations => [{set, a, new}]}),
     ok = await_version(Storage, V5),
@@ -955,7 +972,7 @@ reset(Servers) ->
     Second = storage(Servers),
     ok = await_version(Second, V5),
     ?assertEqual({ok, [{a, new}, {c, 4}]}, redwall_storage:read_range(Second, 0, <<"z">>, V5)),
-    [exit(Pid, kill) || Pid <- [Storage, Second, Proxy3, Proxy4]].
+    [exit(Pid, kill) || Pid <- [Storage, Late, Second, Proxy3, Proxy4]].
 
 %% The option `engine' selects the storage engine. The default is the
 %% engine `ets'. A module with the behaviour `redwall_storage_engine' is

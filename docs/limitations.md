@@ -15,7 +15,9 @@ node.
 acknowledged record. If all of them stop before a recovery has ended the
 epoch, the recovery resets the database and every key is lost, also the data
 of a StorageServer that is not a member. The members are the StorageServers
-that could join the epoch at its start.
+that could join the epoch at its start. A partition can therefore cause an epoch
+with one member. A database can have 8,191 resets
+([recovery.md](recovery.md#versions-after-a-reset)).
 
 **Upgrade from a version with LogServers.** An earlier version of redwall
 stored the records on LogServers. This version does not recover such an epoch

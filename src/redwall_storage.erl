@@ -414,7 +414,7 @@
 -export([select/4, select_rows/2, scan/4, watch_value/5, watch_request/4]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
 %% For `redwall_storage_log'.
--export([apply_record/3, applied/1, enter_epoch/1, rollback/2, remove_data/2]).
+-export([apply_record/3, applied/1, enter_epoch/1, rollback/2, remove_data/2, enter_generation/2]).
 -export([schedule_refresh/1, lowest_with_pins/2]).
 
 -export_type([version/0]).
@@ -1343,11 +1343,11 @@ cstate_read(_NoAnswer, State) ->
 
 %% Compares the generation of the coordinated state with the generation of
 %% the StorageServer. After a reset of the database the generation is higher,
-%% and the StorageServer removes its data: the versions start again. See
+%% and the StorageServer removes its data. See
 %% "Reset" in `redwall_recovery'. A lower generation is from a read that
 %% started before the StorageServer joined an epoch.
 follow_cstate(CState = #{generation := Generation}, State = #state{generation = undefined}) ->
-    follow_current(CState, State#state{generation = Generation});
+    follow_current(CState, enter_generation(Generation, State));
 follow_cstate(CState = #{generation := Generation}, State = #state{generation = Known}) when
     Generation > Known
 ->
@@ -1416,7 +1416,8 @@ enter_epoch(State = #state{joined = Joined}) ->
 %% Removes the data of an earlier generation.
 %%
 %% A direct read with a read version of the time before the reset finds a
-%% version of 0, and a read in progress finds another number of resets.
+%% version of 0, and a read in progress finds another number of resets. Later
+%% it finds an oldest version above its read version: see `enter_generation/2'.
 remove_data(Generation, State = #state{published = Published}) ->
     logger:warning(
         "redwall: the StorageServer ~p removes its data at the version ~b, "
@@ -1426,14 +1427,12 @@ remove_data(Generation, State = #state{published = Published}) ->
     ok = atomics:put(Published, ?PUBLISHED_VERSION, 0),
     ok = atomics:add(Published, ?PUBLISHED_RESETS, 1),
     ok = (State#state.engine):clear(State#state.store),
-    ok = atomics:put(Published, ?PUBLISHED_OLDEST, 0),
     ok = answer_too_old(State#state.waiting),
     Cancelled = redwall_storage_watches:cancel_all(redwall_storage_log:stop_callers(State)),
-    (redwall_storage_log:remove_all(0, Cancelled))#state{
-        generation = Generation,
+    Removed = redwall_storage_log:remove_all(0, Cancelled),
+    enter_generation(Generation, Removed#state{
         resets = State#state.resets + 1,
         version = 0,
-        oldest = 0,
         kcv = 0,
         epoch = undefined,
         system = undefined,
@@ -1441,7 +1440,17 @@ remove_data(Generation, State = #state{published = Published}) ->
         asked = undefined,
         caught_up = false,
         waiting = []
-    }.
+    }).
+
+%% @private
+%% The StorageServer has no data. Its data will be of the generation. The
+%% oldest version is above every version of the earlier generations, so that
+%% a transaction with an earlier read version is too old, and does not read
+%% the empty database of the new generation.
+enter_generation(Generation, State) ->
+    Start = redwall_sequencer:generation_start(Generation),
+    ok = publish_oldest(Start, State),
+    State#state{generation = Generation, oldest = Start}.
 
 %% @private
 %% Removes every write above `End'. A removed write can be the reason that

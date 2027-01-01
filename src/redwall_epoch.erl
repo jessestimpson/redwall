@@ -572,8 +572,8 @@ init(Options) ->
 handle_continue(recover, State = #state{options = Options}) ->
     maybe
         {ok, Recovered} ?= redwall_recovery:recover(Options),
-        #{recovery_version := RecoveryVersion} = Recovered,
-        First = redwall_sequencer:first_version(RecoveryVersion, Options),
+        #{recovery_version := RecoveryVersion, generation := Generation} = Recovered,
+        First = redwall_sequencer:first_version(RecoveryVersion, Generation, Options),
         ok ?= recovery_transaction(Recovered, First),
         {noreply, start_epoch(Recovered, First, State)}
     else

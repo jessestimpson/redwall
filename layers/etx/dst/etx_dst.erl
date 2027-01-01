@@ -52,10 +52,16 @@
 %% == The node that is killed ==
 %%
 %% A run kills one node only, the `victim', any number of times. The seed
-%% selects the victim. A StorageServer of redwall keeps its data in memory,
-%% and an epoch has 2 or 3 members. After kills of different nodes, also
+%% selects the victim. A StorageServer of redwall keeps its data in memory.
+%% After kills of different nodes, also
 %% with restarts in between, every member of an epoch can be lost. See
 %% `docs/limitations.md'.
+%%
+%% A partition can cause an epoch whose only member is on the victim. The
+%% kill of the victim then loses the tables. This is outside assumption A4 of
+%% the VERIFIED.md of redwall. The harness therefore kills the victim only if the
+%% cluster keeps its data (`can_lose/1'). At the end of a run with the config
+%% `idle', the harness kills another node in the place of the victim.
 %%
 %% With the config `rolling => true', the victim changes after each
 %% restart, so a run kills two or three different nodes, one at a time.
@@ -104,7 +110,8 @@
 %% <li>After the last operation, the harness removes every cut and stops
 %%   the loss of messages. It does not start the killed nodes. If no node
 %%   is killed, and the run has neither the config `rolling' nor the
-%%   config `alone', the harness kills the victim.</li>
+%%   config `alone', the harness kills the victim, or another node if the
+%%   cluster cannot lose the victim.</li>
 %% <li>The last client of each node that runs counts, writes and reads
 %%   (`etx_dst_client:final/2').</li>
 %% <li>When these clients have ended, or after 3,000 ms, each killed node
@@ -430,7 +437,12 @@ execute(kill, _N, S = #{tab := Tab, victim := Victim, rolling := Rolling}) ->
             %% The victim is killed at any time, also during the start of
             %% the cluster. The client that creates the table runs on
             %% another node.
-            ok = etx_dst_client:kill(Tab, Victim),
+            case can_lose(Victim) of
+                true ->
+                    ok = etx_dst_client:kill(Tab, Victim);
+                false ->
+                    bump(only_member)
+            end,
             S;
         {false, true} ->
             %% With the config `rolling', a process on another node asks
@@ -507,8 +519,9 @@ repair(S0 = #{tab := Tab, mode := Mode, idle := true, victim := Victim, rolling 
     Down =
         case Killed of
             [] when not Rolling, not Alone ->
-                ok = etx_dst_client:kill(Tab, Victim),
-                [Victim];
+                Node = node_to_lose(Victim),
+                ok = etx_dst_client:kill(Tab, Node),
+                [Node];
             _ ->
                 lists:usort(Killed)
         end,
@@ -552,6 +565,58 @@ repair(S0 = #{tab := Tab}) ->
         lists:sort(ets:match(Tab, {{alone_down, '$1'}, '_'}))
     ),
     lists:foldl(fun(Node, Acc) -> spawn_op(Node, fun() -> final(Tab) end, Acc) end, S2, ?NODES).
+
+%% The node that the harness kills at the end of a run with the config `idle':
+%% the victim, or another node if the cluster cannot lose the victim. The client
+%% that creates the table runs on the first one of the other nodes, so the
+%% harness selects the last one.
+node_to_lose(Victim) ->
+    case can_lose(Victim) of
+        true ->
+            Victim;
+        false ->
+            bump(idle_only_member),
+            lists:last(?NODES -- [Victim])
+    end.
+
+%% Whether the cluster keeps its data after a kill of the node. A member of the
+%% current epoch runs on another node. If the StorageServer of the node has
+%% joined a later epoch, a StorageServer of another node has also joined that
+%% epoch, because the recovery can write that epoch after the kill.
+%% `redwall_dst:may_kill/3' has the same two conditions.
+%%
+%% The reads send no message to a process of the cluster.
+can_lose(Node) ->
+    Others = lists:delete(Node, ?NODES),
+    {Epoch, Members} = current_epoch(),
+    Joined = joined_epoch(Node),
+    HasMember = Epoch =:= 0 orelse lists:any(fun(Member) -> is_process_alive(Member) andalso eta_net:node_of(Member) =/= Node end, Members),
+    HasMember andalso (Joined =< Epoch orelse lists:any(fun(Other) -> joined_epoch(Other) =:= Joined end, Others)).
+
+%% The latest epoch of the coordinated state that a coordinator has applied,
+%% with its members. The epoch is 0 before the first epoch.
+current_epoch() ->
+    States = [
+        peace_core:machine_state(Core)
+     || Node <- ?NODES,
+        #{core := Core} <- [observed(Node, fun() -> etx_dst_client:registered(etx_dst_coordinator) end)]
+    ],
+    lists:max([{0, []} | [{Epoch, Members} || #{current := #{epoch := Epoch, members := Members}} <- States]]).
+
+%% The last epoch that the StorageServer of the node has joined, or 0.
+joined_epoch(Node) ->
+    case observed(Node, fun etx_dst_client:storage_server/0) of
+        #{joined := Epoch} when is_integer(Epoch) -> Epoch;
+        _NotJoined -> 0
+    end.
+
+%% The state that a process of the node publishes, or `undefined'. `Find' runs on
+%% the node and returns the process.
+observed(Node, Find) ->
+    case eta_net:with_node(Node, Find) of
+        undefined -> undefined;
+        Pid -> eta_observe:read(Pid)
+    end.
 
 %% Kills a node in a run with one node alone. `Step' is 1 for the first
 %% kill and 2 for the second.

@@ -65,7 +65,8 @@
 %%   the coordinated state (`redwall_cstate:reset/4'): the coordinated state
 %%   then has no log system, and a generation that is 1 higher.</li>
 %% <li>The recovery continues as the first recovery of a database. The
-%%   versions start again.</li>
+%%   first version of the epoch is above every version of the time before
+%%   the reset. See "Generations" in {@link redwall_sequencer}.</li>
 %% <li>A StorageServer that joins the epoch, or that reads the higher
 %%   generation, removes its data.</li>
 %% </ol>
@@ -80,9 +81,10 @@
 %% to disk, and a cluster that has lost them needs an operator. This part is
 %% not in the paper.
 %%
-%% The Resolver rejects a transaction with a read version at or above its
-%% commit version, so a transaction of the time before a reset does not
-%% commit after it.
+%% A transaction that reads, and has a read version of the time before a
+%% reset, does not commit after it: its read version is below the MVCC window.
+%% A StorageServer that has not removed its data yet does not answer a read of
+%% the new epoch, because its version is below the read version.
 %%
 %% == Epochs of an earlier version ==
 %%
@@ -140,6 +142,8 @@
     epoch := redwall_cstate:epoch(),
     log_system := redwall_cstate:log_system(),
     recovery_version := version(),
+    %% The number of resets of the database, with this one.
+    generation := non_neg_integer(),
     %% Whether the recovery has reset the database. See "Reset".
     reset := boolean(),
     %% Added by the Sequencer.
@@ -395,6 +399,7 @@ write_log_system(LogSystem = #{epoch := Epoch}, Ended, Owner, Options) ->
                 epoch => Epoch,
                 log_system => LogSystem,
                 recovery_version => maps:get(recovery_version, Ended),
+                generation => maps:get(generation, Ended),
                 reset => maps:get(reset, Ended)
             }};
         {error, badarg} ->
