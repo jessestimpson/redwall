@@ -31,6 +31,10 @@
 %%   first. Each has `end_version', the Recovery Version that ended the
 %%   epoch. A StorageServer that was in an ended epoch compares its version
 %%   with the end version.</li>
+%% <li>`version_limit' is above every version that the process of an epoch has
+%%   assigned. See "Version limit" in {@link redwall_sequencer}.</li>
+%% <li>`reset_version' is the version limit at the last reset of the database, or
+%%   0 without a reset.</li>
 %% <li>`controller' is `{Term, Pid}': the number of elections of a
 %%   ClusterController, and the process that won the last election. See
 %%   {@link redwall_cluster_controller}.</li>
@@ -48,11 +52,19 @@
 %%   `Count + 1'. The reply is `{ok, Epoch, State}'. If the count is not
 %%   `Count', the reply is `{error, {count, Actual}}' and the state does not
 %%   change.</li>
-%% <li>`{write, Epoch, Owner, LogSystem, EndVersion}' makes `LogSystem' the
+%% <li>`{write, Epoch, Owner, LogSystem, EndVersion, Limit}' makes `LogSystem' the
 %%   current log system of `Epoch', and moves the previous current log
-%%   system to `old' with `EndVersion'. The reply is `ok'. If the count is
+%%   system to `old' with `EndVersion'. It raises the version limit to `Limit' if
+%%   the version limit is lower. The reply is `ok'. If the count is
 %%   not `Epoch', or `Owner' is not the owner, the reply is
 %%   `{error, {count, Actual}}' and the state does not change.</li>
+%% <li>`{version_limit, Epoch, Limit}' raises the version limit to `Limit' if the
+%%   version limit is lower. The reply is `ok'. If `Epoch' is not the epoch of the
+%%   current log system, the reply is `{error, {epoch, Current}}' and the state
+%%   does not change. FoundationDB has no such value.</li>
+%% <li>`{reset, Epoch, Owner}' removes every log system, raises `generation' by 1
+%%   and sets `reset_version' to the version limit. The reply is `{ok, Generation,
+%%   ResetVersion}'. The conditions are the conditions of `write'.</li>
 %% <li>`{elect, Term, Pid}' makes `Pid' the ClusterController and raises
 %%   the term from `Term' to `Term + 1'. The reply is `{ok, Term + 1}'. If
 %%   the term is not `Term', the reply is `{error, {term, Actual, Current}}'
@@ -75,8 +87,7 @@
 %%
 %% Each value can be proposed again after a timeout. A value that is
 %% applied a second time for the same owner gives the same reply. The
-%% second application does not change the state, with one exception: the
-%% value `reset' raises `generation' again and changes nothing else.
+%% second application does not change the state.
 %%
 %% == Servers ==
 %%
@@ -96,10 +107,10 @@
 
 -include("redwall_eta.hrl").
 
--export([read/1, read/2, lock/3, lock/4, write/5, write/6, elect/3, elect/4]).
+-export([read/1, read/2, lock/3, lock/4, write/5, write/7, raise_version_limit/4, elect/3, elect/4]).
 -export([storage/4, forget_storage/3, reset/4]).
 -export([coordinator_list/1]).
--export([initial/0, transition/2]).
+-export([initial/0, transition/2, reset_version/1]).
 
 -export_type([state/0, value/0, reply/0, log_system/0, old_log_system/0, epoch/0, version/0, owner/0]).
 
@@ -146,6 +157,10 @@
     %% system, after the loss of the members of an epoch. A
     %% StorageServer removes its data when this number changes.
     generation := non_neg_integer(),
+    %% See "State". A coordinated state that an earlier version of redwall
+    %% stored does not have the two keys.
+    version_limit => version(),
+    reset_version => version(),
     %% The number of changes of the list of the coordinators, and the
     %% list. See "Servers".
     coordinators := coordinators()
@@ -192,19 +207,28 @@ lock(Servers, Count, Owner) ->
 lock(Servers, Count, Owner, Timeout) ->
     propose(Servers, {lock, Count, Owner}, Timeout).
 
-%% @equiv write(Servers, Epoch, Owner, LogSystem, EndVersion, 5000)
+%% @equiv write(Servers, Epoch, Owner, LogSystem, EndVersion, 0, 5000)
 -spec write(servers(), epoch(), owner(), log_system(), version() | undefined) ->
     ok | {error, {count, non_neg_integer()}} | {error, term()}.
 write(Servers, Epoch, Owner, LogSystem, EndVersion) ->
-    write(Servers, Epoch, Owner, LogSystem, EndVersion, ?TIMEOUT_MS).
+    write(Servers, Epoch, Owner, LogSystem, EndVersion, 0, ?TIMEOUT_MS).
 
 %% @doc Writes the log system of `Epoch' as the current log system.
 %% `EndVersion' is the Recovery Version that ends the previous epoch. It is
-%% `undefined' if there is no previous epoch.
--spec write(servers(), epoch(), owner(), log_system(), version() | undefined, timeout()) ->
+%% `undefined' if there is no previous epoch. The process of the epoch assigns
+%% only versions below `Limit'.
+-spec write(servers(), epoch(), owner(), log_system(), version() | undefined, version(), timeout()) ->
     ok | {error, {count, non_neg_integer()}} | {error, term()}.
-write(Servers, Epoch, Owner, LogSystem, EndVersion, Timeout) ->
-    propose(Servers, {write, Epoch, Owner, LogSystem, EndVersion}, Timeout).
+write(Servers, Epoch, Owner, LogSystem, EndVersion, Limit, Timeout) ->
+    propose(Servers, {write, Epoch, Owner, LogSystem, EndVersion, Limit}, Timeout).
+
+%% @doc Raises the version limit to `Limit'. The caller is the process of the
+%% current epoch `Epoch'. It assigns a version at or above the earlier limit only
+%% after the result `ok'.
+-spec raise_version_limit(servers(), epoch(), version(), timeout()) ->
+    ok | {error, {epoch, epoch() | undefined}} | {error, term()}.
+raise_version_limit(Servers, Epoch, Limit, Timeout) ->
+    propose(Servers, {version_limit, Epoch, Limit}, Timeout).
 
 %% @equiv elect(Servers, Term, Pid, 5000)
 -spec elect(servers(), non_neg_integer(), pid()) ->
@@ -227,8 +251,10 @@ elect(Servers, Term, Pid, Timeout) ->
 
 %% @doc Removes every log system from the coordinated state, and raises
 %% the generation. The caller is the Sequencer with the lock of the epoch
-%% `Epoch'. See "Reset" in {@link redwall_recovery}.
--spec reset(servers(), epoch(), owner(), timeout()) -> ok | {error, term()}.
+%% `Epoch'. The result has the new generation and the version limit at the reset.
+%% See "Reset" in {@link redwall_recovery}.
+-spec reset(servers(), epoch(), owner(), timeout()) ->
+    {ok, non_neg_integer(), version()} | {error, term()}.
 reset(Servers, Epoch, Owner, Timeout) ->
     propose(Servers, {reset, Epoch, Owner}, Timeout).
 
@@ -273,6 +299,8 @@ initial() ->
         controller => {0, undefined},
         storages => #{},
         generation => 0,
+        version_limit => 0,
+        reset_version => 0,
         coordinators => {0, []}
     }.
 
@@ -294,12 +322,22 @@ transition({lock, Count, Owner}, State = #{count := Actual, owner := Current})
 transition({lock, _Count, _Owner}, State = #{count := Actual}) ->
     {State, {error, {count, Actual}}};
 transition(
-    {write, Epoch, Owner, LogSystem, EndVersion},
+    {write, Epoch, Owner, LogSystem, EndVersion, Limit},
     State = #{count := Actual, owner := Current}
-) when Actual =:= Epoch, Current =:= Owner ->
-    write_log_system(Epoch, LogSystem, EndVersion, State);
-transition({write, _Epoch, _Owner, _LogSystem, _EndVersion}, State = #{count := Actual}) ->
+) when Actual =:= Epoch, Current =:= Owner, is_integer(Limit) ->
+    case write_log_system(Epoch, LogSystem, EndVersion, State) of
+        {Written, ok} -> {with_version_limit(Limit, Written), ok};
+        Refused -> Refused
+    end;
+transition({write, _Epoch, _Owner, _LogSystem, _EndVersion, _Limit}, State = #{count := Actual}) ->
     {State, {error, {count, Actual}}};
+transition({version_limit, Epoch, Limit}, State = #{current := #{epoch := Current}})
+        when Current =:= Epoch, is_integer(Limit) ->
+    {with_version_limit(Limit, State), ok};
+transition({version_limit, _Epoch, _Limit}, State = #{current := undefined}) ->
+    {State, {error, {epoch, undefined}}};
+transition({version_limit, _Epoch, _Limit}, State = #{current := #{epoch := Current}}) ->
+    {State, {error, {epoch, Current}}};
 transition({elect, Term, Pid}, State = #{controller := {Actual, _Previous}})
         when Actual =:= Term, is_pid(Pid) ->
     {State#{controller := {Term + 1, Pid}}, {ok, Term + 1}};
@@ -308,11 +346,25 @@ transition({elect, Term, Pid}, State = #{controller := {Actual, Current}})
     {State, {ok, Actual}};
 transition({elect, _Term, _Pid}, State = #{controller := {Actual, Current}}) ->
     {State, {error, {term, Actual, Current}}};
+%% The first clause answers the second application of a reset. A Sequencer
+%% proposes a reset only if the coordinated state has a log system.
+transition(
+    {reset, Epoch, Owner},
+    State = #{count := Actual, owner := Current, current := undefined, generation := Generation}
+) when Actual =:= Epoch, Current =:= Owner ->
+    {State, {ok, Generation, reset_version(State)}};
 transition(
     {reset, Epoch, Owner},
     State = #{count := Actual, owner := Current, generation := Generation}
 ) when Actual =:= Epoch, Current =:= Owner ->
-    {State#{current := undefined, old := [], generation := Generation + 1}, ok};
+    ResetVersion = maps:get(version_limit, State, 0),
+    Reset = State#{
+        current := undefined,
+        old := [],
+        generation := Generation + 1,
+        reset_version => ResetVersion
+    },
+    {Reset, {ok, Generation + 1, ResetVersion}};
 transition({reset, _Epoch, _Owner}, State = #{count := Actual}) ->
     {State, {error, {count, Actual}}};
 transition({storage, Node, Pid}, State = #{storages := Storages})
@@ -331,6 +383,14 @@ transition({coordinators, _Change, Servers}, State = #{coordinators := {Actual, 
     {State, {error, {change, Actual, Current}}};
 transition(_Other, State) ->
     {State, {error, badarg}}.
+
+with_version_limit(Limit, State) ->
+    State#{version_limit => max(Limit, maps:get(version_limit, State, 0))}.
+
+%% @doc The version limit at the last reset of the database, or 0.
+-spec reset_version(state()) -> version().
+reset_version(State) ->
+    maps:get(reset_version, State, 0).
 
 %% Makes `LogSystem' the current log system. The Sequencer of the epoch
 %% `Epoch' has the lock. The reply is `{error, badarg}' if `LogSystem' is

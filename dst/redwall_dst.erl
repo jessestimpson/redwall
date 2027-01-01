@@ -561,6 +561,8 @@
 %%   pair of an LSN and an index in a batch is acknowledged to two
 %%   clients. This is `UniqueVersions' of the model.</li>
 %% <li>`no_loss' - no recovery resets the database.</li>
+%% <li>`below_version_limit' - every acknowledged LSN is below the version limit of
+%%   the coordinated state.</li>
 %% <li>`stored_by_members' - each member of the current epoch that runs has
 %%   every acknowledged record. The record is in the log of the member, or
 %%   the LSN is at or below the version of the member and at or below the
@@ -837,6 +839,10 @@
 %% <li>`no_gap' - the first commit version of an epoch is the Recovery
 %%   Version plus 1. The Resolver of the new epoch then admits a
 %%   transaction with a read version of the previous epoch.</li>
+%% <li>`no_version_limit' - the process of an epoch assigns versions at and above
+%%   the version limit of the coordinated state. The version buffer is the
+%%   versions of 0.2 seconds. The mode `small_version_buffer' has the same
+%%   buffer without the defect.</li>
 %% <li>`no_report' - a Proxy does not report a committed LSN to the
 %%   Sequencer.</li>
 %% <li>`no_confirm' - a Proxy gives a read version without the
@@ -2008,6 +2014,7 @@ check_invariants(#{tab := Tab, cstate := CState}) ->
     _ = ets:member(Tab, watch_clears) andalso remember_watch_records(Tab, States),
     first_violation([
         fun() -> no_loss(CState) end,
+        fun() -> below_version_limit(Tab, Acks, CState) end,
         fun() -> unique_versions(Tab, Acks) end,
         fun() -> durable(Acks, CState) end,
         fun() -> stored_by_members(Acks, CState, States) end,
@@ -2898,6 +2905,9 @@ record_stats(Tab) ->
         ets:match(Tab, {{recovery_failed, '_'}, '$1'})
     ),
     bump(runs_with_three_epochs, length([x || lists:max([0 | Epochs]) >= 3])),
+    %% A limit above the first one of an epoch.
+    Limits = [Epoch || [Epoch] <- ets:match(Tab, {{version_limit, '$1', '_'}})],
+    bump(version_limits_raised, length(Limits) - length(lists:usort(Limits))),
     ok.
 
 %% The statistics of a run with the config `watch_clears':
@@ -2983,6 +2993,20 @@ no_loss(CState) ->
     case maps:get(generation, cstate(CState), 0) of
         0 -> ok;
         Generation -> violation(no_loss, #{generation => Generation})
+    end.
+
+%% The table keeps the limits of each epoch for the statistic
+%% `version_limits_raised'.
+below_version_limit(Tab, Acks, CState) ->
+    case cstate(CState) of
+        #{version_limit := Limit, current := #{epoch := Epoch}} ->
+            true = ets:insert(Tab, {{version_limit, Epoch, Limit}}),
+            case [Ack || Ack = {_C, _Epoch, LSN} <- Acks, LSN >= Limit] of
+                [] -> ok;
+                [{C, AckEpoch, LSN} | _] -> violation(below_version_limit, #{client => C, epoch => AckEpoch, version => LSN, limit => Limit})
+            end;
+        _NoEpoch ->
+            ok
     end.
 
 unique_versions(Tab, Acks) ->

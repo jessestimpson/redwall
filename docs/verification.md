@@ -165,6 +165,7 @@ The harness checks these invariants after every step:
 | `durable` | An acknowledged LSN of an ended epoch is at or below the Recovery Version that ended the epoch. `Durable` of the model |
 | `unique_versions` | No LSN is acknowledged in two epochs or to two clients. `UniqueVersions` of the model |
 | `no_loss` | No recovery resets the database |
+| `below_version_limit` | Every acknowledged LSN is below the version limit of the coordinated state |
 | `stored_by_members` | A member of the current epoch runs, and each member that runs has every acknowledged record: in its log, or in its store if the log no longer has the record |
 | `no_conflict` | No acknowledged transaction read a key that another acknowledged transaction wrote between the read version and the commit version of the first one |
 | `read_version_order` | A read version is at or above the commit version of every transaction that was acknowledged before the client asked for it, in any epoch |
@@ -233,6 +234,7 @@ and the same seed passes without the defect:
 | `no_batch_check` | The Resolver does not check a transaction against the earlier transactions of its batch | 4 | `no_conflict` |
 | `no_write_range` | The Resolver does not record the write ranges | 8 | `no_conflict` |
 | `no_gap` | The first commit version of an epoch is the Recovery Version plus 1 | 3 | `no_conflict` |
+| `no_version_limit` | The process of an epoch assigns versions at and above the version limit. Runs with a `version_buffer` of 200,000 versions | 37 | `below_version_limit` |
 | `no_equal_keys` | The Resolver compares keys with `=:=`. Runs with mixed keys | 3 | `no_conflict` |
 | `no_window_check` | A StorageServer answers a read below its oldest version | 4 | `own_writes` |
 | `no_wait` | A StorageServer answers a read at a version that it has not applied | 2 | `read_value` |
@@ -974,19 +976,26 @@ again at 1. A StorageServer that was not a member, and had not read the reset fr
 the coordinated state, still had the data and the higher version of the time
 before the reset. It answered a read of the new epoch from that data. The
 registration of a name then did not find the name, and replaced an
-acknowledged registration. The versions after a reset are now above every
-earlier version. See [recovery.md](recovery.md#versions-after-a-reset).
+acknowledged registration. The coordinated state now has a version limit, and the
+versions after a reset start above it. See [recovery.md](recovery.md#versions-after-a-reset).
 
 These tests cover the change:
 
 - `reset` in `test/redwall_storage_tests.erl` fails if the versions start again.
 - `after_reset` in `test/redwall_tests.erl` fails if a StorageServer answers a
-  read version of the time before the reset, or if a watch does not compare the
-  generations.
+  read version of the time before the reset.
+- `version_limit` in `test/redwall_epoch_tests.erl` covers a process that raises the
+  limit, and a process that reaches the limit without the coordinated state.
+- The invariant `below_version_limit` holds in every run of the simulation. In the
+  100 runs of `version_limit_test_`, the processes raised the limit 83 times.
 - The seed 675028 passes with the change at the commit b2a2c6e, at which it failed.
   On later commits the seed does not reach the defect.
 - `reset_test_` of `redwall_registry_dst_tests` runs 8 seeds with a reset. These
   seeds pass also without the change.
+
+The change also corrects the second application of the value `reset` of the
+coordinated state. The value raised the generation a second time. The second
+application now changes nothing.
 
 The harness of etx killed the node without a check at the end of a run with the
 config `idle`. The loss of every member of an epoch is outside the assumption
@@ -1169,7 +1178,7 @@ VERIFIED.md before the convention excluded example-based tests.
 | The status | `U4` | `redwall_status:status/1` reports the epoch, the ClusterController, the storage engine, the counts of coordinators, members, workers and StorageServers, and these problems: no coordinated state, a coordinator down, no epoch, no ClusterController, too few workers, a StorageServer down and a member down. With 2 nodes, the fault tolerance in nodes follows from the members, the StorageServers and `min_workers`. With a `redwall_cstate_local` process as the coordinated state, the majority of the coordinators is 0. A healthy cluster of 3 nodes with that process on a fourth node and a `min_workers` of 2 has each of the 3 nodes in `safe_to_stop`. After the stop of the node of the ClusterController, the other 2 nodes start the next epoch, and `safe_to_stop` is empty. With `redwall_ra` and a coordinator on each of 3 nodes, the majority is 2 and one node can stop. After the stop of one node, the status has 2 coordinators up, the problem `coordinator_down` and an empty `safe_to_stop`. Without the option `min_workers`, the value is the `min_workers` of the candidate in the configuration of the cluster, or 1. | Two tests in `coordinators/redwall_peace/test/redwall_peace_status_tests.erl`: one Erlang node, and two Erlang nodes on one computer. `backend_nodes_test_` in `test/redwall_status_tests.erl`: four Erlang nodes on one computer. The cluster runs on 3 of the nodes, and the fourth node has only the `redwall_cstate_local` process. `nodes_test_` in `coordinators/redwall_ra/test/redwall_ra_tests.erl`: three Erlang nodes on one computer. `status_min_workers_test_` in `test/redwall_cluster_controller_tests.erl`: one Erlang node, a candidate with `min_workers` of 3 and a candidate without it. The test fails when the status does not read the configuration. No test has the problems `epoch_not_recruited`, `storage_copying` or `storage_behind`, and no test has a cluster of more than 3 nodes.  The test `engine` of `test/redwall_storage_tests.erl` has the problem `storage_engines_differ`. |
 | Widening of an epoch | None | A ClusterController with 1 worker recruits one epoch with 3 members after 2 more StorageServers register. The epoch keeps the records, and the status has the problem `copies` before it. A worker that stops within `widen_ms` and `widen_ms => infinity` cause no recovery. | The tests `widening_` in `test/redwall_cluster_controller_tests.erl`: one Erlang node with workers of the test. |
 | The stop of 2 of 3 nodes | None | The first epoch has 2 members, and the ClusterController widens it to 3 members. Two nodes stop one directly after the other. One of them starts again without data, and the other one does not. The cluster has the value of an earlier transaction, commits a new one, and has a `generation` of 0. | `second_stop_before_recovery_test_` in `coordinators/redwall_peace/test/redwall_peace_nodes_tests.erl`: three Erlang nodes on one computer, with a peace cluster. |
-| A second application of a value of the coordinated state | `U5` | The second application of a value of the coordinated state gives the same reply. It does not change the state for the values `lock`, `write`, `elect`, `storage`, `forget_storage` and `coordinators`. For the value `reset`, it raises the generation again and changes nothing else. | `values_are_idempotent_test`, `elect_is_compare_and_set_test`, `coordinators_is_compare_and_set_test` and `second_application_test` in `test/redwall_cstate_tests.erl`, on the function `redwall_cstate:transition/2`. |
+| A second application of a value of the coordinated state | `U5` | The second application of a value of the coordinated state gives the same reply. It does not change the state for the values `lock`, `write`, `elect`, `storage`, `forget_storage`, `coordinators`, `version_limit` and `reset`. | `values_are_idempotent_test`, `elect_is_compare_and_set_test`, `coordinators_is_compare_and_set_test` and `second_application_test` in `test/redwall_cstate_tests.erl`, on the function `redwall_cstate:transition/2`. |
 | `redwall_peace:change/2` and `redwall_peace:replace/2` | `U6` | `redwall_peace:change/2` changes the coordinators from c1, c2 and c3 to c2, c3 and c4. After the change, the peace cluster has the new members, the coordinated state has the new list, and the `persistent_term` of the caller has the new list. The term of another process learns the list with its next read, and a lower number of changes does not replace a higher one. A process that names c1, c2 and c3 reads the coordinated state while c1 runs and after c1 stops. A list without a coordinator of the present list is refused. A second call with the same list changes nothing. A call after a change that stopped between the change of the members of peace and the write of the list completes the change. `redwall_peace:replace/2` makes a coordinator that lost its directory a member again. | `change_test_` and `learn_test` in `coordinators/redwall_peace/test/redwall_peace_tests.erl`: two changes, 3 to 3 coordinators and 3 to 2 coordinators, on a peace cluster of 3 servers on one Erlang node, without faults. The reads of the test are repeated until they succeed. |
 | Futures | None | On one Erlang node with reads by message: the operations that start before the read version use one request to the Proxy, and their reads are at the StorageServer together. The functions for futures return a result, a timeout, 2015 for a future that is not ready, 1101 after a cancel, and 1025 after a reset, a cancel or the end of the transaction. No answer is in the mailbox after the end of a transaction. A read continues with the next StorageServer after a kill of the first one. A read by message does not wait for a StorageServer that is behind if another one has the read version. `watch/2` does not wait for the value. A commit has the read conflict of a `get/2` without a `wait/1`. | `test/redwall_tests.erl`: `futures`, `futures_after_the_end`, `futures_next_storage`, `futures_of_a_watch` and `replica_behind`. |
 | Atomic operations and versionstamps | None | Each atomic operation gives its result in the transaction and after the commit. Three transactions with an `add` of one key commit at the same time, and a transaction that read the key gets 1020. The three functions for versionstamps write the versionstamp of `get_versionstamp/1`, with templates that are terms and templates that are binaries. 200 processes that commit at the same time get different versionstamps. A read of an unreadable key raises 1036. A watch is ready after an atomic operation that changes the value, and stays after an operation that does not. The result of `redwall_tuple:pack_vs/1,2` with a versionstamp is the encoding of the tuple with the versionstamp. | `atomic_operations`, `atomic_conflicts`, `versionstamps`, `versionstamps_in_a_batch`, `unreadable` and `watches_of_atomic_operations` in `test/redwall_tests.erl`, `test/redwall_atomic_tests.erl`, and `pack_vs_with_redwall_test` in `layers/redwall_tuple/test/redwall_tuple_tests.erl`: one Erlang node. |

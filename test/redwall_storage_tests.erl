@@ -756,7 +756,7 @@ log_size(Servers) ->
     [exit(Pid, kill) || Pid <- [Proxy, Member]].
 
 join(Storage, Join) ->
-    redwall_storage_log:join(Storage, maps:merge(#{previous => undefined, generation => 0, version => 0, records => []}, Join)).
+    redwall_storage_log:join(Storage, maps:merge(#{previous => undefined, generation => 0, reset_version => 0, version => 0, records => []}, Join)).
 
 %% Sends a push and returns the request.
 send(Member, Prev, LSN, KCV, Body) ->
@@ -950,7 +950,8 @@ reset(Servers) ->
     ?assertEqual({ok, 4}, redwall_storage:read(Storage, c, V4)),
     ?assertEqual(not_found, redwall_storage:read(Storage, a, V4)),
     ?assertEqual({ok, [{c, 4}]}, redwall_storage:read_range(Storage, 0, <<"z">>, V4)),
-    ?assert(V4 > redwall_sequencer:generation_start(1), {V2, V4}),
+    {ok, #{reset_version := ResetVersion}} = redwall_cstate:read(Servers),
+    ?assert(V2 < ResetVersion andalso ResetVersion < V4, {V2, ResetVersion, V4}),
     %% The StorageServer that still has the data of the time before the reset
     %% does not answer a read of the new epoch from that data.
     ?assertEqual({ok, {ok, 3, V2}}, redwall_storage:read_direct(LateHandle, {key, a}, V2)),

@@ -26,7 +26,7 @@ machine_test() ->
             Next
         end,
         S0,
-        [{lock, 0, a}, {write, 1, a, logs(1), undefined}, {lock, 0, b}, {elect, 0, self()}, unknown]
+        [{lock, 0, a}, {write, 1, a, logs(1), undefined, 0}, {lock, 0, b}, {elect, 0, self()}, unknown]
     ).
 
 %% ---------------------------------------------------------------------------

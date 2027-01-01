@@ -40,9 +40,9 @@
 %% <ul>
 %% <li>The first commit version of an epoch is the Recovery Version plus
 %%   `max_versions_in_flight' (default: the versions of 100 seconds). If the
-%%   Recovery Version is 0, it is the first version of the generation: see
-%%   "Generations". Its previous LSN is the Recovery Version. The recovery
-%%   transaction has this version.</li>
+%%   Recovery Version is 0, it is 1 in a new database, and the version limit at
+%%   the reset plus `max_versions_in_flight' after a reset. Its previous LSN is the
+%%   Recovery Version. The recovery transaction has this version.</li>
 %% <li>Each later commit version adds the versions of the time since the
 %%   last commit version, at `versions_per_second' (default 1,000,000). The
 %%   Sequencer adds at least 1, and at most the versions of 5 seconds.</li>
@@ -51,22 +51,30 @@
 %%   epoch.</li>
 %% </ul>
 %%
-%% == Generations ==
+%% == Version limit ==
 %%
-%% A reset of the database ({@link redwall_recovery}, "Reset") starts a new
-%% generation. Every version of a generation is above every version of the
-%% generations before it. The versions of the generation `G' are the versions
-%% above `G * 2^50' and at or below `(G + 1) * 2^50'. The first version of a
-%% database is therefore 1.
+%% The coordinated state has a version limit. The process of an epoch assigns
+%% only versions below it. FoundationDB has no such limit.
 %%
-%% A StorageServer that has not read the reset from the coordinated state still
-%% has the data of the earlier generation. Its version is below every read version
-%% of the new generation, so it does not answer a read from the earlier data.
+%% A reset of the database ({@link redwall_recovery}, "Reset") occurs when no
+%% member of the last epoch runs, so the recovery cannot learn the last version
+%% from a member. The version limit is above that version. The versions after the
+%% reset start above the limit. A StorageServer that has not read the reset
+%% from the coordinated state still has the earlier data. Its version is below
+%% every read version of the new epoch, so it does not answer a read of the new
+%% epoch from that data.
 %%
-%% The recovery does not know the last version of the earlier generation, because
-%% no member of its last epoch runs. The distance of 2^50 versions is more than 35
-%% years at 1,000,000 versions per second. The StorageServer publishes its version
-%% as a signed integer of 64 bits, so a database can have 8,191 resets.
+%% <ul>
+%% <li>The recovery writes the first limit with the log system of the epoch. The
+%%   limit is the first version plus `version_buffer' (default: the versions of 1
+%%   hour).</li>
+%% <li>When less than half of `version_buffer' is left at a commit, the process of
+%%   the epoch proposes the last version plus `version_buffer'. It commits while it
+%%   waits. It uses the new limit after the coordinated state has
+%%   answered.</li>
+%% <li>If the proposal fails, the process proposes again with a commit after 1
+%%   second or later. If the process reaches the limit, it stops.</li>
+%% </ul>
 %%
 %% == Versions in flight ==
 %%
@@ -132,15 +140,12 @@
 -module(redwall_sequencer).
 
 -export([defaults/1, first_version/3, next_version/5]).
--export([generation_start/1, generation/1]).
 
 -type version() :: redwall_cstate:version().
 
-%% See "Generations" in the module documentation.
--define(GENERATION_BITS, 50).
-
 %% @doc The version options with their defaults: `versions_per_second',
-%% `max_versions_in_flight', `max_read_life' and `mvcc_window'.
+%% `max_versions_in_flight', `max_read_life', `mvcc_window' and
+%% `version_buffer'.
 -spec defaults(map()) -> map().
 defaults(Options) ->
     PerSecond = maps:get(versions_per_second, Options, 1000000),
@@ -149,8 +154,14 @@ defaults(Options) ->
         versions_per_second => PerSecond,
         max_versions_in_flight => maps:get(max_versions_in_flight, Options, InFlight),
         max_read_life => maps:get(max_read_life, Options, max(1, 5 * PerSecond)),
-        mvcc_window => maps:get(mvcc_window, Options, default_mvcc_window(PerSecond))
+        mvcc_window => maps:get(mvcc_window, Options, default_mvcc_window(PerSecond)),
+        version_buffer => maps:get(version_buffer, Options, default_version_buffer(PerSecond))
     }.
+
+default_version_buffer(0) ->
+    1000000;
+default_version_buffer(PerSecond) ->
+    3600 * PerSecond.
 
 default_max_versions_in_flight(0) ->
     1000;
@@ -162,26 +173,16 @@ default_mvcc_window(0) ->
 default_mvcc_window(PerSecond) ->
     5 * PerSecond.
 
-%% @doc The first commit version of an epoch of the generation `Generation' with
-%% the Recovery Version `RecoveryVersion'. This is the rule of
-%% `readTransactionSystemState' in the source, except for the generation.
--spec first_version(version(), non_neg_integer(), map()) -> version().
-first_version(0, Generation, _Options) ->
-    generation_start(Generation) + 1;
-first_version(RecoveryVersion, _Generation, Options) ->
+%% @doc The first commit version of an epoch with the Recovery Version
+%% `RecoveryVersion'. `ResetVersion' is the version limit at the last reset of the
+%% database, or 0. This is the rule of `readTransactionSystemState' in
+%% the source, except for the reset.
+-spec first_version(version(), version(), map()) -> version().
+first_version(0, 0, _Options) ->
+    1;
+first_version(RecoveryVersion, ResetVersion, Options) ->
     #{max_versions_in_flight := InFlight} = defaults(Options),
-    RecoveryVersion + maps:get(epoch_gap, Options, InFlight).
-
-%% @doc The version below the first version of the generation. Every version of an
-%% earlier generation is at or below it.
--spec generation_start(non_neg_integer()) -> version().
-generation_start(Generation) ->
-    Generation bsl ?GENERATION_BITS.
-
-%% @doc The generation of a version above 0.
--spec generation(pos_integer()) -> non_neg_integer().
-generation(Version) ->
-    (Version - 1) bsr ?GENERATION_BITS.
+    max(RecoveryVersion, ResetVersion) + maps:get(epoch_gap, Options, InFlight).
 
 %% @doc The commit version after `Last'. `LastTime' is the time of the
 %% assignment of `Last', and `Now' is the time of this assignment, both

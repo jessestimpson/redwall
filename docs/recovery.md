@@ -52,7 +52,7 @@ FoundationDB 7.3, from `fdbserver/ClusterRecovery.actor.cpp`,
 |---|---|
 | Versions for each second | 1,000,000 |
 | A commit version | The last commit version plus the versions of the time since then; at least 1 more, at most 5,000,000 more |
-| The first commit version of an epoch | The Recovery Version plus 100,000,000. If the Recovery Version is 0: 1 in a new database, and G × 2^50 + 1 after G resets. The rule for a reset is not a rule of FoundationDB |
+| The first commit version of an epoch | The Recovery Version plus 100,000,000. If the Recovery Version is 0: 1 in a new database, and the version limit at the reset plus 100,000,000 after a reset. The rule for a reset is not a rule of FoundationDB |
 | The read version | The highest LSN that every member of the epoch has stored; at the start of an epoch, the LSN of the recovery transaction |
 | The MVCC window of the Resolver | 5,000,000 versions |
 
@@ -119,26 +119,41 @@ the cluster has no epoch.
 
 ### Versions after a reset
 
-The generation G of the coordinated state is the number of resets. The versions
-of the generation G are above G × 2^50 and at or below (G + 1) × 2^50. The
-recovery does not know the last version before the reset, because no member of
-the last epoch runs. A fixed distance does not need that version.
+The recovery cannot learn the last version before the reset from a member, because
+no member of the last epoch runs. The coordinated state therefore has a version
+limit. The process of an epoch assigns only versions below the limit, so the
+limit is above every version of the time before the reset. The versions after the
+reset start above the limit.
 
-The distance has these effects:
+1. The recovery writes the first limit with the log system of the epoch. The limit
+   is the first commit version plus `version_buffer`. The default of
+   `version_buffer` is 3,600,000,000 versions, the versions of 1 hour.
+2. When less than half of `version_buffer` is left at a commit, the process of the
+   epoch proposes a limit of its last version plus `version_buffer`. At the default
+   rate of versions, this is at most one write in 30 minutes. A cluster without
+   commits writes no limit.
+3. The process continues to commit while it waits for the coordinated state. It
+   uses the new limit after the answer. After a failed proposal, it proposes
+   again with a commit after 1 second or later.
+4. If the process reaches the limit, it stops. The next epoch keeps every
+   acknowledged record. With the defaults, this needs an outage of the coordinated
+   state of 30 minutes or more with commits in that time.
+5. A reset stores the limit as `reset_version` in the coordinated state. The first
+   commit version after the reset is `reset_version` plus 100,000,000.
+
+The limit has these effects:
 
 - A StorageServer that has not read the reset from the coordinated state still has
-  the data of the earlier generation. Its version is below every read version of
-  the new epoch, so it does not answer a read of the new epoch from that data.
-- A StorageServer that has removed its data has G × 2^50 as its oldest version. A
-  read of a transaction that started before the reset is below that version, and
-  ends with the error `transaction_too_old`.
+  the earlier data. Its version is below every read version of the new epoch, so
+  it does not answer a read of the new epoch from that data.
+- A StorageServer that has removed its data has `reset_version` as its oldest
+  version. A read of a transaction that started before the reset is below that
+  version, and ends with the error `transaction_too_old`.
 - The read version of a transaction that started before the reset is below the MVCC
   window of the Resolver. A transaction with reads therefore does not commit after
   the reset. A transaction without reads can commit.
 
-One generation has the versions of more than 35 years at 1,000,000 versions per
-second. A StorageServer publishes its version as a signed integer of 64 bits, so
-a database can have 8,191 resets.
+FoundationDB has no version limit.
 
 ## Epochs of an earlier version
 

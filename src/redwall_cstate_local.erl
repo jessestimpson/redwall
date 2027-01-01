@@ -91,7 +91,7 @@ handle_cast(_Message, State) ->
 %% count and the owner of any write, so the write of any Sequencer is
 %% accepted. With `elect_cas => false', the coordinated state has the term
 %% of any proposal, so the proposal of any candidate is accepted.
-without_cas({write, Epoch, Owner, _LogSystem, _EndVersion}, CState, {false, _ElectCas}) ->
+without_cas({write, Epoch, Owner, _LogSystem, _EndVersion, _Limit}, CState, {false, _ElectCas}) ->
     CState#{count := Epoch, owner := Owner};
 without_cas({elect, Term, _Pid}, CState, {_Cas, false}) ->
     CState#{controller := {Term, undefined}};

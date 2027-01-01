@@ -65,8 +65,8 @@
 %%   the coordinated state (`redwall_cstate:reset/4'): the coordinated state
 %%   then has no log system, and a generation that is 1 higher.</li>
 %% <li>The recovery continues as the first recovery of a database. The
-%%   first version of the epoch is above every version of the time before
-%%   the reset. See "Generations" in {@link redwall_sequencer}.</li>
+%%   first version of the epoch is above every version of the time before the
+%%   reset. See "Version limit" in {@link redwall_sequencer}.</li>
 %% <li>A StorageServer that joins the epoch, or that reads the higher
 %%   generation, removes its data.</li>
 %% </ol>
@@ -83,8 +83,6 @@
 %%
 %% A transaction that reads, and has a read version of the time before a
 %% reset, does not commit after it: its read version is below the MVCC window.
-%% A StorageServer that has not removed its data yet does not answer a read of
-%% the new epoch, because its version is below the read version.
 %%
 %% == Epochs of an earlier version ==
 %%
@@ -142,8 +140,10 @@
     epoch := redwall_cstate:epoch(),
     log_system := redwall_cstate:log_system(),
     recovery_version := version(),
-    %% The number of resets of the database, with this one.
-    generation := non_neg_integer(),
+    %% The first commit version of the epoch, and the version limit that the
+    %% recovery has written. See `redwall_sequencer'.
+    first_version := version(),
+    version_limit := version(),
     %% Whether the recovery has reset the database. See "Reset".
     reset := boolean(),
     %% Added by the Sequencer.
@@ -157,6 +157,7 @@
 -type ended_epoch() :: #{
     previous := redwall_cstate:epoch() | undefined,
     generation := non_neg_integer(),
+    reset_version := version(),
     recovery_version := version(),
     locked := [pid()],
     silent := [pid()],
@@ -199,8 +200,8 @@ recover(Options = #{coordinators := Coordinators}) ->
 %% Steps 2 and 3.
 -spec end_previous_epoch(redwall_cstate:epoch(), redwall_cstate:state(), map()) ->
     {ok, ended_epoch()} | {error, term()}.
-end_previous_epoch(_Epoch, #{current := undefined, generation := Generation}, _Options) ->
-    {ok, no_previous_epoch(Generation, false)};
+end_previous_epoch(_Epoch, CState = #{current := undefined, generation := Generation}, _Options) ->
+    {ok, no_previous_epoch(Generation, redwall_cstate:reset_version(CState), false)};
 end_previous_epoch(Epoch, CState = #{current := Previous, generation := Generation}, Options) ->
     Members = members(Previous),
     Lock = fun(_Member) -> {lock, Epoch} end,
@@ -216,6 +217,7 @@ end_previous_epoch(Epoch, CState = #{current := Previous, generation := Generati
             {ok, #{
                 previous => maps:get(epoch, Previous),
                 generation => Generation,
+                reset_version => redwall_cstate:reset_version(CState),
                 recovery_version => RecoveryVersion,
                 locked => Locked,
                 silent => Members -- Locked,
@@ -224,10 +226,11 @@ end_previous_epoch(Epoch, CState = #{current := Previous, generation := Generati
             }}
     end.
 
-no_previous_epoch(Generation, IsReset) ->
+no_previous_epoch(Generation, ResetVersion, IsReset) ->
     #{
         previous => undefined,
         generation => Generation,
+        reset_version => ResetVersion,
         recovery_version => 0,
         locked => [],
         silent => [],
@@ -316,17 +319,17 @@ reset(Epoch, Members, CState, Options) ->
         false -> {error, no_replies}
     end.
 
-write_reset(Epoch, Members, #{current := #{epoch := Lost}, generation := Generation}, Timeout, Options) ->
+write_reset(Epoch, Members, #{current := #{epoch := Lost}}, Timeout, Options) ->
     #{coordinators := Coordinators, owner := Owner} = Options,
     case redwall_cstate:reset(Coordinators, Epoch, Owner, Timeout) of
-        ok ->
+        {ok, Generation, ResetVersion} ->
             logger:warning(
                 "redwall: the database is reset. None of the ~b members of the epoch ~b "
                 "runs. The members keep the data in memory, so records of the epoch are "
                 "lost. The epoch ~b starts without data.",
                 [length(Members), Lost, Epoch]
             ),
-            {ok, no_previous_epoch(Generation + 1, true)};
+            {ok, no_previous_epoch(Generation, ResetVersion, true)};
         {error, Reason} ->
             {error, {reset, Reason}}
     end.
@@ -343,6 +346,7 @@ join_members(Epoch, Ended, Options = #{candidates := Candidates}) ->
         epoch => Epoch,
         previous => maps:get(previous, Ended),
         generation => maps:get(generation, Ended),
+        reset_version => maps:get(reset_version, Ended),
         version => maps:get(recovery_version, Ended),
         records => []
     },
@@ -392,14 +396,18 @@ read_records([Member | Rest], After, UpTo) ->
 write_log_system(LogSystem = #{epoch := Epoch}, Ended, Owner, Options) ->
     #{coordinators := Coordinators} = Options,
     Timeout = maps:get(cstate_timeout_ms, Options, ?CSTATE_TIMEOUT_MS),
-    #{end_version := EndVersion} = Ended,
-    case redwall_cstate:write(Coordinators, Epoch, Owner, LogSystem, EndVersion, Timeout) of
+    #{end_version := EndVersion, recovery_version := RecoveryVersion, reset_version := ResetVersion} = Ended,
+    #{version_buffer := Buffer} = redwall_sequencer:defaults(Options),
+    First = redwall_sequencer:first_version(RecoveryVersion, ResetVersion, Options),
+    Limit = First + Buffer,
+    case redwall_cstate:write(Coordinators, Epoch, Owner, LogSystem, EndVersion, Limit, Timeout) of
         ok ->
             {ok, #{
                 epoch => Epoch,
                 log_system => LogSystem,
-                recovery_version => maps:get(recovery_version, Ended),
-                generation => maps:get(generation, Ended),
+                recovery_version => RecoveryVersion,
+                first_version => First,
+                version_limit => Limit,
                 reset => maps:get(reset, Ended)
             }};
         {error, badarg} ->

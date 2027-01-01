@@ -559,9 +559,10 @@ answered that the value differs.
 client of FoundationDB keeps one request for each key, and the watches of a
 database on the key share it.
 
-**Reset of the database.** After a reset of the database (see [Reset after the
-loss of the members](recovery.md#reset-after-the-loss-of-the-members)), the
-future of each watch is ready.
+**Reset of the database.** A reset of the database (see [Reset after the
+loss of the members](recovery.md#reset-after-the-loss-of-the-members)) removes
+every key. The future of a watch on a key with a value is then ready. The future
+of a watch on a key without a value stays not ready until the key has a value.
 
 **End of a watch.** A watch ends when the process that receives its message
 ends. A future of FoundationDB is cancelled when the application drops it.

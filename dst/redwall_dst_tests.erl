@@ -1593,6 +1593,28 @@ no_batch_check_is_found_test_() ->
         ?assert(WriterIndex < Index, Violation)
     end}.
 
+%% Runs with a small version buffer, so the process of an epoch raises the
+%% version limit during a run. 50 seeds without faults and 50 with faults.
+version_limit_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        ok = redwall_dst:reset_stats(),
+        sweep(lists:seq(1, 50), fun(Seed) -> opts(Seed, #{faults => false, mode => small_version_buffer}) end),
+        sweep(lists:seq(51, 100), fun(Seed) -> opts(Seed, #{mode => small_version_buffer}) end),
+        Stats = redwall_dst:stats(),
+        ?debugFmt("version_limit: ~p", [Stats]),
+        ok = write_stats({version_limit, 1}, Stats),
+        ?assert(maps:get(version_limits_raised, Stats, 0) > 20, Stats)
+    end}.
+
+%% A planted defect: the process of an epoch does not compare a version with
+%% the version limit.
+no_version_limit_is_found_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        {Seed, Violation} = first_violation(lists:seq(1, 300), fun(Seed) -> opts(Seed, #{mode => no_version_limit}) end),
+        ?debugFmt("no_version_limit: seed ~p, ~p", [Seed, Violation]),
+        ?assertMatch(#{property := below_version_limit}, Violation)
+    end}.
+
 %% A planted defect: the first commit version of an epoch is the Recovery
 %% Version plus 1. The Resolver of the new epoch has no history, and admits
 %% a transaction that read a key below a write of the previous epoch.

@@ -287,32 +287,19 @@ verify_after(Ms, Watch, Version, Turn) ->
 %% ready if the value differs from the value of the watch. Otherwise the
 %% process sends the watch again with the read version.
 %%
-%% After a reset of the database, the read version is of a later generation
-%% than the version of the watch (see `redwall_sequencer'). The future is then
-%% ready. A read version below the version of the watch also makes the future
-%% ready.
-%%
 %% While the read version is below `Changed', the record `Changed' is not
 %% committed, or a recovery will discard the record.
 verify(Watch = #watch{servers = Servers, key = Key, value = Value}, Version, Turn, Changed) ->
     case redwall_tx:read_latest(Servers, Key) of
-        {ok, ReadVersion, _Current} when ReadVersion < Version ->
-            finish(Watch, ?READY);
         {ok, ReadVersion, _Current} when ReadVersion < Changed ->
             verify_after_low_read_version(Watch, Version, Turn, Changed);
         {ok, _ReadVersion, Current} when Current =/= Value ->
             finish(Watch, ?READY);
         {ok, ReadVersion, _Same} ->
-            case is_same_generation(ReadVersion, Version) of
-                true -> send_to_storage(Watch, ReadVersion, Turn);
-                false -> finish(Watch, ?READY)
-            end;
+            send_to_storage(Watch, ReadVersion, Turn);
         error ->
             verify_after_failed_read(Watch, Version, Turn, Changed)
     end.
-
-is_same_generation(ReadVersion, Version) ->
-    redwall_sequencer:generation(ReadVersion) =:= redwall_sequencer:generation(Version).
 
 verify_after_low_read_version(Watch, Version, Turn, Changed) ->
     case pause(Watch, ?FUTURE_VERSION_RETRY_DELAY_MS) of

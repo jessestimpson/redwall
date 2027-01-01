@@ -202,13 +202,10 @@ versions_test() ->
     ?assertEqual(1007, redwall_sequencer:first_version(7, 0, Options)),
     ?assertEqual(100000007, redwall_sequencer:first_version(7, 0, #{})),
     ?assertEqual(8, redwall_sequencer:first_version(7, 0, #{epoch_gap => 1})),
-    %% The first version after a reset is above every version of the generation
-    %% before. A later epoch continues from the Recovery Version.
-    Start = redwall_sequencer:generation_start(1),
-    ?assertEqual(1 bsl 50, Start),
-    ?assertEqual(Start + 1, redwall_sequencer:first_version(0, 1, Options)),
-    ?assertEqual(Start + 1007, redwall_sequencer:first_version(Start + 7, 1, Options)),
-    ?assertEqual([0, 0, 1, 1, 2], [redwall_sequencer:generation(V) || V <- [1, Start, Start + 1, 2 * Start, 2 * Start + 1]]),
+    %% The first version after a reset is above the version limit at the reset. A
+    %% later epoch continues from the Recovery Version.
+    ?assertEqual(6000, redwall_sequencer:first_version(0, 5000, Options)),
+    ?assertEqual(7007, redwall_sequencer:first_version(6007, 5000, Options)),
     %% Without a clock, each version is the previous one plus 1.
     ?assertEqual({ok, 11}, redwall_sequencer:next_version(10, 0, 5000000, 10, Options)),
     %% No version is 1,000 or more above the read version.
@@ -248,7 +245,7 @@ forward(CState) ->
         {'$gen_call', From, Request} ->
             Reply = gen_server:call(CState, Request),
             case Request of
-                {propose, {write, _, _, _, _}} -> ok;
+                {propose, {write, _, _, _, _, _}} -> ok;
                 _ -> gen_server:reply(From, Reply)
             end,
             forward(CState)

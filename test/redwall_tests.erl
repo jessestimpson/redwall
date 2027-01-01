@@ -434,9 +434,10 @@ watches(Db = {redwall_database, Servers}) ->
         [Db, {redwall_database, Servers#{direct => false}}]
     ).
 
-%% A database before and after a reset. The future of a watch is ready after the
-%% reset, also if the key has no value before and after it. A transaction that
-%% started before the reset does not read the empty database.
+%% A database before and after a reset. The future of a watch on a key with a
+%% value is ready after the reset. The future of a watch on a key without a value
+%% is ready after a change of the key. A transaction that started before the
+%% reset does not read the empty database.
 after_reset({redwall_database, Servers = #{proxy := Proxy1}}) ->
     Current = ets:new(current, [public]),
     true = ets:insert(Current, {proxy, Proxy1}),
@@ -444,7 +445,8 @@ after_reset({redwall_database, Servers = #{proxy := Proxy1}}) ->
     Set = fun(Key, Value) -> redwall:transactional(Db, fun(T) -> redwall:set(T, Key, Value) end) end,
     Get = fun(Key) -> redwall:transactional(Db, fun(T) -> redwall:wait(redwall:get(T, Key)) end) end,
     ok = Set(a, 1),
-    Watch = redwall:watch(Db, missing),
+    Watch = redwall:watch(Db, a),
+    Missing = redwall:watch(Db, missing),
     Tx = redwall:create_transaction(Db),
     ?assertEqual(1, redwall:wait(redwall:get(Tx, a))),
     ?assertNot(redwall:is_ready(Watch)),
@@ -454,17 +456,14 @@ after_reset({redwall_database, Servers = #{proxy := Proxy1}}) ->
     CState = {local, whereis(redwall_tests_cstate)},
     Options = redwall_test_members:options(CState),
     {ok, Proxy2} = redwall_epoch:start(Options#{candidates => redwall_test_members:start(CState, 3)}),
-    {ok, #{reset := true, generation := 1}} = redwall_epoch:recovered(Proxy2),
+    {ok, #{reset := true}} = redwall_epoch:recovered(Proxy2),
     true = ets:insert(Current, {proxy, Proxy2}),
     ?assertEqual(not_found, Get(a)),
     ok = redwall:wait(Watch, [{timeout, 5000}]),
     ?assertError({redwall_error, 1007}, redwall:wait(redwall:get(Tx, b))),
-    %% A watch of the time after the reset is ready after a change only.
-    Later = redwall:watch(Db, missing),
-    timer:sleep(100),
-    ?assertNot(redwall:is_ready(Later)),
+    ?assertNot(redwall:is_ready(Missing)),
     ok = Set(missing, 1),
-    ok = redwall:wait(Later, [{timeout, 5000}]),
+    ok = redwall:wait(Missing, [{timeout, 5000}]),
     exit(Proxy2, kill).
 
 %% The watches of a transaction before its commit.

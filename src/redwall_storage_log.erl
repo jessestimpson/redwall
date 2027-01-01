@@ -155,6 +155,7 @@
     epoch := epoch(),
     previous := epoch() | undefined,
     generation := non_neg_integer(),
+    reset_version := redwall_cstate:version(),
     version := version(),
     records := [record()] | skip
 }.
@@ -417,13 +418,13 @@ handle_join(#{epoch := Epoch}, State = #state{promised = Promised, epoch = Known
     {reply, {error, {locked, Promised}}, State};
 handle_join(_Join, State = #state{copy = Copy}) when Copy =/= undefined ->
     {reply, {error, copying}, State};
-handle_join(Join = #{previous := undefined, generation := Generation}, State) ->
+handle_join(Join = #{previous := undefined, generation := Generation, reset_version := ResetVersion}, State) ->
     #state{version = Version, generation = Known} = State,
     case Version =:= 0 of
         true ->
-            joined(Join, redwall_storage:enter_generation(Generation, State#state{epoch = undefined}));
+            joined(Join, redwall_storage:enter_generation(Generation, ResetVersion, State#state{epoch = undefined}));
         false when is_integer(Known), Generation > Known ->
-            joined(Join, redwall_storage:remove_data(Generation, State));
+            joined(Join, redwall_storage:remove_data(Generation, ResetVersion, State));
         false ->
             {reply, {error, not_empty}, State}
     end;
