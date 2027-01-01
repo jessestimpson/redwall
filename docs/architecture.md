@@ -3,7 +3,10 @@
 In FoundationDB, consensus is not on the commit path. The Coordinators store
 a small record, the coordinated state. Every other part of the transaction
 system is created again in each epoch (paper, sections 2.3.4 and 2.3.5).
-redwall keeps this design.
+redwall keeps this design, with one addition: the process of an epoch raises a
+version limit in the coordinated state from time to time. A commit does not wait
+for this write. If the process reaches the limit, it stops. See
+[Versions after a reset](recovery.md#versions-after-a-reset).
 
 | Role in the paper | Function | In redwall |
 |---|---|---|
@@ -117,6 +120,7 @@ redwall that is not in the paper.
 | Processes of an epoch | The Sequencer, the Resolver and the Proxy are one process. See [One process for an epoch](#one-process-for-an-epoch) | One process for each role |
 | Resolvers | One Resolver handles every key | Several Resolvers divide the key space |
 | Commit versions | Rise with the elapsed time only | Stay near the time of the wall clock |
+| Limit of the commit versions (*) | The process of an epoch assigns only versions below a limit in the coordinated state, and raises the limit before it reaches it | None |
 | Batch of commits | The time is fixed, and the batch has no limit in bytes | The time changes with the load |
 | Limit of the commit rate (*) | None. A commit waits for every member, and a member limits its records while a follower is behind | The Ratekeeper limits the transactions from the lag of the StorageServers |
 | Confirmation of the epoch | For each request of a read version | Once for a batch of requests |

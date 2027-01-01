@@ -135,13 +135,18 @@ This is possible because Redwall needs consensus only for the coordinated
 state, which is one small record:
 
 - Redwall writes the record in a recovery, in the election of a
-  ClusterController, and when the list of the StorageServers changes.
+  ClusterController, and when the list of the StorageServers changes. While
+  the cluster commits, it also writes a version limit to the record, at most
+  once in 30 minutes with the defaults.
 - Each worker, candidate and StorageServer reads the record at an
   interval. The default is 1 s for a worker and a candidate, and 5 s for
   a StorageServer that follows an epoch. A process that waits for an
   epoch reads more often.
-- Commits do not hit the coordinators, so transactions are resolved and
-  applied without touching your consensus database.
+- A commit does not wait for the coordinators. If your consensus database is
+  not available, commits continue for 30 to 60 minutes with the defaults, if
+  no recovery is necessary in that time. Commits then stop until the database
+  is available. See [Versions after a
+  reset](docs/recovery.md#versions-after-a-reset).
 
 [redwall_postgres](coordinators/redwall_postgres) keeps
 the record in one row of a PostgreSQL database. You can add it to the

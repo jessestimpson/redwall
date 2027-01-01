@@ -11,12 +11,14 @@
 %% In redwall, a backend stores the coordinated state
 %% (`redwall_cstate_backend'). This module has the rules of the
 %% coordinated state (`initial/0' and `transition/2'), which every backend
-%% applies, and the client (`read/2', `lock/4', `write/6' and `elect/4').
+%% applies, and the client (`read/2', `lock/4', `write/7',
+%% `raise_version_limit/4' and `elect/4').
 %% FoundationDB uses Active Disk Paxos on the Coordinators. The
 %% applications in the directory `coordinators/' use the replicated log of
 %% a consensus library, for example `redwall_peace'. This is the only use
 %% of consensus in redwall: no commit of a transaction goes through the
-%% backend.
+%% backend. The process of an epoch raises the version limit through the
+%% backend, so commits continue for a limited time without the backend.
 %%
 %% == State ==
 %%

@@ -225,7 +225,7 @@
 -export_type([options/0, arg/0]).
 
 %% A recovery and an election of a ClusterController wait for a leader of the
-%% coordinators. A commit does not use the coordinators, so an election
+%% coordinators. A commit does not wait for the coordinators, so an election
 %% without a failure delays no commit.
 -define(ELECTION_TIMEOUT_MS, 300).
 

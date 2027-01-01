@@ -243,6 +243,19 @@ of the watch after `watch_timeout_ms`.
 
 ## Coordinators
 
+### Commits without the coordinated state
+
+Commits continue for a limited time while the coordinated state is not available,
+for example while a majority of the coordinators does not run. The process of an
+epoch assigns only versions below the version limit of the coordinated state. With
+the default `version_buffer` and commits all the time, the process reaches the limit
+after 30 to 60 minutes and stops. The cluster then has no epoch until the coordinated
+state is available. The next epoch keeps every acknowledged commit. See
+[Versions after a reset](recovery.md#versions-after-a-reset).
+
+A recovery needs the coordinated state at once. If a member stops in that time,
+commits stop until the coordinated state is available.
+
 ### Start and stop
 
 The application starts the coordinator of a node, and does not form the
@@ -284,7 +297,7 @@ This needs peace at commit `2cdddf0` or later.
 
 | Backend | Limitation | Section of [cluster.md](cluster.md) |
 |---|---|---|
-| `redwall_postgres` | Needs a PostgreSQL server that does not lose an acknowledged commit. With synchronous replication, recoveries and elections wait while no synchronous standby server runs. Has one connection for each cluster on a node | "Coordinated state in PostgreSQL" |
+| `redwall_postgres` | Needs a PostgreSQL server that does not lose an acknowledged commit. With synchronous replication, recoveries and elections wait while no synchronous standby server runs, and commits continue for a limited time. Has one connection for each cluster on a node | "Coordinated state in PostgreSQL" |
 | `redwall_erlfdb` | Keeps the coordinated state in one value, which has at most 100,000 bytes | "Coordinated state in FoundationDB" |
 | `redwall_ra` | Has no function that changes its coordinators. Its machine has one version | "Coordinated state in ra" |
 

@@ -534,15 +534,18 @@ role without that privilege needs a table that exists. See
 [redwall_postgres](../coordinators/redwall_postgres/src/redwall_postgres.erl).
 
 **Stop of PostgreSQL.** A cluster can start while PostgreSQL does not run. It
-has no epoch until PostgreSQL runs. Commits continue while PostgreSQL does not
-run. A recovery and an election wait for PostgreSQL.
+has no epoch until PostgreSQL runs. If PostgreSQL stops later, commits continue
+for a limited time: 30 to 60 minutes with the defaults. The process of the epoch
+then reaches its version limit and stops, and the cluster has no epoch until
+PostgreSQL runs. See [Versions after a reset](recovery.md#versions-after-a-reset). A
+recovery and an election wait for PostgreSQL.
 
 **Synchronous replication.** If `synchronous_standby_names` is not empty, each
 read and each change of the coordinated state waits for the standby server. A
 read therefore never returns a change that a failover can lose. A primary
 server that a failover has replaced gives `{error, timeout}`. While no
-synchronous standby server runs, a recovery and an election wait, as after a
-stop of PostgreSQL. On one computer, a read took 0.16 ms with the wait and
+synchronous standby server runs, a recovery and an election wait, and commits
+continue for a limited time, as after a stop of PostgreSQL. On one computer, a read took 0.16 ms with the wait and
 0.05 ms without it.
 
 **Settings.** The connection uses the isolation level `read committed`, and
@@ -604,8 +607,9 @@ same cluster. `redwall_erlfdb:key/1` returns the key in FoundationDB. Without
 client.
 
 **Stop of FoundationDB.** A cluster can start while FoundationDB does not run.
-It has no epoch until FoundationDB runs. Commits of redwall continue while
-FoundationDB does not run. A recovery and an election wait for FoundationDB.
+It has no epoch until FoundationDB runs. If FoundationDB stops later, commits of
+redwall continue for a limited time, as after a stop of PostgreSQL. A recovery and
+an election wait for FoundationDB.
 
 **Size.** A value of FoundationDB has at most 100,000 bytes. A larger
 coordinated state gives `{error, {erlfdb_error, 2103, Message}}`. Its size
