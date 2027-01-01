@@ -309,8 +309,12 @@
 %%   another node.</li>
 %% <li>If no StorageServer gave a result, the read sends a message to each
 %%   StorageServer in the order, with the StorageServers on the node of
-%%   the caller first. The StorageServer process
-%%   waits for the read version. The read has 5 seconds in total, in equal
+%%   the caller first. A StorageServer that is behind, for example after its
+%%   start, answers at once that it is behind, and the read continues with the
+%%   next one. Another StorageServer process
+%%   waits for the read version. If no StorageServer gave a result, the read
+%%   sends a message to each StorageServer that is behind, and waits. The read
+%%   has 5 seconds in total, in equal
 %%   parts for the StorageServers. When a StorageServer is not alive, or
 %%   does not answer in its part of the time, the read continues with the
 %%   next one.</li>
@@ -328,9 +332,9 @@
 %% next StorageServer after a failed delivery and after `process_behind',
 %% and returns `future_version' and `transaction_too_old' to the caller.
 %% redwall has no model of the latency and no second request. A
-%% StorageServer of redwall does not answer `future_version', so the
-%% client continues with the next StorageServer after its part of the
-%% time.
+%% StorageServer of redwall does not answer `future_version'. If a
+%% StorageServer that is not behind does not answer, the client continues
+%% with the next StorageServer after its part of the time.
 %%
 %% == Errors ==
 %%

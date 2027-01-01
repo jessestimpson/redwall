@@ -153,7 +153,9 @@ same way (`fetchKeys` of `fdbserver/storageserver.actor.cpp`).
 
 **Limitations.** A copy has every key of the member, and the member keeps the
 versions and the records above the version of the copy for the time of the
-copy. The follower answers `{error, not_ready}` to a read during the copy.
+copy. The follower does not have the version of a read during the copy. A client reads
+from another StorageServer, and waits for the follower only if no other
+StorageServer answers.
 
 ## Known Committed Version
 

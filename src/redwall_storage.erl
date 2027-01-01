@@ -410,7 +410,7 @@
 -export([start/1, start_link/1, stop/1]).
 -export([read/3, read/4, read_with_version/4, info/1]).
 -export([read_range/4, read_range/5, read_range_with_version/5]).
--export([handle/1, kept_handle/1, forget_handle/1, read_direct/3, request/3, versions/1]).
+-export([handle/1, kept_handle/1, forget_handle/1, read_direct/3, request/3, request_unless_behind/3, versions/1]).
 -export([select/4, select_rows/2, scan/4, watch_value/5, watch_request/4]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
 %% For `redwall_storage_log'.
@@ -675,6 +675,14 @@ watch_request(Storage, Key, Value, Version) ->
 -spec request(gen_server:server_ref(), query(), version()) -> gen_server:request_id().
 request(Storage, Query, Version) ->
     gen_server:send_request(Storage, request_message(Query, Version)).
+
+%% @doc Sends the query as `request/3' does. If the StorageServer has not applied
+%% `Version' and is behind, the answer is `{error, behind}', without a wait for the
+%% version. A StorageServer is behind if it copies its data from a member, or if it
+%% is not a member of an epoch and has not received the last record of the epoch.
+-spec request_unless_behind(gen_server:server_ref(), query(), version()) -> gen_server:request_id().
+request_unless_behind(Storage, Query, Version) ->
+    gen_server:send_request(Storage, {unless_behind, Version, request_message(Query, Version)}).
 
 request_message({key, Key}, Version) ->
     {read, Key, Version};
@@ -1022,6 +1030,11 @@ handle_call({scan, Lower, Upper, Options, Version}, From, State) ->
     read_at({scan, Lower, Upper, Options}, Version, From, State);
 handle_call({select, Begin, End, MatchSpec, Limit, Version}, From, State) ->
     read_at({select, Begin, End, MatchSpec, Limit}, Version, From, State);
+handle_call({unless_behind, Version, Request}, From, State = #state{version = Applied}) ->
+    case Version > Applied andalso is_behind(State) of
+        true -> {reply, {error, behind}, State};
+        false -> handle_call(Request, From, State)
+    end;
 handle_call({watch, Key, Value, Version}, From, State) ->
     {noreply, redwall_storage_watches:add(Key, Value, Version, From, State)};
 handle_call(handle, _From, State) ->
@@ -1036,6 +1049,22 @@ handle_call(stop, _From, State) ->
     {stop, normal, ok, State};
 handle_call(Request, From, State) ->
     redwall_storage_log:handle(Request, From, State).
+
+%% Whether the StorageServer needs more than the next records for a read version of
+%% the Proxy. A member receives every record from the process of the epoch, and
+%% `caught_up' is for a follower only. With `system' undefined and an epoch in
+%% `joined', the StorageServer has joined an epoch and has not read it from the
+%% coordinated state yet.
+is_behind(#state{wait = false}) ->
+    false;
+is_behind(#state{copy = Copy}) when Copy =/= undefined ->
+    true;
+is_behind(#state{caught_up = true}) ->
+    false;
+is_behind(#state{system = undefined, joined = Joined}) ->
+    Joined =:= undefined;
+is_behind(#state{system = #{epoch := Epoch}, joined = Joined}) ->
+    Joined =/= Epoch.
 
 %% Answers a read at `Version', or keeps the read until the StorageServer
 %% has the version.

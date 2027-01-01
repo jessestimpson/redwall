@@ -58,10 +58,14 @@ several, and each of them has every key:
    [Handles of the StorageServers](#handles-of-the-storageservers).
 3. If no StorageServer on the node has applied the read version, the
    read sends a message to each StorageServer in the order, on any
-   node. The StorageServer process waits for the version. The read has
-   5 seconds in total, in equal parts for the StorageServers. When a
+   node. A StorageServer that is behind, for example after its start,
+   answers at once that it is behind, and the read continues with the
+   next one. Another StorageServer process waits for the version. When a
    StorageServer is not alive or does not answer in its part of the
    time, the read continues with the next one.
+4. If no StorageServer gave a result, the read sends a message to each
+   StorageServer that is behind, and waits for the version. The read has
+   5 seconds in total, in equal parts for the StorageServers.
 
 A read that waits for a process returns a future, as in erlfdb. See
 [Futures](#futures).

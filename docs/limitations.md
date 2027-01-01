@@ -205,7 +205,8 @@ has no limit of rows. A read copies each value from the ETS table to the
 StorageServer, and from the StorageServer to the client.
 
 A read by message waits for its part of the 5 seconds at a StorageServer
-that is behind or cut off, before it continues with the next StorageServer.
+that is cut off, before it continues with the next StorageServer. A
+StorageServer that is cut off does not know that it is behind.
 The client has no record of the StorageServers that did not answer an
 earlier read.
 

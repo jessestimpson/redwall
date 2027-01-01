@@ -1093,7 +1093,7 @@ read_at_version(Table, Query, Version) ->
         none ->
             {Here, Others} = lists:partition(fun is_on_this_node/1, Storages),
             Timeout = ?TIMEOUT_MS div length(Storages),
-            read_by_message(Here ++ Others, Query, Version, Timeout, ?PROCESS_BEHIND)
+            read_by_message(Here ++ Others, [], Query, Version, Timeout, ?PROCESS_BEHIND)
     end.
 
 %% The StorageServers of the database, in the order of this read version.
@@ -1176,24 +1176,48 @@ is_on_this_node(_Other) ->
 
 %% Sends the read to each StorageServer in the order, until one of them
 %% answers. `Code' is the error for the case that none answers.
-read_by_message([], _Query, _Version, _Timeout, Code) ->
+%%
+%% A StorageServer that is behind answers at once. `Behind' has these StorageServers.
+%% The read waits for them only if no other StorageServer has answered it.
+read_by_message([], [], _Query, _Version, _Timeout, Code) ->
     error({redwall_error, Code});
-read_by_message([Storage | Storages], Query, Version, Timeout, Code) ->
-    Request = redwall_storage:request(Storage, Query, Version),
+read_by_message([], Behind, Query, Version, Timeout, Code) ->
+    wait_by_message(lists:reverse(Behind), Query, Version, Timeout, Code);
+read_by_message([Storage | Storages], Behind, Query, Version, Timeout, Code) ->
+    Request = redwall_storage:request_unless_behind(Storage, Query, Version),
     redwall_future:request(Request, Timeout, fun
-        ({reply, {error, transaction_too_old}}) ->
-            error({redwall_error, ?TRANSACTION_TOO_OLD});
-        ({reply, {error, badarg}}) ->
-            error(badarg);
-        ({reply, {error, _Reason}}) ->
-            read_by_message(Storages, Query, Version, Timeout, Code);
-        ({reply, Result}) ->
-            {done, Result};
-        (timeout) ->
-            read_by_message(Storages, Query, Version, Timeout, ?FUTURE_VERSION);
-        ({error, _Reason}) ->
-            read_by_message(Storages, Query, Version, Timeout, Code)
+        ({reply, {error, behind}}) ->
+            read_by_message(Storages, [Storage | Behind], Query, Version, Timeout, Code);
+        (Answer) ->
+            read_answer(Answer, Code, fun(Next) -> read_by_message(Storages, Behind, Query, Version, Timeout, Next) end)
     end).
+
+%% Sends the read to each StorageServer that is behind, and waits for the version.
+wait_by_message([], _Query, _Version, _Timeout, Code) ->
+    error({redwall_error, Code});
+wait_by_message([Storage | Storages], Query, Version, Timeout, Code) ->
+    Request = redwall_storage:request(Storage, Query, Version),
+    redwall_future:request(Request, Timeout, fun(Answer) ->
+        read_answer(Answer, Code, fun(Next) -> wait_by_message(Storages, Query, Version, Timeout, Next) end)
+    end).
+
+%% The result of a read from the answer of one StorageServer. `Continue' sends the read
+%% to the next StorageServer, and has the error for the case that none answers.
+read_answer(Answer, Code, Continue) ->
+    case Answer of
+        {reply, {error, transaction_too_old}} ->
+            error({redwall_error, ?TRANSACTION_TOO_OLD});
+        {reply, {error, badarg}} ->
+            error(badarg);
+        {reply, {error, _Reason}} ->
+            Continue(Code);
+        {reply, Result} ->
+            {done, Result};
+        timeout ->
+            Continue(?FUTURE_VERSION);
+        {error, _Reason} ->
+            Continue(Code)
+    end.
 
 %% The read version of the transaction. The first operation asks the Proxy,
 %% through the read version batcher of the node if the database has one.

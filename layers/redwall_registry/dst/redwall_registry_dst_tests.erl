@@ -131,7 +131,7 @@ not_formed_test_() ->
 %% this state.
 only_member_test_() ->
     {timeout, ?TIMEOUT, fun() ->
-        Stats = sweep("only member", [323, 387, 445, 467, 1217], #{restart_at_end => false}),
+        Stats = sweep("only member", [33, 323, 387, 445, 635], #{restart_at_end => false}),
         ?assertEqual(5, maps:get(only_member, Stats, 0), Stats)
     end}.
 
@@ -141,7 +141,7 @@ only_member_test_() ->
 %% to 600 did. A change of the processes of a cluster changes these seeds.
 lease_ends_test_() ->
     {timeout, ?TIMEOUT, fun() ->
-        sweep("lease ends", [51, 70, 75, 121, 128, 133, 144, 155, 156, 166, 207, 219, 252, 255, 268, 405, 421, 422, 430, 444, 445, 454, 487, 501, 546, 565], #{})
+        sweep("lease ends", [51, 70, 75, 128, 138, 144, 148, 166, 207, 252, 255, 269, 356, 405, 421, 422, 430, 444, 445, 487, 501, 546, 565], #{})
     end}.
 
 %% Runs with faults and kills of `redwall_registry_monitor' and
