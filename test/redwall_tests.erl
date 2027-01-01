@@ -727,10 +727,18 @@ replica_behind({redwall_database, Servers = #{storage := First}}) ->
         end,
         lists:seq(1, 4)
     ),
-    %% By message, the read waits for one half of 5 seconds at the
-    %% StorageServer that is behind, when that one is the first of the
-    %% order.
-    ?assertEqual(4, redwall:transactional(Message, fun(Tx) -> redwall:wait(redwall:get(Tx, a)) end)),
+    %% By message, each read has the result of the first StorageServer without a
+    %% wait for the StorageServer that is behind. The read versions differ, so
+    %% reads start at each of the two.
+    lists:foreach(
+        fun(N) ->
+            ok = redwall:transactional(Message, fun(Tx) -> redwall:set(Tx, a, N) end),
+            {Time, Value} = timer:tc(fun() -> redwall:transactional(Message, fun(Tx) -> redwall:wait(redwall:get(Tx, a)) end) end),
+            ?assertEqual(N, Value),
+            ?assert(Time < 1000000)
+        end,
+        lists:seq(5, 16)
+    ),
     Alone = redwall:open(Servers#{storage := Behind}),
     Tx = redwall:create_transaction(Alone),
     ok = redwall:set_read_version(Tx, redwall:transactional(Db, fun(T) -> redwall:wait(redwall:get_read_version(T)) end)),

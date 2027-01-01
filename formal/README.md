@@ -224,10 +224,10 @@ Trace validation checks that a run of the code is a behaviour of
 
 | Runs | Seeds | Actions of the model | Confirmations | StorageServers | `Persist` | `Follow` | `Tail` | `Copy` |
 |---|---|---|---|---|---|---|---|---|
-| No faults | 40 | 34,188 | 2,819 | 160 | 8,251 | 45 | 868 | 0 |
-| Faults | 100 | 36,550 | 2,838 | 552 | 6,150 | 768 | 1,858 | 49 |
-| ClusterControllers and faults | 40 | 14,501 | 1,090 | 203 | 2,455 | 259 | 335 | 23 |
-| A peace cluster and faults | 40 | 13,104 | 1,066 | 219 | 2,183 | 244 | 787 | 39 |
+| No faults | 40 | 34,039 | 2,816 | 160 | 8,219 | 60 | 913 | 0 |
+| Faults | 100 | 35,713 | 2,754 | 549 | 5,949 | 763 | 1,865 | 31 |
+| ClusterControllers and faults | 40 | 14,101 | 1,086 | 203 | 2,369 | 229 | 309 | 24 |
+| A peace cluster and faults | 40 | 13,528 | 1,080 | 226 | 2,287 | 268 | 781 | 41 |
 
 A run has 3 to 5 StorageServers, and more after a kill. `Stores` of
 `TraceRecovery.tla` has every StorageServer of the run. TLC checks the
@@ -239,7 +239,7 @@ invariants `Durable`, `UniqueVersions`, `KcvSound`, `ReadVersionOrder`,
 | Planted defect | First seed that TLC rejects | Rejected action |
 |---|---|---|
 | `ack_early` | 1 | `Ack`: not every member of the epoch has persisted the LSN |
-| `no_cas` | 7 | `EndEpoch` of epoch 2, the first action of the trace |
+| `no_cas` | 6 | The recovery count of the coordinated state decreases, which no action of the model does |
 | `no_report` | 1 | `Ack`: the read version of the code is not the read version of the model |
 | `no_push_order`, in the runs of `disconnects_test_` | 1 | A StorageServer whose log has a record and does not have the previous record |
 | `no_confirm` | 1 | `ReadDone`: a member has not confirmed the epoch |
@@ -297,14 +297,14 @@ model to the time of the virtual clock.
 
 | Runs | Seeds | Actions of the model | `Receive` | `JobCommit` |
 |---|---|---|---|---|
-| No faults | 30 | 33,972 | 5,271 | 60 |
-| Cuts of a worker node | 100 | 341,203 | 35,265 | 301 |
-| Every fault | 100 | 119,711 | 10,084 | 346 |
-| Partitions between ClusterController nodes | 50 | 61,573 | 5,273 | 197 |
-| Cuts of a worker node, and calls of `redwall_session:close/2` | 50 | 153,374 | 13,216 | 261 |
-| Every fault, and calls of `redwall_session:close/2` | 50 | 56,203 | 3,725 | 203 |
+| No faults | 30 | 32,927 | 5,176 | 60 |
+| Cuts of a worker node | 100 | 333,253 | 33,286 | 310 |
+| Every fault | 100 | 119,183 | 9,802 | 355 |
+| Partitions between ClusterController nodes | 50 | 60,434 | 4,907 | 189 |
+| Cuts of a worker node, and calls of `redwall_session:close/2` | 50 | 149,943 | 13,221 | 255 |
+| Every fault, and calls of `redwall_session:close/2` | 50 | 55,973 | 3,594 | 196 |
 
-The last two rows have 268 `Close` actions and 257 `ReceiveClosed` actions.
+The last two rows have 261 `Close` actions and 250 `ReceiveClosed` actions.
 
 The runs also have 5 planted defects, which TLC must reject. The
 seeds are the results of 2026-12-31:
@@ -328,7 +328,7 @@ Limitations:
   state had since the start of the read.
 - A commit is placed at the step in which the harness sees that the
   record is committed.
-- The 380 traces have 2 `ZombieCommit` actions. No trace has the action `Restart`.
+- The 380 traces have 3 `ZombieCommit` actions. No trace has the action `Restart`.
 - The trace does not have the transactions of the clients, the owned keys,
   the ownership rows, the end records or the cleanup.
 - A message that is lost stays in flight in the model.
