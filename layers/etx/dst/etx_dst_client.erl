@@ -5,7 +5,7 @@
 -include_lib("redwall/include/redwall_eta.hrl").
 
 -export([node/1, setup/1, op/3, final/2, kill/2, kill_if_safe/2, alone_first/2, alone_second/3, idle_node/4, idle_check/2]).
--export([accounts/0, total/0]).
+-export([accounts/0, total/0, registered/1, storage_server/0]).
 
 %% The 4 accounts and their sum.
 accounts() -> [{acct, I} || I <- [1, 2, 3, 4]].
@@ -24,6 +24,21 @@ node(Tab) ->
     true = ets:insert(Tab, {{started, node()}, true}),
     receive
         stop -> ok
+    end.
+
+%% The process with the registered name `Name' on the simulated node of the
+%% caller, or `undefined'. The harness is not compiled with the parse transform
+%% of eta, so it uses this function in the place of `erlang:whereis/1'.
+registered(Name) ->
+    whereis(Name).
+
+%% The StorageServer of the simulated node of the caller, or `undefined'.
+storage_server() ->
+    try etx_cluster:storage(default) of
+        Pid when is_pid(Pid) -> Pid;
+        _StorageServersOfOtherNodes -> undefined
+    catch
+        error:badarg -> undefined
     end.
 
 %% Kills the node `Victim', and records the kill in the table of the run.

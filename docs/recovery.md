@@ -52,7 +52,7 @@ FoundationDB 7.3, from `fdbserver/ClusterRecovery.actor.cpp`,
 |---|---|
 | Versions for each second | 1,000,000 |
 | A commit version | The last commit version plus the versions of the time since then; at least 1 more, at most 5,000,000 more |
-| The first commit version of an epoch | The Recovery Version plus 100,000,000; 1 if the Recovery Version is 0 |
+| The first commit version of an epoch | The Recovery Version plus 100,000,000. If the Recovery Version is 0: 1 in a new database, and the version limit at the reset plus 100,000,000 after a reset. The rule for a reset is not a rule of FoundationDB |
 | The read version | The highest LSN that every member of the epoch has stored; at the start of an epoch, the LSN of the recovery transaction |
 | The MVCC window of the Resolver | 5,000,000 versions |
 
@@ -92,8 +92,9 @@ The steps of a reset are:
 2. If every member is lost, the recovery removes
    every log system from the coordinated state and raises its
    generation.
-3. The recovery continues as the first recovery of a database, and the
-   versions start again.
+3. The recovery continues as the first recovery of a database. The first
+   version of the epoch is above every version of the time before the reset. See
+   "Versions after a reset".
 4. A StorageServer that joins the epoch, or that reads the higher generation,
    removes its data.
 
@@ -115,9 +116,44 @@ the cluster has no epoch.
   records. A recovery from that data is not built. See
   [ROADMAP.md](../ROADMAP.md).
 - FoundationDB has no reset, because its LogServers write to disk.
-- The Resolver rejects a transaction with a read version at or above its
-  commit version, so a transaction of the time before a reset does not
-  commit after it.
+
+### Versions after a reset
+
+The recovery cannot learn the last version before the reset from a member, because
+no member of the last epoch runs. The coordinated state therefore has a version
+limit. The process of an epoch assigns only versions below the limit, so the
+limit is above every version of the time before the reset. The versions after the
+reset start above the limit.
+
+1. The recovery writes the first limit with the log system of the epoch. The limit
+   is the first commit version plus `version_buffer`. The default of
+   `version_buffer` is 3,600,000,000 versions, the versions of 1 hour.
+2. When less than half of `version_buffer` is left at a commit, the process of the
+   epoch proposes a limit of its last version plus `version_buffer`. At the default
+   rate of versions, this is at most one write in 30 minutes. A cluster without
+   commits writes no limit.
+3. The process continues to commit while it waits for the coordinated state. It
+   uses the new limit after the answer. After a failed proposal, it proposes
+   again with a commit after 1 second or later.
+4. If the process reaches the limit, it stops. The next epoch keeps every
+   acknowledged record. With the defaults, this needs an outage of the coordinated
+   state of 30 minutes or more with commits in that time.
+5. A reset stores the limit as `reset_version` in the coordinated state. The first
+   commit version after the reset is `reset_version` plus 100,000,000.
+
+The limit has these effects:
+
+- A StorageServer that has not read the reset from the coordinated state still has
+  the earlier data. Its version is below every read version of the new epoch, so
+  it does not answer a read of the new epoch from that data.
+- A StorageServer that has removed its data has `reset_version` as its oldest
+  version. A read of a transaction that started before the reset is below that
+  version, and ends with the error `transaction_too_old`.
+- The read version of a transaction that started before the reset is below the MVCC
+  window of the Resolver. A transaction with reads therefore does not commit after
+  the reset. A transaction without reads can commit.
+
+FoundationDB has no version limit.
 
 ## Epochs of an earlier version
 

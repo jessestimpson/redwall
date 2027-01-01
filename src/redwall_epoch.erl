@@ -249,6 +249,9 @@
 %% `stamp_index => false' plants a fourth defect: each versionstamp has the
 %% index 0, so two transactions of one batch have one versionstamp.
 %%
+%% `check_version_limit => false' plants a fifth defect: the process assigns
+%% versions at and above the version limit of the coordinated state.
+%%
 %% The options of {@link redwall_recovery}, of
 %% {@link redwall_sequencer:defaults/1} and of
 %% {@link redwall_resolver:resolve/4} are options of the process too.
@@ -260,6 +263,7 @@
     report => boolean(),
     confirm => boolean(),
     stamp_index => boolean(),
+    check_version_limit => boolean(),
     %% The time of a batch in milliseconds, and the highest number of
     %% transactions in a batch.
     batch_ms => non_neg_integer(),
@@ -366,6 +370,12 @@
     last = 0 :: version(),
     last_time = 0 :: integer(),
     live = 0 :: version(),
+    %% The version limit that the coordinated state has, the monitor of the
+    %% process that proposes a higher limit, and the earliest time of the next
+    %% proposal in microseconds. See "Version limit" in `redwall_sequencer'.
+    limit = 0 :: version(),
+    raising :: reference() | undefined,
+    raise_after :: integer() | undefined,
     %% The state of the Resolver.
     history :: redwall_resolver:history() | undefined,
     epoch :: redwall_cstate:epoch() | undefined,
@@ -413,6 +423,10 @@
 
 -define(TIMEOUT_MS, 5000).
 -define(RECOVERY_TIMEOUT_MS, 10000).
+%% The time limit of a proposal of a version limit, and the shortest time
+%% between two proposals.
+-define(RAISE_TIMEOUT_MS, 5000).
+-define(RAISE_RETRY_US, 1000000).
 
 %% @doc Starts the process of a new epoch, without a link to the caller.
 %% The function returns before the recovery ends. If the recovery fails,
@@ -572,8 +586,7 @@ init(Options) ->
 handle_continue(recover, State = #state{options = Options}) ->
     maybe
         {ok, Recovered} ?= redwall_recovery:recover(Options),
-        #{recovery_version := RecoveryVersion} = Recovered,
-        First = redwall_sequencer:first_version(RecoveryVersion, Options),
+        #{first_version := First} = Recovered,
         ok ?= recovery_transaction(Recovered, First),
         {noreply, start_epoch(Recovered, First, State)}
     else
@@ -615,6 +628,7 @@ start_epoch(Recovered, First, State = #state{options = Options}) ->
     #{
         epoch := Epoch,
         recovery_version := RecoveryVersion,
+        version_limit := Limit,
         log_system := #{members := Members}
     } = Recovered,
     #{mvcc_window := Window} = redwall_sequencer:defaults(Options),
@@ -628,6 +642,7 @@ start_epoch(Recovered, First, State = #state{options = Options}) ->
         kcv = RecoveryVersion,
         last = First,
         last_time = now_us(),
+        limit = Limit,
         live = First,
         history = History
     }.
@@ -704,6 +719,8 @@ handle_info({push_timeout, LSN}, State = #state{commits = Commits}) ->
         _Committed ->
             {noreply, State}
     end;
+handle_info({'DOWN', Monitor, process, _Pid, Result}, State = #state{raising = Monitor}) ->
+    {noreply, limit_raised(Result, State)};
 handle_info({confirm_timeout, Id}, State = #state{reads = Reads}) when is_map_key(Id, Reads) ->
     fail({shutdown, {member, read_version, confirm_timeout}}, State);
 handle_info({confirm_timeout, _Id}, State) ->
@@ -760,11 +777,53 @@ close_batch(State = #state{batch = OpenBatch, batch_timer = Timer}) ->
     #state{options = Options, last = Last, last_time = LastTime, live = Live} = Closed,
     case redwall_sequencer:next_version(Last, LastTime, ClosedAt, Live, Options) of
         {ok, LSN} ->
-            resolve_batch(LSN, Batch, ClosedAt, Closed);
+            case is_below_limit(LSN, Closed) of
+                true -> resolve_batch(LSN, Batch, ClosedAt, raise_limit(LSN, ClosedAt, Closed));
+                false -> no_version(version_limit, Batch, Closed)
+            end;
         {error, Reason} ->
-            Commits = (Closed#state.commits)#{0 => unassigned_commit(Batch)},
-            fail({shutdown, {sequencer, Reason}}, Closed#state{commits = Commits})
+            no_version(Reason, Batch, Closed)
     end.
+
+no_version(Reason, Batch, State = #state{commits = Commits}) ->
+    fail({shutdown, {sequencer, Reason}}, State#state{commits = Commits#{0 => unassigned_commit(Batch)}}).
+
+%% `check_version_limit => false' is a planted defect.
+is_below_limit(LSN, #state{limit = Limit, options = Options}) ->
+    LSN < Limit orelse not maps:get(check_version_limit, Options, true).
+
+%% Proposes a higher version limit if less than half of the buffer is left. The
+%% proposal waits for the coordinated state, so another process sends it.
+raise_limit(LSN, Now, State = #state{raising = undefined, limit = Limit, raise_after = After}) when
+    After =:= undefined; Now >= After
+->
+    #state{options = Options = #{coordinators := Coordinators}, epoch = Epoch} = State,
+    #{version_buffer := Buffer} = redwall_sequencer:defaults(Options),
+    case 2 * (Limit - LSN) < Buffer of
+        true ->
+            Higher = LSN + Buffer,
+            {_Pid, Monitor} = spawn_monitor(fun() ->
+                exit({version_limit, Higher, propose_limit(Coordinators, Epoch, Higher)})
+            end),
+            State#state{raising = Monitor, raise_after = Now + ?RAISE_RETRY_US};
+        false ->
+            State
+    end;
+raise_limit(_LSN, _Now, State) ->
+    State.
+
+propose_limit(Coordinators, Epoch, Limit) ->
+    try
+        redwall_cstate:raise_version_limit(Coordinators, Epoch, Limit, ?RAISE_TIMEOUT_MS)
+    catch
+        exit:Reason -> {error, Reason}
+    end.
+
+%% After a failed proposal, a later batch starts the next one.
+limit_raised({version_limit, Limit, ok}, State) ->
+    State#state{raising = undefined, limit = Limit, raise_after = undefined};
+limit_raised(_Failed, State) ->
+    State#state{raising = undefined}.
 
 %% The transaction of the process itself for a batch, as a list with one
 %% element of the batch or without an element. The transaction clears the

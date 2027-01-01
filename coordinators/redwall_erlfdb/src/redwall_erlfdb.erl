@@ -2,8 +2,10 @@
 %%
 %% This module is a backend of the coordinated state
 %% (`redwall_cstate_backend'). FoundationDB stores the election of the
-%% ClusterController and the log system of each epoch. No commit of a
-%% transaction of redwall uses FoundationDB.
+%% ClusterController, the log system of each epoch and the version limit. No
+%% commit of a transaction of redwall waits for FoundationDB. Commits continue for
+%% a limited time while FoundationDB does not run: see "Version limit" in
+%% `redwall_sequencer'.
 %%
 %% == Example ==
 %%

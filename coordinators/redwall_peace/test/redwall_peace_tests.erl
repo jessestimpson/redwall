@@ -353,7 +353,7 @@ cluster_test_() ->
                 ?assertEqual({error, {count, 3}}, redwall_cstate:write(C, 2, b, logs(2), 7)),
                 ok = redwall_cstate:write(C, 3, c, logs(3), 5),
                 ?assertEqual(
-                    {ok, #{count => 3, owner => c, current => logs(3), old => [(logs(1))#{end_version => 5}], controller => {0, undefined}, storages => #{}, generation => 0, coordinators => {0, []}}},
+                    {ok, #{count => 3, owner => c, current => logs(3), old => [(logs(1))#{end_version => 5}], controller => {0, undefined}, storages => #{}, generation => 0, version_limit => 0, reset_version => 0, coordinators => {0, []}}},
                     redwall_cstate:read(C)
                 )
             end}

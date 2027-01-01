@@ -20,7 +20,8 @@ epoch_test_() ->
         fun(Servers) -> {timeout, 30, fun() -> read_version_with_log_down(Servers) end} end,
         fun(Servers) -> {timeout, 30, fun() -> read_version_with_log_suspended(Servers) end} end,
         fun(Servers) -> {timeout, 30, fun() -> idle_batches(Servers) end} end,
-        fun(Servers) -> {timeout, 30, fun() -> shared_read_versions(Servers) end} end
+        fun(Servers) -> {timeout, 30, fun() -> shared_read_versions(Servers) end} end,
+        fun(Servers) -> {timeout, 30, fun() -> version_limit(Servers) end} end
     ]}.
 
 setup() ->
@@ -67,6 +68,43 @@ await_down(Monitor) ->
         {'DOWN', Monitor, process, _Pid, Reason} -> Reason
     after 5000 -> error(still_alive)
     end.
+
+%% The process raises the version limit before it reaches the limit. Without an
+%% answer of the coordinated state, it commits up to the limit and then stops.
+version_limit(Servers = {local, CState}) ->
+    {_, Proxy, _Logs} = epoch(Servers, #{version_buffer => 20}),
+    Limit = fun() ->
+        {ok, #{version_limit := Value}} = redwall_cstate:read(Servers),
+        Value
+    end,
+    ?assertEqual(21, Limit()),
+    lists:foreach(
+        fun(LSN) ->
+            ?assertEqual({ok, LSN}, redwall_epoch:commit(Proxy, a)),
+            ?assert(LSN < Limit()),
+            timer:sleep(5)
+        end,
+        lists:seq(2, 60)
+    ),
+    %% A commit raises the limit to at most its version plus 20.
+    Last = Limit(),
+    ?assert(Last > 60 andalso Last =< 80, Last),
+    Monitor = monitor(process, Proxy),
+    ok = sys:suspend(CState),
+    CommitAll = fun Loop(LSN) ->
+        case redwall_epoch:commit(Proxy, a) of
+            {ok, LSN} -> Loop(LSN + 1);
+            {error, _} -> LSN
+        end
+    end,
+    ?assertEqual(Last, CommitAll(61)),
+    ?assertEqual({shutdown, {sequencer, version_limit}}, await_down(Monitor)),
+    ok = sys:resume(CState),
+    %% The next epoch keeps the commits.
+    {_, Next, _} = epoch(Servers, #{version_buffer => 20}),
+    {ok, #{recovery_version := RecoveryVersion}} = redwall_epoch:recovered(Next),
+    ?assertEqual(Last - 1, RecoveryVersion),
+    exit(Next, kill).
 
 commit(Servers) ->
     {_Sequencer, Proxy, Logs} = epoch(Servers),

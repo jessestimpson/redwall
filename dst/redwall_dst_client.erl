@@ -981,6 +981,11 @@ proxy_options(Count, Mode) ->
         %% The planted defect: the first commit version of an epoch is the
         %% Recovery Version plus 1, inside the MVCC window.
         no_gap -> Options#{epoch_gap => 1};
+        %% A small version buffer: the versions of 0.2 seconds.
+        small_version_buffer -> Options#{version_buffer => 200000};
+        %% The planted defect: the process of an epoch does not compare a
+        %% version with the version limit.
+        no_version_limit -> Options#{version_buffer => 200000, check_version_limit => false};
         _ -> Options
     end.
 

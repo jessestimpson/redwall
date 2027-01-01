@@ -16,27 +16,27 @@ apply_all(Values) ->
 %% system of epoch 1.
 first_epoch_test() ->
     S0 = redwall_cstate:initial(),
-    ?assertEqual(#{count => 0, owner => undefined, current => undefined, old => [], controller => {0, undefined}, storages => #{}, generation => 0, coordinators => {0, []}}, S0),
+    ?assertEqual(#{count => 0, owner => undefined, current => undefined, old => [], controller => {0, undefined}, storages => #{}, generation => 0, version_limit => 0, reset_version => 0, coordinators => {0, []}}, S0),
     {S1, {ok, 1, S1}} = redwall_cstate:transition({lock, 0, a}, S0),
-    {S2, ok} = redwall_cstate:transition({write, 1, a, log_system(1), undefined}, S1),
-    ?assertEqual(#{count => 1, owner => a, current => log_system(1), old => [], controller => {0, undefined}, storages => #{}, generation => 0, coordinators => {0, []}}, S2).
+    {S2, ok} = redwall_cstate:transition({write, 1, a, log_system(1), undefined, 0}, S1),
+    ?assertEqual(#{count => 1, owner => a, current => log_system(1), old => [], controller => {0, undefined}, storages => #{}, generation => 0, version_limit => 0, reset_version => 0, coordinators => {0, []}}, S2).
 
 %% A recovery ends the previous epoch at the Recovery Version.
 recovery_test() ->
     {S, ok} = apply_all([
         {lock, 0, a},
-        {write, 1, a, log_system(1), undefined},
+        {write, 1, a, log_system(1), undefined, 0},
         {lock, 1, b},
-        {write, 2, b, log_system(2), 7}
+        {write, 2, b, log_system(2), 7, 0}
     ]),
     ?assertEqual(
-        #{count => 2, owner => b, current => log_system(2), old => [(log_system(1))#{end_version => 7}], controller => {0, undefined}, storages => #{}, generation => 0, coordinators => {0, []}},
+        #{count => 2, owner => b, current => log_system(2), old => [(log_system(1))#{end_version => 7}], controller => {0, undefined}, storages => #{}, generation => 0, version_limit => 0, reset_version => 0, coordinators => {0, []}},
         S
     ).
 
 %% Two Sequencers read the count 1. The second lock fails.
 lock_is_compare_and_set_test() ->
-    {S, {ok, 2, _}} = apply_all([{lock, 0, a}, {write, 1, a, log_system(1), undefined}, {lock, 1, b}]),
+    {S, {ok, 2, _}} = apply_all([{lock, 0, a}, {write, 1, a, log_system(1), undefined, 0}, {lock, 1, b}]),
     ?assertEqual({S, {error, {count, 2}}}, redwall_cstate:transition({lock, 1, c}, S)).
 
 %% Sequencer b locks. Sequencer c locks after it. The write of b fails, and
@@ -44,43 +44,44 @@ lock_is_compare_and_set_test() ->
 write_is_compare_and_set_test() ->
     {S, {ok, 3, _}} = apply_all([
         {lock, 0, a},
-        {write, 1, a, log_system(1), undefined},
+        {write, 1, a, log_system(1), undefined, 0},
         {lock, 1, b},
         {lock, 2, c}
     ]),
-    ?assertEqual({S, {error, {count, 3}}}, redwall_cstate:transition({write, 2, b, log_system(2), 7}, S)),
-    {S1, ok} = redwall_cstate:transition({write, 3, c, log_system(3), 5}, S),
+    ?assertEqual({S, {error, {count, 3}}}, redwall_cstate:transition({write, 2, b, log_system(2), 7, 0}, S)),
+    {S1, ok} = redwall_cstate:transition({write, 3, c, log_system(3), 5, 0}, S),
     ?assertEqual([(log_system(1))#{end_version => 5}], maps:get(old, S1)),
     ?assertEqual(log_system(3), maps:get(current, S1)).
 
 %% A Sequencer cannot write an epoch that another Sequencer owns.
 write_needs_the_owner_test() ->
-    {S, {ok, 2, _}} = apply_all([{lock, 0, a}, {write, 1, a, log_system(1), undefined}, {lock, 1, b}]),
-    ?assertEqual({S, {error, {count, 2}}}, redwall_cstate:transition({write, 2, x, log_system(2), 7}, S)).
+    {S, {ok, 2, _}} = apply_all([{lock, 0, a}, {write, 1, a, log_system(1), undefined, 0}, {lock, 1, b}]),
+    ?assertEqual({S, {error, {count, 2}}}, redwall_cstate:transition({write, 2, x, log_system(2), 7, 0}, S)).
 
 %% A value that is proposed again after a timeout is applied twice. The
 %% second application gives the same reply and does not change the state.
 values_are_idempotent_test() ->
     {S1, R1 = {ok, 1, _}} = apply_all([{lock, 0, a}]),
     ?assertEqual({S1, R1}, redwall_cstate:transition({lock, 0, a}, S1)),
-    {S2, ok} = apply_all([{lock, 0, a}, {write, 1, a, log_system(1), undefined}, {lock, 1, b}, {write, 2, b, log_system(2), 7}]),
-    ?assertEqual({S2, ok}, redwall_cstate:transition({write, 2, b, log_system(2), 7}, S2)).
+    {S2, ok} = apply_all([{lock, 0, a}, {write, 1, a, log_system(1), undefined, 0}, {lock, 1, b}, {write, 2, b, log_system(2), 7, 0}]),
+    ?assertEqual({S2, ok}, redwall_cstate:transition({write, 2, b, log_system(2), 7, 0}, S2)).
 
 %% The second application of every value, in a state with a log system, a
 %% ClusterController, a StorageServer and a list of the coordinators. The
-%% values `lock', `write', `elect', `storage', `forget_storage' and
-%% `coordinators' give the same reply and do not change the state. The value `reset' gives the same reply and raises the
-%% generation again, and changes nothing else.
+%% values `lock', `write', `elect', `storage', `forget_storage',
+%% `coordinators', `version_limit' and `reset' give the same reply and do not
+%% change the state.
 second_application_test() ->
     Controller = self(),
     Values = [
         {lock, 0, a},
-        {write, 1, a, log_system(1), undefined},
+        {write, 1, a, log_system(1), undefined, 0},
         {elect, 0, Controller},
         {storage, node(), Controller},
         {coordinators, 0, [{c1, node()}]},
         {lock, 1, b},
-        {write, 2, b, log_system(2), 7}
+        {write, 2, b, log_system(2), 7, 50},
+        {version_limit, 2, 90}
     ],
     lists:foldl(
         fun(Value, State0) ->
@@ -92,17 +93,36 @@ second_application_test() ->
         Values ++ [{forget_storage, node()}]
     ),
     {S, ok} = apply_all(Values),
-    {S1 = #{generation := 1, current := undefined, old := []}, ok} = redwall_cstate:transition({reset, 2, b}, S),
-    ?assertEqual({S1#{generation := 2}, ok}, redwall_cstate:transition({reset, 2, b}, S1)).
+    {S1 = #{generation := 1, current := undefined, old := [], reset_version := 90}, Reply = {ok, 1, 90}} =
+        redwall_cstate:transition({reset, 2, b}, S),
+    ?assertEqual({S1, Reply}, redwall_cstate:transition({reset, 2, b}, S1)).
+
+%% The version limit does not fall. Only the process of the current epoch raises
+%% it, and not after a reset.
+version_limit_test() ->
+    Limit = fun(#{version_limit := L, reset_version := R}) -> {L, R} end,
+    {S1, ok} = apply_all([{lock, 0, a}, {write, 1, a, log_system(1), undefined, 100}]),
+    ?assertEqual({100, 0}, Limit(S1)),
+    {S2, ok} = redwall_cstate:transition({version_limit, 1, 200}, S1),
+    ?assertEqual({S2, ok}, redwall_cstate:transition({version_limit, 1, 150}, S2)),
+    ?assertEqual({S2, {error, {epoch, 1}}}, redwall_cstate:transition({version_limit, 2, 300}, S2)),
+    {S3, {ok, 2, _}} = redwall_cstate:transition({lock, 1, b}, S2),
+    %% A write that the coordinated state refuses does not raise the limit.
+    ?assertEqual({S3, {error, badarg}}, redwall_cstate:transition({write, 2, b, log_system(3), 7, 300}, S3)),
+    {S4, {ok, 1, 200}} = redwall_cstate:transition({reset, 2, b}, S3),
+    ?assertEqual({200, 200}, Limit(S4)),
+    ?assertEqual({S4, {error, {epoch, undefined}}}, redwall_cstate:transition({version_limit, 1, 300}, S4)),
+    {S5, ok} = redwall_cstate:transition({write, 2, b, log_system(2), undefined, 400}, S4),
+    ?assertEqual({400, 200}, Limit(S5)).
 
 %% A write must carry its own epoch, and the end version of a previous epoch
 %% if there is one.
 bad_writes_test() ->
     {S1, _} = apply_all([{lock, 0, a}]),
-    ?assertEqual({S1, {error, badarg}}, redwall_cstate:transition({write, 1, a, log_system(2), undefined}, S1)),
-    ?assertEqual({S1, {error, badarg}}, redwall_cstate:transition({write, 1, a, log_system(1), 3}, S1)),
-    {S2, _} = apply_all([{lock, 0, a}, {write, 1, a, log_system(1), undefined}, {lock, 1, b}]),
-    ?assertEqual({S2, {error, badarg}}, redwall_cstate:transition({write, 2, b, log_system(2), undefined}, S2)),
+    ?assertEqual({S1, {error, badarg}}, redwall_cstate:transition({write, 1, a, log_system(2), undefined, 0}, S1)),
+    ?assertEqual({S1, {error, badarg}}, redwall_cstate:transition({write, 1, a, log_system(1), 3, 0}, S1)),
+    {S2, _} = apply_all([{lock, 0, a}, {write, 1, a, log_system(1), undefined, 0}, {lock, 1, b}]),
+    ?assertEqual({S2, {error, badarg}}, redwall_cstate:transition({write, 2, b, log_system(2), undefined, 0}, S2)),
     ?assertEqual({S2, {error, badarg}}, redwall_cstate:transition(unknown, S2)).
 
 %% Two candidates read the term 0. The second election fails. An election

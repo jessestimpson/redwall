@@ -283,8 +283,7 @@ check(Transaction, Version, History) ->
 %% oldest version of the history is the oldest version of the batch.
 %%
 %% A read version at or above the commit version is not a read version of
-%% this epoch. After a reset of the database, the versions start again, and
-%% a transaction of the time before the reset has such a read version.
+%% this epoch.
 -spec check_reads(transaction(), version(), history()) -> result().
 check_reads(Transaction = #{read_version := ReadVersion}, Version, History = #{oldest := Oldest}) ->
     InWindow = Oldest =< ReadVersion andalso ReadVersion < Version,

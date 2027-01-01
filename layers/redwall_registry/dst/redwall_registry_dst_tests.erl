@@ -135,6 +135,18 @@ only_member_test_() ->
         ?assertEqual(5, maps:get(only_member, Stats, 0), Stats)
     end}.
 
+%% Runs in which redwall resets the database: the only member of the epoch was on
+%% the victim, and the victim starts again. The seeds are from a search of the
+%% seeds 1 to 8,000 on 2027-01-01, in which 34 runs had a reset. These seeds pass
+%% also with versions that start again at 1 after a reset. They do not show that
+%% the invariants can find that defect. A change of the processes of a cluster
+%% changes the seeds that reach this state.
+reset_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        Stats = sweep("reset", [323, 387, 758, 1166, 1217, 1344, 1381, 1521], #{}),
+        ?assertEqual(8, maps:get(resets, Stats, 0), Stats)
+    end}.
+
 %% Runs in which the lease of a node with registered processes ends. With
 %% the kill in `redwall_registry_lease' turned off by hand on 2026-12-31,
 %% each of these seeds violated `unique' or `final', and no other seed from 1
