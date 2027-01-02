@@ -35,8 +35,15 @@
 # If a node crashes, DIR/crash-SUITE-SEED.dump has its crash dump. SEED is
 # the first seed of the node.
 #
+# A defect of Erlang/OTP 28 can stop a node with the message `no next heap size
+# found' and a size near 2^64. `binary_to_term/1' can corrupt the heap size of
+# its process. docs/verification.md, "Nightly sweep", describes two defects
+# that have this effect. The script runs the seeds of such a node one more
+# time. The sweep does not complete if the second node stops too.
+#
 # DIR/failures.jsonl has one JSON object for each failure. DIR/summary.json
-# has the numbers of runs, failures and discarded runs. The exit status is:
+# has the numbers of runs, failures and discarded runs, and in `otp_crashes'
+# the number of nodes that ran again. The exit status is:
 #
 #   0  no run failed
 #   1  at least one run failed
@@ -51,6 +58,28 @@ if [ "$1" = "--worker" ]; then
     index=$2
     disk=$SWEEP_DIR/disk/$index
     mkdir -p "$disk"
+
+    # Runs the batch of seeds in an Erlang node, and sets `status'.
+    run_node() {
+        status=0
+        # shellcheck disable=SC2086
+        ERL_CRASH_DUMP=$SWEEP_DIR/crash-$select-$first.dump REDWALL_DST_DISK_DIR=$disk \
+            erl +S 1 -noshell $SWEEP_PATHS \
+            -eval 'redwall_dst_sweep:main().' \
+            -extra "$SWEEP_DIR" "$select" "$first" "$count" "$SWEEP_DEADLINE" \
+            >"$log" 2>&1 || status=$?
+        return "$status"
+    }
+
+    # Whether the node stopped with the defect of Erlang/OTP that the header
+    # describes. The size in the message is a negative number, which the
+    # emulator prints without a sign. A node that recorded a failure does not
+    # run again, because its failures would be in the results two times.
+    otp_crash() {
+        grep -q '^no next heap size found: 1844674407[0-9]*, offset' "$log" &&
+            [ ! -s "$SWEEP_DIR/failures-$select-$first.jsonl" ]
+    }
+
     while :; do
         offset=$((index * batch))
         [ "$offset" -lt "$SWEEP_SEEDS" ] || break
@@ -60,12 +89,13 @@ if [ "$1" = "--worker" ]; then
         first=$((SWEEP_FIRST + offset))
         for select in $SWEEP_SELECT; do
             log=$SWEEP_DIR/log-$select-$first
-            # shellcheck disable=SC2086
-            if ! ERL_CRASH_DUMP=$SWEEP_DIR/crash-$select-$first.dump REDWALL_DST_DISK_DIR=$disk \
-                erl +S 1 -noshell $SWEEP_PATHS \
-                -eval 'redwall_dst_sweep:main().' \
-                -extra "$SWEEP_DIR" "$select" "$first" "$count" "$SWEEP_DEADLINE" \
-                >"$log" 2>&1; then
+            if ! run_node && otp_crash; then
+                echo "The node of $select for the seeds from $first on stopped with a defect of Erlang/OTP. The seeds run again."
+                echo "$select $first" >>"$SWEEP_DIR/otp-crashes"
+                rm -f "$SWEEP_DIR/crash-$select-$first.dump"
+                run_node || true
+            fi
+            if [ "$status" -ne 0 ]; then
                 echo "The node of $select for the seeds from $first on stopped:"
                 head -c 4000 "$log"
                 echo "$select $first" >>"$SWEEP_DIR/broken"
@@ -115,7 +145,7 @@ esac
 
 mkdir -p "$dir"
 dir=$(cd "$dir" && pwd)
-rm -rf "${dir:?}"/failures* "$dir"/runs-* "$dir"/log-* "$dir"/crash-* "$dir"/broken "$dir"/summary.json "${dir:?}"/lib "${dir:?}"/disk
+rm -rf "${dir:?}"/failures* "$dir"/runs-* "$dir"/log-* "$dir"/crash-* "$dir"/broken "$dir"/otp-crashes "$dir"/summary.json "${dir:?}"/lib "${dir:?}"/disk
 
 # The nodes load a copy of the compiled code, as in dst/run.sh. The scripts
 # use the same lock, so that they do not compile at the same time.
@@ -167,11 +197,12 @@ runs=$(find "$dir" -maxdepth 1 -name 'runs-*' -exec awk '{ n += $1 } END { print
 failures=$(wc -l <"$dir/failures.jsonl" | tr -d ' ')
 # The logs of the nodes without a failure or a discarded run are deleted.
 discarded=$(find "$dir" -maxdepth 1 -name 'log-*' -exec cat {} + | grep -c '^DISCARDED ' || true)
+otp_crashes=$(cat "$dir/otp-crashes" 2>/dev/null | wc -l | tr -d ' ')
 broken=false
 [ ! -e "$dir/broken" ] || broken=true
 [ "$runs" -gt 0 ] || broken=true
-printf '{"first":%d,"runs":%d,"failures":%d,"discarded":%d,"broken":%s}\n' \
-    "$first" "$runs" "$failures" "$discarded" "$broken" >"$dir/summary.json"
-echo "$runs runs, $failures failures, $discarded discarded, $(($(date +%s) - start)) s. Results in $dir."
+printf '{"first":%d,"runs":%d,"failures":%d,"discarded":%d,"otp_crashes":%d,"broken":%s}\n' \
+    "$first" "$runs" "$failures" "$discarded" "$otp_crashes" "$broken" >"$dir/summary.json"
+echo "$runs runs, $failures failures, $discarded discarded, $otp_crashes nodes run again, $(($(date +%s) - start)) s. Results in $dir."
 [ "$broken" = false ] || exit 2
 [ "$failures" -eq 0 ] || exit 1
