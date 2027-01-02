@@ -74,7 +74,7 @@ Dependencies without a `VERIFIED.md`:
 
 | Dependency | Version | Behaviour assumed |
 |---|---|---|
-| Erlang/OTP, with EUnit | 28.3 in GitHub Actions | The behaviour that redwall assumes. The table type `ordered_set` of `ets` is the reference for `T1`. |
+| Erlang/OTP, with EUnit | 28.5.0.11 in GitHub Actions | The behaviour that redwall assumes. The table type `ordered_set` of `ets` is the reference for `T1`. |
 | eta | The commit in the `dst` profile of the `rebar.config` of redwall | A run is determined by its seed. The simulated faults are faults that a real system can produce. |
 
 ## Verified properties

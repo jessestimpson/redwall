@@ -897,9 +897,11 @@ Erlang/OTP have this effect:
 - The process has the trace flag `running`, and the scheduler switches the process
   out during the decoding of a map with more than 32 keys. eta sets this flag for
   each process of a run. A program that uses only Erlang/OTP reproduces this
-  defect with OTP 28.3 and with the branch `master` of 2026-12-28.
+  defect with OTP 28.3, 28.5.0.11 and 29.1.2, and with the branch `master` of
+  2026-12-28.
 - [GH-11404](https://github.com/erlang/otp/issues/11404), which does not need a
-  trace flag. OTP 28.3 does not have the correction.
+  trace flag. OTP 28.3 does not have the correction. OTP 28.5.0.11, which GitHub
+  Actions uses, has the correction.
 
 The first defect is the probable cause of the two crashes of the nightly sweep.
 The crash dump does not exclude the second defect. The sweep runs the
