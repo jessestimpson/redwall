@@ -3,7 +3,7 @@
 | Level | What it checks | Command | Time |
 |---|---|---|---|
 | Unit tests | The rules of the coordinated state. The StorageServer as a member and as a follower: the order of the LSNs, the KCV, repeated records, the lock, the join, the copy and the size of the log. The recovery, with a `redwall_cstate_local` process as the coordinated state: the first epoch, a second epoch, members down, an epoch of an earlier version, and two recoveries at the same time. The Proxy: commits in sequence, 50 commits at the same time, a recovery after commits, a member down and the Sequencer down. Two clusters on one node, with two storage engines | `make test` | 45 seconds |
-| Unit tests of `redwall_peace` | The coordinated state in a peace cluster of three servers on one node: the values, a restart, and the election of the ClusterController. A change of the coordinators and the replacement of a coordinator, with four servers on one node. The coordinator of a node first in the list of the coordinators. The status of a cluster on one node and on two nodes, with a coordinator down | `make coordinators` | 40 seconds, with the tests of `redwall_postgres` and `redwall_ra` |
+| Unit tests of `redwall_peace` | The coordinated state in a peace cluster of three servers on one node: the values, a restart, and the election of the ClusterController. A change of the coordinators and the replacement of a coordinator, with four servers on one node. A loss of power after a change and after a replacement, and then the loss of the disk of a coordinator. The coordinator of a node first in the list of the coordinators. The status of a cluster on one node and on two nodes, with a coordinator down | `make coordinators` | 40 seconds, with the tests of `redwall_postgres` and `redwall_ra` |
 | Unit tests of `redwall_ra` | The coordinated state in a ra cluster of three servers on one node: the values, a restart, a second formation, coordinators that do not answer, concurrent locks while the leader stops, and a snapshot. A cluster of redwall on three nodes with a coordinator on each, and the stop of the node of the leader | `make coordinators` | 40 seconds, with the tests of `redwall_peace` and `redwall_postgres` |
 | Unit tests of `redwall_postgres` | The coordinated state in a PostgreSQL database: the values, 8 connections at the same time, the first use of a database without the table, a statement that another transaction blocks, a server that does not answer, a crash of the server, a standby server, a failover to a synchronous standby server, and settings of the server, the role and the schema. A cluster of redwall on one node, with a node that returns with the same name and with a new name. A cluster on three nodes that commits while PostgreSQL does not run | `make coordinators` | 40 seconds, with the tests of `redwall_peace` and `redwall_ra` |
 | Unit tests of `redwall_erlfdb` | The coordinated state in a FoundationDB database: the values, 8 processes at the same time, a coordinated state above the limit of a value, a server that does not answer, and the end of the process of the server. A cluster of redwall on one node, with a node that returns with the same name and with a new name. A cluster on three nodes that commits while FoundationDB does not run | `make coordinators-erlfdb` | 30 seconds |
@@ -185,7 +185,7 @@ The harness checks these invariants after every step:
 
 ### Results of the simulation
 
-Results of `make dst` on 2026-12-31. The 119 tests pass in 780 s, with 8 tests at
+Results of `make dst` on 2027-01-01. The 120 tests pass in 867 s, with 8 tests at
 the same time. "Simulation runs" in [VERIFIED.md](../VERIFIED.md) lists the number
 of runs of each kind. No run without a planted defect violated an invariant.
 
@@ -202,7 +202,7 @@ of runs of each kind. No run without a planted defect violated an invariant.
 | Mixed keys and faults | 70 | 371 | 540 and 187 | 114 | 30 |
 | Mixed keys, ClusterControllers and faults | 40 | 177 | 268 and 57 | 60 | 30 |
 | Mixed keys and kills of StorageServers | 30 | 730 | 312 and 7 | 141 | 63 |
-| Mixed keys, a peace cluster and faults | 30 | 176 | 202 and 82 | 46 | 23 |
+| Mixed keys, a peace cluster and faults | 30 | 164 | 194 and 93 | 41 | 18 |
 | Watches, without faults | 60 | 1,757 | 417 and 20 | 0 | 0 |
 | Watches and faults | 150 | 653 | 1,144 and 399 | 204 | 69 |
 | Watches with clears, without faults | 50 | 1,475 | 343 and 17 | 0 | 0 |
@@ -374,16 +374,16 @@ each unit of the virtual clock.
 **Invariant.** The invariant `coordinators_agree` holds when no two servers
 have two states of the coordinated state for one index of the log of peace.
 
-Results of `make dst` on 2026-12-31:
+Results of `make dst` on 2027-01-01:
 
 | Test | Runs | Result |
 |---|---|---|
-| peace cluster, no faults | 50 seeds in 1 test, 80 operations each | No violation. 2,048 acknowledged transactions, 377 recoveries, 7 failed recoveries |
-| peace cluster, kills, partitions, disconnects and delayed messages | 200 seeds in 2 tests | No violation. 1,068 acknowledged transactions, 1,386 recoveries, 625 failed recoveries, 167 kills of a coordinator, of which 28 times every coordinator |
-| peace cluster, ClusterControllers, kills of worker nodes, partitions | 100 seeds in 1 test | No violation, and each run ends with a leader and an epoch. 387 acknowledged transactions, 549 recoveries, 189 failed recoveries, 144 elections, 102 kills of a coordinator, of which 20 times every coordinator |
-| peace cluster, ClusterControllers, cuts between ClusterController nodes | 100 seeds in 1 test | No violation, and each run ends with a leader and an epoch. 369 acknowledged transactions, 541 recoveries, 209 failed recoveries, 189 elections, 101 kills of a coordinator, of which 19 times every coordinator |
+| peace cluster, no faults | 50 seeds in 1 test, 80 operations each | No violation. 2,029 acknowledged transactions, 384 recoveries, 10 failed recoveries |
+| peace cluster, kills, partitions, disconnects and delayed messages | 200 seeds in 2 tests | No violation. 1,044 acknowledged transactions, 1,373 recoveries, 618 failed recoveries, 172 kills of a coordinator, of which 27 times every coordinator |
+| peace cluster, ClusterControllers, kills of worker nodes, partitions | 100 seeds in 1 test | No violation, and each run ends with a leader and an epoch. 339 acknowledged transactions, 531 recoveries, 175 failed recoveries, 150 elections, 74 kills of a coordinator, of which 11 times every coordinator |
+| peace cluster, ClusterControllers, cuts between ClusterController nodes | 100 seeds in 1 test | No violation, and each run ends with a leader and an epoch. 351 acknowledged transactions, 544 recoveries, 156 failed recoveries, 204 elections, 74 kills of a coordinator, of which 11 times every coordinator |
 | Planted defect `no_elect_cas` in the machine of the peace cluster | Seeds from 1 | Found at seed 1, `one_leader` |
-| Planted defect: a coordinator never syncs its files | Seeds from 1, runs with ClusterControllers | Found at seed 4, `epoch`: the run ends without an epoch. The same seed passes without the defect |
+| Planted defect: a coordinator never syncs its files | Seeds from 1, runs with ClusterControllers | Found at seed 9, `epoch`: the run ends without an epoch. The same seed passes without the defect |
 
 The failed recoveries of the runs with a peace cluster were examined on
 2026-11-23, in 100 seeds with faults, before the coordinators had a
@@ -479,26 +479,46 @@ The first version of the workload found a defect in
    then lost 2 of its 3 members, and no candidate won an election until
    the end of the run.
 
-`change/2` and `replace/2` now wait until every coordinator of the list
-has a commit index at or above the commit index of the leader that
-answered. The planted defect `no_apply_wait` removes the wait from a
-replacement. Seed 11 found it on 2026-12-18. After the forced election
-of `form/1` on 2026-12-19, seed 67 finds it with `stale_leader`: at the
-end of the run, the three coordinators run and each is a follower, and
-the ClusterController of term 1 cannot read term 2 of the coordinated
-state. On 2026-12-31, seed 18 finds it
-with `epoch`: the run ends without an epoch. The same seed passes without the
-defect.
+`change/2` and `replace/2` then waited until every coordinator of the list had
+a commit index at or above the commit index of the leader.
 
-Results of `make dst` on 2026-12-31:
+The nightly sweep of 2027-01-01 found a second defect of the wait, at seed
+825192 of `peace_second_cluster` (`epoch`):
+
+1. `replace/3` returned `ok` for coordinator 2. Every coordinator had applied
+   the final configuration.
+2. A kill of every coordinator removed the data that was not synced. peace
+   did not sync the mark that an entry is decided, so the coordinators
+   started again with the joint configuration.
+3. The next operation replaced coordinator 3 before an election. The old
+   configuration had then lost 2 of its 3 members, and no candidate won an
+   election until the end of the run.
+
+peace now syncs the configuration, and `peace:change_members/4` and
+`peace:replace_member/3` return `{ok, ok, Leader}` after a majority of the new
+members has stored it. A member that missed a change learns the change from a
+candidate. These changes of peace cover both defects, so `change/2` and
+`replace/2` have no wait of their own.
+
+The simulation finds the second defect rarely. The seeds 900000 to 903999 of
+`peace_second_cluster` and of `peace_coordinator_changes` have no failure with
+the version of peace that had the defect. The unit tests
+`power_loss_after_replace_test_` and `power_loss_after_change_test_` of
+`redwall_peace` therefore repeat the steps, with a storage backend that loses
+the data that was not synced. The test of the replacement fails with the
+earlier version of peace.
+
+A sweep of `peace_second_cluster` and a sweep of `peace_coordinator_changes` on the
+4,000 seeds from 910000 on had no failure with the new version of peace.
+
+Results of `make dst` on 2027-01-01:
 
 | Test | Runs | Result |
 |---|---|---|
-| `peace_coordinator_changes_test_` | 100 seeds, 80 operations each | No violation, and each run ends with a leader and an epoch. 323 acknowledged transactions, 67 changes and 93 replacements of a coordinator, 9 changes that waited for the worker nodes, 91 kills of a coordinator, of which 14 times every coordinator, 235 kills of a worker node, 57 partitions, 479 recoveries, 157 elections |
-| `peace_second_cluster_test_` | 50 seeds, with a second cluster | No violation. 150 acknowledged transactions of the first cluster, 38 changes and 36 replacements of a coordinator, 5 changes that waited for the worker nodes, 30 kills of a coordinator |
-| Planted defect `no_list_write`: a change does not write the list to the coordinated state | Seeds from 1 | Found at seed 1, `coordinator_list` |
+| `peace_coordinator_changes_test_` | 100 seeds, 80 operations each | No violation, and each run ends with a leader and an epoch. 379 acknowledged transactions, 85 changes and 84 replacements of a coordinator, 13 changes that waited for the worker nodes, 80 kills of a coordinator, of which 10 times every coordinator, 239 kills of a worker node, 70 partitions, 464 recoveries, 146 elections |
+| `peace_second_cluster_test_` | 50 seeds, with a second cluster | No violation. 151 acknowledged transactions of the first cluster, 35 changes and 48 replacements of a coordinator, 6 changes that waited for the worker nodes, 41 kills of a coordinator |
+| Planted defect `no_list_write`: a change does not write the list to the coordinated state | Seeds from 1 | Found at seed 2, `coordinator_list` |
 | Planted defect `fixed_coordinators`: the workers keep the first list of the coordinators | Seeds from 1 | Found at seed 1, `coordinators_learned` |
-| Planted defect `no_apply_wait`: a replacement does not wait for the application of the configuration | Seeds from 1 | Found at seed 93, `epoch`. Seed 93 passes without the defect |
 
 
 ### Runs with two clusters
@@ -544,7 +564,7 @@ Results of `make dst` on 2026-12-31:
 | Test | Runs | Result |
 |---|---|---|
 | `second_cluster_test_` | 100 seeds, 80 operations each | No violation, and each run ends with a leader and an epoch of the first cluster and a final transaction of the second cluster. 270 acknowledged transactions of the first cluster, 517 acknowledged increments of the second cluster, 0 failed final transactions, 294 kills of a worker node, 139 kills of a ClusterController, 61 partitions |
-| `peace_second_cluster_test_` | 50 seeds, with a peace cluster and changes of the coordinators of the first cluster | No violation. 266 acknowledged increments of the second cluster, 105 kills of a worker node |
+| `peace_second_cluster_test_` | 50 seeds, with a peace cluster and changes of the coordinators of the first cluster | No violation. 286 acknowledged increments of the second cluster, 110 kills of a worker node |
 | Planted defect `wrong_cluster`: the clients of the second cluster open the Proxy and the StorageServers of the first cluster | Seeds from 1 | Found at seed 1, `isolation` |
 
 
@@ -878,7 +898,7 @@ issue. Each issue has a second label:
 |---|---|
 | `nightly: safety` | An invariant was violated |
 | `nightly: convergence` | A check of the end of a run did not hold within the step limit |
-| `nightly: broken` | A run had no usable result, or the sweep did not complete |
+| `nightly: broken` | A run had no usable result, or the sweep did not complete. If an Erlang node crashed, the artifact of the workflow run has its crash dump |
 
 An issue has the seeds, the commits of redwall, eta and peace, the start of the
 result and the command that repeats the run:
@@ -1002,7 +1022,7 @@ config `idle`. The loss of every member of an epoch is outside the assumption
 `A4` of [VERIFIED.md](../VERIFIED.md). The harness now kills another node if the
 only member of the epoch is on the node. During a run it does not kill the node in
 that state. The test `only_member_test_` of `etx_dst_tests` has 5 seeds that
-reach this state. 3 of them failed before the change. The seed 625044 passes with the
+reach this state. Each of them fails without the change. The seed 625044 passes with the
 change at the commit b2a2c6e. A sweep of `etx_idle` on the seeds 1 to 4,000 had no
 failure.
 
@@ -1038,7 +1058,7 @@ One operation of the model is one transaction. The state is the value of
 each of the 4 keys. A transaction of the client `C` sets a key to the
 value `{client, C}`, so each value is written at most once.
 
-Results of 2026-12-31. The 17 tests pass in 56 s with 8 nodes. If Porcupine
+Results of 2027-01-01. The 17 tests pass in 66 s with 8 nodes. If Porcupine
 has no verdict for a history after 60 seconds, the test repeats the check
 with a limit of 1,200 seconds.
 
@@ -1049,7 +1069,7 @@ with a limit of 1,200 seconds.
 | ClusterControllers and faults | 40 | 895 | ok |
 | Kills of StorageServers | 30 | 1,529 | ok |
 | Mixed keys and faults | 40 | 923 | ok |
-| A peace cluster and faults | 40 | 991 | ok |
+| A peace cluster and faults | 40 | 849 | ok |
 | Watches and faults | 40 | 724 | ok |
 | Mixed keys and kills of StorageServers | 30 | 1,478 | ok |
 

@@ -1648,8 +1648,8 @@ coordinator(Id, Dir, Mode) ->
     Wal =
         case Mode of
             %% The planted defect: the coordinator never syncs its files.
-            unsynced_coordinators -> #{checkpoint_chunk_bytes => 64, io => redwall_dst_nosync_io};
-            _ -> #{checkpoint_chunk_bytes => 64}
+            unsynced_coordinators -> #{checkpoint_sync_bytes => 64, io => redwall_dst_nosync_io};
+            _ -> #{checkpoint_sync_bytes => 64}
         end,
     {ok, Config0} = redwall_peace:config(#{
         id => Id,
@@ -1753,25 +1753,11 @@ retry_members(Servers, Attempts) ->
 %% in the place of its member of the peace cluster. The function tries
 %% again until the replacement succeeds, and then records the row
 %% `{coordinator_replaced, N}'.
-%%
-%% With the planted defect `no_apply_wait', the function calls
-%% `peace:replace_member/3' and does not wait until every coordinator has
-%% applied the configuration.
 replace_coordinator(Tab, Id, Mode) ->
     ?ETA_LABEL(coordinator_replacement),
     ok = join(Tab, Mode),
     Servers = coordinators({peace, Tab, []}),
-    Result =
-        case Mode of
-            no_apply_wait ->
-                case peace:replace_member(redwall_cstate:coordinator_list(Servers), Id, 500) of
-                    {ok, ok, _ReplaceLeader} -> ok;
-                    Error -> Error
-                end;
-            _ ->
-                redwall_peace:replace(Servers, Id, 500)
-        end,
-    case Result of
+    case redwall_peace:replace(Servers, Id, 500) of
         ok ->
             N = ets:update_counter(Tab, coordinator_replacements, 1, {coordinator_replacements, 0}),
             true = ets:insert(Tab, {{coordinator_replaced, N}, Id}),

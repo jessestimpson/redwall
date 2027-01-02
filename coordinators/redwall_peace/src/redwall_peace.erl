@@ -48,7 +48,7 @@
 %%   server, so several coordinators of one computer can have one
 %%   `dir'.</li>
 %% <li>`wal': further arguments of `peace_storage_wal', for example
-%%   `checkpoint_chunk_bytes'.</li>
+%%   `checkpoint_sync_bytes'.</li>
 %% <li>Another option of `peace:start_server/1', for example
 %%   `election_timeout_ms'. The default of `election_timeout_ms' is 300
 %%   in this module, and 1,000 in peace. An election starts between one
@@ -119,11 +119,10 @@
 %% <li>Refuse a new list that has no coordinator of the present list,
 %%   with `{error, no_common_coordinator}'. See below.</li>
 %% <li>Change the members of the peace cluster to the new list, with
-%%   `peace:change_members/4' and majority quorums.</li>
+%%   `peace:change_members/4' and majority quorums. See "Durability of
+%%   the configuration".</li>
 %% <li>Write the new list to the coordinated state, with the value
 %%   `coordinators' of `redwall_cstate'.</li>
-%% <li>Wait until every coordinator of the new list has applied the new
-%%   configuration of the peace cluster. See below.</li>
 %% </ol>
 %%
 %% Each process names the coordinators with the `persistent_term' of its
@@ -151,35 +150,21 @@
 %% list: peace accepts a change to the members that the cluster already
 %% has, and the coordinated state accepts the value a second time.
 %%
-%% == Application of the configuration ==
+%% == Durability of the configuration ==
 %%
-%% peace answers a change of the members when the leader has decided the
-%% final configuration. Another server can still have the joint
-%% configuration. A candidate that has not applied the final
-%% configuration needs a quorum of the old configuration. If the leader
-%% then loses its data, and the old configuration has lost a second
-%% member, no candidate can win an election. The simulation found this
-%% case for two replacements in a row (seed 11 of the runs with changes of
-%% the coordinators).
+%% `peace:change_members/4' and `peace:replace_member/3' return
+%% `{ok, ok, Leader}' after a majority of the new list has stored that the
+%% new configuration is in force. The peace cluster then does not need a
+%% removed coordinator, also after a loss of power of every coordinator.
+%% `change/2' and `replace/2' return `ok' only after that result.
 %%
-%% `change/2' and `replace/2' therefore return `ok' only after every
-%% coordinator of the list has applied the configuration:
-%%
-%% <ol>
-%% <li>The functions read the commit index of the leader that answered,
-%%   with `peace:overview/1'. That index is at least the index of the
-%%   final configuration.</li>
-%% <li>The functions wait until `peace:overview/1' of every coordinator of
-%%   the list reports a commit index of at least that index.</li>
-%% </ol>
-%%
-%% A coordinator that does not run blocks the wait. The result is then
-%% `{error, {not_applied, Coordinators}}', which names the coordinators
-%% that have not applied the configuration. Call the function again with
-%% the same arguments when they run.
+%% A coordinator of the list that does not run does not block the two
+%% functions if a majority of the list runs. That coordinator learns the
+%% configuration after its start.
 %%
 %% Do not change or replace a coordinator again, and do not stop a removed
-%% coordinator, before the function has returned `ok'.
+%% coordinator, before the function has returned `ok'. After an error, call
+%% the function again with the same arguments.
 %%
 %% == Replacement of a coordinator ==
 %%
@@ -187,8 +172,7 @@
 %% address. It does not become a member of the cluster by its start.
 %% `replace/2' puts it in the place of the earlier server, with
 %% `peace:replace_member/3'. The list of the coordinators does not
-%% change. `replace/2' then waits until every coordinator of the list has
-%% applied the configuration, as `change/2' does.
+%% change. See "Durability of the configuration".
 %%
 %% == Limitations ==
 %%
@@ -205,8 +189,6 @@
 %% <li>`peace:overview/1' has a time limit of 5 s that the caller cannot
 %%   set. A call of `change/3' or `replace/3' can therefore last up to 5 s
 %%   longer than its `Timeout'.</li>
-%% <li>peace documents `peace:overview/1' as a function for people and
-%%   for tests. The wait depends on its key `commit_index'.</li>
 %% </ul>
 -module(redwall_peace).
 
@@ -332,10 +314,9 @@ change(Servers, Coordinators, Timeout) when is_list(Coordinators) ->
     maybe
         {ok, #{coordinators := {Change, Present}}} ?= redwall_cstate:read(Servers, Timeout),
         ok ?= check_common(Present, Coordinators),
-        {ok, Leader} ?= change_members(Present, Coordinators, remaining(Deadline)),
+        ok ?= change_members(Present, Coordinators, remaining(Deadline)),
         {ok, Changes} ?= write_new_list(Present, Change, Coordinators, Deadline),
-        ok ?= learn(Servers, {Changes, Coordinators}),
-        await_applied(Coordinators, Leader, Deadline)
+        learn(Servers, {Changes, Coordinators})
     end.
 
 %% @equiv replace(Servers, Coordinator, 5000)
@@ -348,24 +329,8 @@ replace(Servers, Coordinator) ->
 %% "Replacement of a coordinator".
 -spec replace(redwall_cstate:servers(), peace:server_id(), timeout()) -> ok | {error, term()}.
 replace(Servers, Coordinator, Timeout) ->
-    Deadline = deadline(Timeout),
     List = redwall_cstate:coordinator_list(Servers),
-    maybe
-        {ok, Leader} ?= replace_member(List, Coordinator, Timeout),
-        await_applied(List, Leader, Deadline)
-    end.
-
-replace_member(List, Coordinator, Timeout) ->
-    case peace:replace_member(List, Coordinator, Timeout) of
-        {ok, ok, Leader} ->
-            {ok, Leader};
-        {ok, Other, _Leader} ->
-            {error, Other};
-        {timeout, Server} ->
-            {error, {timeout, Server}};
-        {error, Reason} ->
-            {error, Reason}
-    end.
+    change_result(peace:replace_member(List, Coordinator, Timeout)).
 
 %% Writes the list to the coordinated state, unless the coordinated state
 %% already has it. The result is the number of changes of the list.
@@ -377,39 +342,6 @@ write_new_list(_Present, Change, Coordinators, Deadline) ->
         Error -> Error
     end.
 
-%% Waits until every server of `Servers' has a commit index of at least
-%% the commit index of `Leader'. `Leader' is the server that answered the
-%% change or the replacement, so its commit index is at least the index of
-%% the final configuration. A server applies a configuration when the
-%% entry of the configuration is at or below its commit index. See
-%% "Change of the coordinators".
-await_applied(Servers, Leader, Deadline) ->
-    case peace:overview(Leader) of
-        #{commit_index := Index} -> await_index(Servers, Index, Deadline);
-        {timeout, Server} -> {error, {timeout, Server}};
-        {error, Reason} -> {error, Reason}
-    end.
-
-await_index(Servers, Index, Deadline) ->
-    case [Server || Server <- Servers, not has_index(Server, Index)] of
-        [] ->
-            ok;
-        Behind ->
-            case remaining(Deadline) > 50 of
-                true ->
-                    timer:sleep(50),
-                    await_index(Servers, Index, Deadline);
-                false ->
-                    {error, {not_applied, Behind}}
-            end
-    end.
-
-has_index(Server, Index) ->
-    case peace:overview(Server) of
-        #{commit_index := Committed} -> Committed >= Index;
-        _ -> false
-    end.
-
 check_common([], _Coordinators) ->
     {error, no_list};
 check_common(Present, Coordinators) ->
@@ -419,16 +351,16 @@ check_common(Present, Coordinators) ->
     end.
 
 change_members(Present, Coordinators, Timeout) ->
-    case peace:change_members(Present, Coordinators, majority, Timeout) of
-        {ok, ok, Leader} ->
-            {ok, Leader};
-        {ok, Other, _Leader} ->
-            {error, Other};
-        {timeout, Server} ->
-            {error, {timeout, Server}};
-        {error, Reason} ->
-            {error, Reason}
-    end.
+    change_result(peace:change_members(Present, Coordinators, majority, Timeout)).
+
+change_result({ok, ok, _Leader}) ->
+    ok;
+change_result({ok, Other, _Leader}) ->
+    {error, Other};
+change_result({timeout, Server}) ->
+    {error, {timeout, Server}};
+change_result({error, Reason}) ->
+    {error, Reason}.
 
 %% Writes the list to the coordinated state. A cluster that has just been
 %% formed or changed can have no leader yet, so the function proposes the

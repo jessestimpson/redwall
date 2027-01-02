@@ -32,6 +32,9 @@
 # sweep discards an unreliable run without a violated invariant if a second
 # run of the seed passes.
 #
+# If a node crashes, DIR/crash-SUITE-SEED.dump has its crash dump. SEED is
+# the first seed of the node.
+#
 # DIR/failures.jsonl has one JSON object for each failure. DIR/summary.json
 # has the numbers of runs, failures and discarded runs. The exit status is:
 #
@@ -58,7 +61,8 @@ if [ "$1" = "--worker" ]; then
         for select in $SWEEP_SELECT; do
             log=$SWEEP_DIR/log-$select-$first
             # shellcheck disable=SC2086
-            if ! REDWALL_DST_DISK_DIR=$disk erl +S 1 -noshell $SWEEP_PATHS \
+            if ! ERL_CRASH_DUMP=$SWEEP_DIR/crash-$select-$first.dump REDWALL_DST_DISK_DIR=$disk \
+                erl +S 1 -noshell $SWEEP_PATHS \
                 -eval 'redwall_dst_sweep:main().' \
                 -extra "$SWEEP_DIR" "$select" "$first" "$count" "$SWEEP_DEADLINE" \
                 >"$log" 2>&1; then
@@ -111,7 +115,7 @@ esac
 
 mkdir -p "$dir"
 dir=$(cd "$dir" && pwd)
-rm -rf "${dir:?}"/failures* "$dir"/runs-* "$dir"/log-* "$dir"/broken "$dir"/summary.json "${dir:?}"/lib "${dir:?}"/disk
+rm -rf "${dir:?}"/failures* "$dir"/runs-* "$dir"/log-* "$dir"/crash-* "$dir"/broken "$dir"/summary.json "${dir:?}"/lib "${dir:?}"/disk
 
 # The nodes load a copy of the compiled code, as in dst/run.sh. The scripts
 # use the same lock, so that they do not compile at the same time.

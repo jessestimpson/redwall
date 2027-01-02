@@ -107,7 +107,7 @@ Dependencies with a `VERIFIED.md`:
 
 | Dependency | Version | Entries relied on | Used for | Treatment |
 |---|---|---|---|---|
-| [peace](https://github.com/jessestimpson/peace/blob/main/VERIFIED.md) | The commit that `coordinators/redwall_peace/rebar.config` fixes. The `dst` profile of `rebar.config` fixes the same commit, for the `SIM`, `TRACE` and `PORC` runs. Only the application `redwall_peace` depends on peace. | `C1`, `C2`, `C3`, `K1`, `K2`, `K4`, `K5`, `D1`, `D2`, `L1`, `L2`, `L3`, `M1`, `M3`, `M4`, `I1`, `I2` | The coordinated state of a cluster with `redwall_peace`, which is assumption `A1`. The coordinators are a peace cluster with majority quorums, the write-ahead log backend, no read leases and no sessions. A value is proposed with `peace:propose/3` and read with `peace:consistent_query/3`. `redwall_peace:change/2` changes the members with `peace:change_members/4`, and `redwall_peace:replace/2` replaces a member with `peace:replace_member/3`. Both then wait until every coordinator has a commit index at or above the commit index of the leader, which they read with `peace:overview/1`. | `TLC`: assumed. `Recovery.tla` has one register with the atomic operations `LockCState` and `WriteCState`. `SIM`: replaced by one `redwall_cstate_local` process in 105 tests, and included in the 10 tests with the name `peace_`, in the test `mixed_peace_faults_test_` and in the 3 tests of the planted defects `no_list_write`, `fixed_coordinators` and `no_apply_wait`. `TRACE`: included in 40 of the 220 runs of `V1`. `PORC`: included in 40 of the 360 runs of `X6`. `GEN`: replaced by a `redwall_cstate_local` process in the tests of `C1`, `C2`, `C5`, `C6` and `X4`, and not used in the tests of `T3`, `C7` and `C8`. |
+| [peace](https://github.com/jessestimpson/peace/blob/main/VERIFIED.md) | The commit that `coordinators/redwall_peace/rebar.config` fixes. The `dst` profile of `rebar.config` fixes the same commit, for the `SIM`, `TRACE` and `PORC` runs. Only the application `redwall_peace` depends on peace. | `C1`, `C2`, `C3`, `K1`, `K2`, `K4`, `K5`, `D1`, `D2`, `L1`, `L2`, `L3`, `M1`, `M3`, `M4`, `I1`, `I2` | The coordinated state of a cluster with `redwall_peace`, which is assumption `A1`. The coordinators are a peace cluster with majority quorums, the write-ahead log backend, no read leases and no sessions. A value is proposed with `peace:propose/3` and read with `peace:consistent_query/3`. `redwall_peace:change/2` changes the members with `peace:change_members/4`, and `redwall_peace:replace/2` replaces a member with `peace:replace_member/3`. See "Durability of a change". | `TLC`: assumed. `Recovery.tla` has one register with the atomic operations `LockCState` and `WriteCState`. `SIM`: replaced by one `redwall_cstate_local` process in 107 tests, and included in the 10 tests with the name `peace_`, in the test `mixed_peace_faults_test_` and in the 2 tests of the planted defects `no_list_write` and `fixed_coordinators`. `TRACE`: included in 40 of the 220 runs of `V1`. `PORC`: included in 40 of the 360 runs of `X6`. `GEN`: replaced by a `redwall_cstate_local` process in the tests of `C1`, `C2`, `C5`, `C6` and `X4`, and not used in the tests of `T3`, `C7` and `C8`. |
 
 The following paragraphs compare the use of peace with the bounds of the
 entries relied on.
@@ -134,14 +134,13 @@ does not contain a replacement without a challenge. `I1` and `I2` cover the
 replacement that a server asks for itself. `P4` and `P5` test this form in the
 simulation of redwall.
 
-**Wait after a change.** peace answers a change of the members when the leader
-has decided the final configuration. The other servers can still have the
-joint configuration. The simulation of redwall found that a second loss of
-data at that time leaves the cluster without a quorum for a candidate.
-`change/2` and `replace/2` therefore wait until every coordinator has applied
-the configuration. The wait uses the key `commit_index` of `peace:overview/1`,
-which peace documents as a function for people and for tests. No entry of
-peace covers `peace:overview/1`.
+**Durability of a change.** `change/2` and `replace/2` return `ok` after peace
+has answered `{ok, ok, Leader}`. peace states that a majority of the new
+members has then stored the new configuration, so that the cluster does not
+need a removed member again. No entry of peace covers this statement. The
+example-based tests `power_loss_after_replace_test_` and
+`power_loss_after_change_test_` of `redwall_peace` test it for a loss of power
+of every coordinator, followed by the loss of the disk of one coordinator.
 
 **Start of the cluster.** `redwall_peace:form/1` calls
 `peace:trigger_election/1` after `peace:form_cluster/3` when the key `leader`
@@ -435,7 +434,7 @@ Every run has:
   4 disconnects are between the process of an epoch and a StorageServer
 - at least one member of each epoch that runs. In the runs with faults,
   the harness kills a member only while another member of the epoch runs. In a run of
-  `make dst` on 2026-12-31, the harness killed 2 members of 11 epochs in the
+  `make dst` on 2027-01-01, the harness killed 2 members of 11 epochs in the
   100 runs with 3 worker nodes, and of 20 epochs in the 200 runs with
   ClusterControllers and faults
 
@@ -456,8 +455,7 @@ Entries with a part for which no planted defect is recorded:
 
 - `P2`. No planted defect violates `coordinators_agree`.
 - `P5`. The planted defects `no_list_write` and `fixed_coordinators` are
-  found by `coordinator_list` and `coordinators_learned`. The planted defect
-  `no_apply_wait` is found by `epoch` of `E3`, at seed 93. No planted defect is
+  found by `coordinator_list` and `coordinators_learned`. No planted defect is
   recorded for `coordinator_change_done` or `coordinator_members`.
 - `B1` and `B2`. The planted defect `wrong_cluster` is found by
   `isolation`, at seed 1. No planted defect is recorded for `b_serial`,
@@ -560,7 +558,7 @@ this file is also not verified. [docs/verification.md](docs/verification.md),
   ranges, with one version for each key.
 - In the simulation, a read that returns no value is accepted when a
   transaction without a known result cleared the key at any version.
-- 107 of the 121 simulation tests replace the peace cluster with one
+- 107 of the 120 simulation tests replace the peace cluster with one
   process.
 - In the runs of `G4`, the harness does not check `G1` and `G2` while a
   StorageServer waits at a preemption point. The tables then have a part

@@ -926,25 +926,6 @@ fixed_coordinators_is_found_test_() ->
         ?assertMatch(#{property := coordinators_learned}, Violation)
     end}.
 
-%% The planted defect `no_apply_wait': a replacement ends when the leader
-%% has decided the final configuration, and does not wait until every
-%% coordinator has applied it. A later replacement can then leave the
-%% peace cluster without a quorum for a candidate, and the run ends
-%% without an epoch or without a leader. A ClusterController of an older
-%% term then cannot read the term of the coordinated state, and stays a
-%% leader (`stale_leader'). The same seed passes without the defect.
-%%
-%% Few seeds find the defect. On 2026-12-31, 14 of the seeds 1 to 900 found it:
-%% 534 and 650 with `leader', and 18, 93, 123, 186, 213, 353, 372, 548, 564, 571,
-%% 777 and 875 with `epoch'.
-no_apply_wait_is_found_test_() ->
-    {timeout, ?TIMEOUT, fun() ->
-        {Seed, Violation} = first_violation(lists:seq(1, 100), fun(Seed) -> coordinator_changes(Seed, no_apply_wait) end),
-        ?debugFmt("no_apply_wait: seed ~p, ~p", [Seed, Violation]),
-        ?assert(lists:member(maps:get(property, Violation), [epoch, leader, stale_leader, coordinator_change_done]), Violation),
-        ?assertEqual(ok, maps:get(outcome, run(coordinator_changes(Seed, correct))), {seed, Seed})
-    end}.
-
 %% Runs in which the clients of a node share a read version batcher. See
 %% "Runs with a read version batcher" in `redwall_dst'.
 batcher(Seed, Config) ->
