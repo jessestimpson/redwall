@@ -1,3 +1,5 @@
+<img src="assets/redwall.svg" alt="Redwall logo" width="160">
+
 # Redwall
 
 [![CI](https://github.com/jessestimpson/redwall/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jessestimpson/redwall/actions/workflows/ci.yml)
