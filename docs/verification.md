@@ -890,14 +890,25 @@ violated. The sweep then runs the seed again, and discards the unreliable run
 if the second run passes.
 
 A defect of Erlang/OTP 28 can stop an Erlang node of the sweep. The function
-`binary_to_term/1` corrupts the heap size of a process that has the trace flag
-`running`, and the node stops with the message `no next heap size found` and a
-size near 2^64. eta sets this flag for each process of a run. The sweep runs the
+`binary_to_term/1` corrupts the heap size of its process, and the node stops with
+the message `no next heap size found` and a size near 2^64. Two defects of
+Erlang/OTP have this effect:
+
+- The process has the trace flag `running`, and the scheduler switches the process
+  out during the decoding of a map with more than 32 keys. eta sets this flag for
+  each process of a run. A program that uses only Erlang/OTP reproduces this
+  defect with OTP 28.3 and with the branch `master` of 2026-12-28.
+- [GH-11404](https://github.com/erlang/otp/issues/11404), which does not need a
+  trace flag. OTP 28.3 does not have the correction.
+
+The first defect is the probable cause of the two crashes of the nightly sweep.
+The crash dump does not exclude the second defect. The sweep runs the
 seeds of such a node one more time, and `otp_crashes` in `summary.json` has the
 number of these nodes. The sweep does not complete if the second node stops too,
 if the first node had recorded a failure, or if a node stops with another message.
-The defect can also cause a memory fault, which the sweep does not recognise. The
-defect has no effect on a cluster whose processes do not have the trace flag.
+The defects can also cause a memory fault, which the sweep does not recognise. The
+first defect has no effect on a cluster whose processes do not have the trace flag.
+GH-11404 can also stop a cluster that is not traced.
 
 The script [report_sweep.py](../.github/report_sweep.py) reports the failures
 in issues with the label `nightly`. Failures with the same workload and the

@@ -36,10 +36,10 @@
 # the first seed of the node.
 #
 # A defect of Erlang/OTP 28 can stop a node with the message `no next heap size
-# found' and a size near 2^64. `binary_to_term/1' corrupts the heap size of a
-# process that has the trace flag `running', and eta sets this flag. The
-# script runs the seeds of such a node one more time. The sweep does not
-# complete if the second node stops too.
+# found' and a size near 2^64. `binary_to_term/1' can corrupt the heap size of
+# its process. docs/verification.md, "Nightly sweep", describes two defects
+# that have this effect. The script runs the seeds of such a node one more
+# time. The sweep does not complete if the second node stops too.
 #
 # DIR/failures.jsonl has one JSON object for each failure. DIR/summary.json
 # has the numbers of runs, failures and discarded runs, and in `otp_crashes'
