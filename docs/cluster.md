@@ -428,9 +428,9 @@ Example: replace `c1` on `a@host` with `c4` on `d@host`.
 2. On a node of the cluster, call
    `redwall_peace:change(redwall_cluster:servers(main), [{c2, 'b@host'}, {c3, 'c@host'}, {c4, 'd@host'}])`.
    The function changes the members of the peace cluster with
-   `peace:change_members/4`, and writes the new list to the coordinated
-   state. It then waits until every coordinator of the new list has
-   applied the new configuration of the peace cluster.
+   `peace:change_members/4`, which waits until a majority of the new list
+   has stored the new configuration. The function then writes the new list
+   to the coordinated state.
 3. Wait for `poll_ms` of the workers. Every node with a worker then uses
    the new list.
 4. Stop `c1`: on `a@host`, call `redwall:stop_cluster(main)`, and start
@@ -455,13 +455,12 @@ between two of them.
 **Repeated change.** A change that fails can be made again with the same list.
 A change to the present list changes nothing, and waits as step 2 does.
 
-**Wait for the configuration.** `change/2` returns `ok` only after every
-coordinator of the new list has applied the new configuration. A coordinator
-that does not run gives `{error, {not_applied, Coordinators}}`. Make no other
-change or replacement, and do not stop a removed coordinator, before
-`change/2` has returned `ok`. Without this wait, a loss of data of the leader
-could leave the peace cluster without a quorum for a candidate. The simulation
-found that case. See
+**Durability of the configuration.** `change/2` returns `ok` only after a
+majority of the new list has stored the new configuration. The peace cluster
+then does not need a removed coordinator, also after a loss of power of every
+coordinator. A coordinator that does not run does not block the change if a
+majority of the new list runs. Make no other change or replacement, and do not
+stop a removed coordinator, before `change/2` has returned `ok`. See
 [redwall_peace](../coordinators/redwall_peace/src/redwall_peace.erl).
 
 **Node that does not run the cluster.** A node that does not run the cluster
@@ -478,8 +477,8 @@ address. It is not a member of the peace cluster.
 puts it in the place of the earlier server, with
 `peace:replace_member/3`. The list of the coordinators does not change.
 The other coordinators must have a majority without the replaced one.
-`replace/2` returns `ok` only after every coordinator of the list has
-applied the configuration, as `change/2` does.
+`replace/2` returns `ok` only after a majority of the list has stored the
+configuration, as `change/2` does.
 
 ### Coordinated state in PostgreSQL
 

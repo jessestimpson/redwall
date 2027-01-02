@@ -883,9 +883,6 @@
 %%   state. See "Runs with changes of the coordinators".</li>
 %% <li>`fixed_coordinators' - each worker uses the first list of the
 %%   coordinators of the run, and never learns a change.</li>
-%% <li>`no_apply_wait' - a replacement of a coordinator returns when the
-%%   leader has decided the final configuration, without the wait until
-%%   every coordinator has applied it.</li>
 %% <li>`wrong_cluster' - a client of the second cluster opens the database
 %%   of the first cluster. See "Runs with two clusters".</li>
 %% <li>`session_long_lease' - the lease of a worker lasts 3000 ms, which

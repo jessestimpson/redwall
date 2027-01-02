@@ -278,12 +278,10 @@ starts it with the list of its configuration. On a node without a
 coordinator, that list must have a member, or a server that names the
 leader. An operator keeps a coordinator that stays a member in that list.
 
-`redwall_peace:change/2` and `redwall_peace:replace/2` wait until every
-coordinator of the list has applied the configuration. A coordinator that
-does not run blocks the wait, and the result is then
-`{error, {not_applied, Coordinators}}`. The wait reads the commit index from
-`peace:overview/1`, which peace documents as a function for people and for
-tests. The time limit of the wait is 5 s and cannot be set.
+`redwall_peace:change/2` and `redwall_peace:replace/2` wait until a majority of
+the list has stored the new configuration. Without a majority, the result is
+`{error, {timeout, Coordinator}}`. The time limit is 5 s by default, and
+`change/3` and `replace/3` take another limit.
 
 ### Connection to a node that does not run
 

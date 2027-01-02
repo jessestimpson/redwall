@@ -36,9 +36,12 @@ start(Id, Dir) ->
     start(Id, Dir, 100).
 
 start(Id, Dir, ElectionMs) ->
+    start_with(fun() -> redwall_peace:start_link(#{id => Id, dir => Dir, election_timeout_ms => ElectionMs}) end).
+
+start_with(StartLink) ->
     Parent = self(),
     Starter = spawn(fun() ->
-        Parent ! {self(), redwall_peace:start_link(#{id => Id, dir => Dir, election_timeout_ms => ElectionMs})},
+        Parent ! {self(), StartLink()},
         receive
             stop -> ok
         end
@@ -86,9 +89,9 @@ config_test() ->
             id => Id,
             election_timeout_ms => 100,
             machine => redwall_peace:machine(),
-            storage => {peace_storage_wal, #{dir => "/tmp/x", checkpoint_chunk_bytes => 64}}
+            storage => {peace_storage_wal, #{dir => "/tmp/x", checkpoint_sync_bytes => 64}}
         }},
-        redwall_peace:config(#{id => Id, dir => "/tmp/x", election_timeout_ms => 100, wal => #{checkpoint_chunk_bytes => 64}})
+        redwall_peace:config(#{id => Id, dir => "/tmp/x", election_timeout_ms => 100, wal => #{checkpoint_sync_bytes => 64}})
     ).
 
 %% `form/1' does not wait for an election timeout. The coordinators have
@@ -323,6 +326,66 @@ change_test_() ->
         true = persistent_term:erase(OtherKey),
         _ = Ids
     end}.
+
+%% A loss of power directly after a replacement or a change, and then the loss
+%% of the disk of another coordinator before an election. The coordinators use
+%% `redwall_peace_test_storage', which loses the data that was not synced. The
+%% configuration must be durable when `replace/3' and `change/3' return `ok'.
+%% Otherwise the coordinators start again with the joint configuration, the
+%% earlier configuration has 1 of its 3 members, and the cluster has no leader.
+%% See "Durability of the configuration" in `redwall_peace'.
+power_loss_after_replace_test_() ->
+    power_loss(fun(Servers, Table, [Id1, Id2, Id3, _Id4], Running) ->
+        ok = kill(maps:get(Id2, Running)),
+        true = ets:delete(Table, Id2),
+        Started = Running#{Id2 := start_stored(Id2, Table)},
+        ok = await_ok(fun() -> redwall_peace:replace(Servers, Id2, 2000) end),
+        {[Id1, Id2, Id3], Id3, Started}
+    end).
+
+power_loss_after_change_test_() ->
+    power_loss(fun(Servers, Table, [Id1, Id2, Id3, Id4], Running) ->
+        Started = Running#{Id4 => start_stored(Id4, Table)},
+        ok = redwall_peace:change(Servers, [Id1, Id3, Id4], 2000),
+        ok = kill(maps:get(Id2, Started)),
+        {[Id1, Id3, Id4], Id3, maps:remove(Id2, Started)}
+    end).
+
+%% `Operation' returns the coordinators after the operation, the coordinator
+%% that loses its disk, and the processes that run.
+power_loss(Operation) ->
+    {timeout, 60, fun() ->
+        {ok, _} = application:ensure_all_started(peace),
+        Table = ets:new(disks, [public]),
+        Ids = [Id1, Id2, Id3, _Id4] = ids(4),
+        First = [Id1, Id2, Id3],
+        Running = #{Id => start_stored(Id, Table) || Id <- First},
+        ok = redwall_peace:form(First),
+        _ = await(fun() -> redwall_cstate:read(c(First), 1000) end, 100),
+        {Members, Lost, Started} = Operation(c(First), Table, Ids, Running),
+        %% The servers stop without a later write.
+        [ok = kill(Server) || Server <- maps:values(Started)],
+        true = ets:delete(Table, Lost),
+        Again = [start_stored(Id, Table) || Id <- Members],
+        ok = await_ok(fun() -> redwall_peace:replace(c(Members), Lost, 1000) end),
+        ?assertMatch(#{coordinators := {_, [_, _, _]}}, await(fun() -> redwall_cstate:read(c(Members), 1000) end, 100)),
+        [ok = kill(Server) || Server <- Again]
+    end}.
+
+await_ok(Fun) ->
+    await(
+        fun() ->
+            case Fun() of
+                ok -> {ok, ok};
+                Error -> Error
+            end
+        end,
+        100
+    ).
+
+start_stored(Id, Table) ->
+    {ok, Config} = redwall_peace:config(#{id => Id, dir => "unused", election_timeout_ms => 100}),
+    start_with(fun() -> peace_server:start_link(Config#{storage := {redwall_peace_test_storage, {Table, Id}}}) end).
 
 %% The machine on a peace cluster of three servers on one node. Two
 %% Sequencers recover at the same time, and one of them writes.

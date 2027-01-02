@@ -289,16 +289,16 @@ idle_test_() ->
     end}.
 
 %% Runs in which the cluster cannot lose the victim at the end of the run. The
-%% harness kills another node. Before 2027-01-01 the harness killed the victim,
-%% and the first three seeds violated `conservation': the cluster lost the only
-%% member of the epoch and reset the database. The nightly sweep of 2026-12-31
-%% found the defect. The seeds are from a search of the seeds 1 to 4,000 on
-%% 2027-01-01. A change of the processes of a cluster changes the seeds that
-%% reach this state.
+%% harness kills another node. Before 2027-01-01 the harness killed the victim.
+%% Each of the seeds violates `conservation' with that harness: the cluster
+%% loses the only member of the epoch and resets the database. The nightly
+%% sweep of 2026-12-31 found the defect. The seeds are from a search of the
+%% seeds 1 to 4,000 on 2027-01-01. A change of the processes of a cluster
+%% changes the seeds that reach this state.
 only_member_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = etx_dst:reset_stats(),
-        sweep([471, 1311, 3062, 1456, 3254], fun(Seed) -> idle(Seed) end),
+        sweep([63, 206, 471, 1311, 3062], fun(Seed) -> idle(Seed) end),
         Stats = etx_dst:stats(),
         ?debugFmt("only member: ~p", [Stats]),
         ?assertEqual(5, maps:get(idle_only_member, Stats, 0), Stats)

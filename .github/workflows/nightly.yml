@@ -64,6 +64,7 @@ jobs:
             _build/sweep/summary.json
             _build/sweep/failures.jsonl
             _build/sweep/log-*
+            _build/sweep/crash-*
 
   report:
     name: Report failures
